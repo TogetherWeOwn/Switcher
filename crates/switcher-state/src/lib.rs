@@ -1,5 +1,6 @@
 //! Single-writer SQLite state and independent, short-lived read transactions.
 mod accounts;
+mod management;
 mod sqlite;
 
 use sqlite::Connection;
@@ -170,24 +171,7 @@ impl StateStore {
     }
 
     pub fn set_setting(&mut self, key: &str, value: impl ToString) -> Result<()> {
-        let value = value.to_string();
-        if key.is_empty()
-            || (BOOLEAN_SETTINGS.contains(&key) && !matches!(value.as_str(), "true" | "false"))
-        {
-            return Err(StateError::Invalid("invalid setting"));
-        }
-        self.db.transaction(true, |db| {
-            let changed = db.execute(
-                "INSERT INTO settings VALUES(?,?)
-                ON CONFLICT(key) DO UPDATE SET value=excluded.value
-                WHERE settings.value<>excluded.value",
-                &[val(key), val(value)],
-            )?;
-            if changed != 0 && matches!(key, "auto_switch_claude" | "auto_use_reset") {
-                db.execute("UPDATE providers SET revision=revision+1", &[])?;
-            }
-            Ok(())
-        })
+        self.set_settings(&[(key, value.to_string())])
     }
 
     pub fn load_provider_state(&mut self, p: Provider) -> Result<ProviderPolicyState> {

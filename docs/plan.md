@@ -81,9 +81,13 @@ A release-mode probe alternated a single-row identity and revision query with `S
 
 ### P04 · One management path
 
-- [ ] Cover the [management CLI and account actions](parity.md#account-management-and-switching), including `add-key`, login completion, import, native synchronization, removal and reauthentication. Preserve JSON, exit codes, confirmations and the agent skill.
-- [ ] Try local operations from the CLI and web UI. Test both `add-key` inputs, cancellation, failure, delayed completion, re-enrollment and rollback with synthetic accounts. Verify which work continues if the service restarts. Compare with the real account workflows under the provider rules.
-- [ ] Compare idle and watching states. Distinguish intended background operations, including scheduled harness activity, from duplicate actions or unexpected work.
+- [x] Check [CLI dispatch and local management](../crates/switcher-cli/tests/management.rs) against all 38 inventory names. Exercise the 15 local commands, JSON, waiting login events, exit codes, confirmations and preservation of edited skills. The other 23 commands report that implementation is pending.
+- [x] Exercise both synthetic key inputs, login completion, cancellation, import, reauthentication, delayed completion after removal and invalid edits through the CLI and [management API](../crates/switcher-control/tests/api.rs). Verify loopback Host, same-origin and CSRF checks. Committed accounts, selection, settings and provider preferences survive restart. Login sessions end at shutdown.
+- [x] Read a CLI selection with an independent SQLite reader. After shutdown, compare a `codex` symlink to the unified binary against the direct P01 fixture for pipes, early EOF, PTY EOF and cancellation.
+- [x] Compare idle and polled local state. With a synthetic selection, one second idle followed by ten status reads spaced 100 ms apart left state unchanged. A Linux syscall trace of the service recorded one loopback listening socket, 14 accepts including setup and quit, and zero outbound connects or child launches.
+- [ ] Compare the [real account workflows](parity.md#account-management-and-switching), native synchronization, actual harness identity, scheduled activity, browser UI and remaining command options against upstream under the provider rules.
+
+Run `switcher serve` or bare `switcher` on loopback (default `127.0.0.1:8787`). Use `SWITCHER_ADDR` or `--addr` for management and `SWITCHER_STATE_DB` for both entry points. The default database is `$XDG_STATE_HOME/switcher/state.db`, falling back to `~/.local/state/switcher/state.db`. Use synthetic inputs only. Key enrollment stores a fingerprint. The launcher reads the selection and passes the caller through to the configured `SWITCHER_SHIM_TARGET` or PATH target. No harness account selector has been verified.
 
 ## P05 to P11 · provider investigations
 
