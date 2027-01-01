@@ -165,15 +165,17 @@ Run `cargo run --locked -p switcher-web --example dashboard -- /absolute/path/to
 
 ### P13 · Usage and Insights
 
-- [ ] Reproduce the upstream CLI log imports, history and forecasts. Compare pricing, optional credits, activity, forecast and per-device totals with independently calculated values.
-- [ ] Import the same records twice. Rotate the source, restart mid-import and view totals in the CLI and dashboard. Check for gaps and double counting. Prefer extracting just the needed fields and keeping private content out of diagnostics.
-- [ ] Measure unchanged records reprocessed on a second scan and check that totals stay correct.
+- [x] Add `switcher-usage` for local Codex rollouts, Claude project logs and Grok session updates. Store usage metadata in a standalone SQLite archive. Commit deduplicated records and inode checkpoints together, resume appends from the saved offset, and skip unchanged files. Tests cover rotated and rewritten files, a restart between batches, incomplete lines and retained totals after deleting the originals.
+- [x] Compare tokens, reported and estimated microdollar costs, and cache savings against independently calculated totals. A caller-supplied local LiteLLM snapshot provides model rates. Unknown prices and savings are explicit in the totals.
+- [x] Add time ranges through all history, calendar and device breakdowns, streaks, activity and period comparisons. Store quota observations and switch, limit and reset events. Forecasts support one, seven and thirty days and one, three, six and twenty-four hour burn windows. The projection uses observed room and consumption without crediting a scheduled reset.
+- [ ] Connect the archive and quota history to CLI and dashboard views and paired-device exchange. Compare with current live harness logs, refresh the pricing snapshot in the application, and verify upstream optional credits and Codex profile history.
 
 ### P14 · Linux controls
 
-- [ ] Exercise CPU, memory, GPU availability, per-app visibility, fleet layout, reset notifications, inhibitors, and battery thresholds. Stub the clock and system information first.
-- [ ] Test a supported Linux power manager, denied permissions and absent hardware in an appropriate test environment. Cancel and restart a timed hold.
-- [ ] Compare app-detail polls while the load view is open and closed, including pending work and multiple viewers, with the original behavior.
+- [x] Add `switcher-linux` for host load, on-demand app breakdowns and fleet layouts. Deterministic fixtures cover CPU deltas, GPU availability, closed-view process reads, peer states and peak metrics. The Linux reader uses procfs and sysfs, with an optional NVIDIA tool fallback.
+- [x] Add keep-awake holds with display and lid flags, battery cutoff and a persisted one-shot update handoff. Test cancel, expiry, restoration, denied or missing inputs, and inhibitor cleanup on drop and process termination. The real systemd command reached logind on the runner and returned `Failed to inhibit: Access denied`. Successful acquisition with real desktop permissions and hardware remains to be verified.
+- [x] Add a reset alert scheduler with a persisted ledger, desktop notification backend, and bounded catch-up after suspend. Test delivery retries and deduplication. Alert evidence records the reported reset time.
+- [ ] Connect the sampling and power timers, desktop notification settings, paired-peer reports, and Load and keep-awake controls to the application. Check live desktop and GPU behavior and compare detail polling with multiple viewers.
 
 ### P15 · Live continuity and spending
 
