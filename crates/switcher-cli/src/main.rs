@@ -6,10 +6,9 @@ use std::env;
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use switcher_control::{serve, Service};
-use switcher_domain::Provider;
+use switcher_control::{serve, LocalToken, Service};
 use switcher_launch::{replace_process, CallerOverrides, HarnessName, LaunchPlan, TargetResolver};
-use switcher_state::{SnapshotReader, StateStore};
+use switcher_state::StateStore;
 
 #[repr(u8)]
 enum Exit {
@@ -54,23 +53,10 @@ fn database() -> Option<PathBuf> {
 }
 
 fn shim(
-    name: HarnessName,
     argv0: std::ffi::OsString,
     args: env::ArgsOs,
 ) -> std::result::Result<std::convert::Infallible, Box<dyn std::error::Error>> {
-    let provider = match name {
-        HarnessName::Codex => Provider::Codex,
-        HarnessName::Claude => Provider::Claude,
-        HarnessName::Antigravity => Provider::Antigravity,
-        HarnessName::Grok => Provider::Grok,
-        HarnessName::OpenCode => Provider::OpenCode,
-        HarnessName::Gemini => Provider::Gemini,
-        HarnessName::Copilot => Provider::Copilot,
-    };
-    if let Some(path) = database().filter(|p| p.is_file()) {
-        // Synthetic bindings have no verified harness selector yet.
-        let _selection = SnapshotReader::open(path)?.read_selection(provider)?;
-    }
+    // Load managed selection only once the harness has a verified selector.
     let configured = env::var_os("SWITCHER_SHIM_TARGET");
     let target = TargetResolver::for_current_process()?.resolve_target(
         &argv0,
@@ -95,8 +81,8 @@ fn shim(
 fn main() -> ExitCode {
     let mut args = env::args_os();
     let argv0 = args.next().unwrap_or_default();
-    if let Some(name) = HarnessName::from_argv0(&argv0) {
-        let Err(error) = shim(name, argv0, args);
+    if HarnessName::from_argv0(&argv0).is_some() {
+        let Err(error) = shim(argv0, args);
         eprintln!("switcher: {error}");
         return ExitCode::from(126);
     }
@@ -169,14 +155,15 @@ fn run(args: &[String], json: bool) -> Result<()> {
             if cmd == "serve" && params.is_empty() {
                 let listener = TcpListener::bind(addr).map_err(failure)?;
                 let db = database().ok_or_else(|| usage("set SWITCHER_STATE_DB"))?;
-                let service = Service::new(StateStore::open(db).map_err(failure)?);
+                let service = Service::new(StateStore::open(&db).map_err(failure)?);
+                let token = LocalToken::load_or_create(&db).map_err(failure)?;
                 let bound = listener.local_addr().map_err(failure)?;
                 if json {
                     println!("{}", json!({"event":"listening","addr":bound.to_string()}))
                 } else {
                     println!("Listening on {bound}")
                 }
-                return serve(listener, service).map_err(failure);
+                return serve(listener, service, token).map_err(failure);
             }
             if let ("login", [provider, "--wait"] | ["--wait", provider]) = (cmd, params) {
                 let pending = commands::invoke(addr, cmd, &[*provider])?;

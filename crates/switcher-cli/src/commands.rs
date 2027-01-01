@@ -1,7 +1,7 @@
 use super::*;
 use std::io::{self, IsTerminal, Read};
 use switcher_control::{component, request};
-use switcher_domain::{EndDate, ReserveLimit};
+use switcher_domain::{EndDate, Provider, ReserveLimit};
 use switcher_state::BOOLEAN_SETTINGS;
 
 const COMMANDS: &[(&str, &str)] = &[
@@ -197,7 +197,9 @@ pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value
         return Err(failure(format!("{cmd} is not yet implemented")));
     }
     let call = |method: &str, path: &str, body: Value| -> Result<Value> {
-        Ok(request(addr, method, &format!("/api/{path}"), &body)?)
+        let db =
+            database().ok_or_else(|| Failure(Exit::Unavailable, "set SWITCHER_STATE_DB".into()))?;
+        Ok(request(addr, &db, method, &format!("/api/{path}"), &body)?)
     };
     let get = |path: &str| call("GET", path, Value::Null);
     let account = |id: &str| format!("accounts/{}", component(id));

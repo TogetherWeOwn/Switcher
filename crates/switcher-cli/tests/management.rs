@@ -1,6 +1,7 @@
 use serde_json::Value;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -28,15 +29,19 @@ impl Drop for Instance {
 
 impl Instance {
     fn new(name: &str) -> Self {
+        let mut instance = Self::empty(name);
+        instance.start();
+        instance
+    }
+
+    fn empty(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("switcher-cli-{}-{name}", std::process::id()));
         fs::create_dir(&dir).unwrap();
-        let mut instance = Self {
+        Self {
             dir,
             addr: String::new(),
             service: None,
-        };
-        instance.start();
-        instance
+        }
     }
 
     fn command(&self) -> Command {
@@ -425,4 +430,48 @@ fn harness_basenames_bypass_management_even_without_a_database() {
         );
         assert!(output.stderr.is_empty());
     }
+}
+
+#[test]
+fn corrupt_database_does_not_block_an_unmanaged_launch() {
+    let fixture = Instance::empty("corrupt-shim");
+    let db = fixture.dir.join("state.db");
+    fs::write(&db, "not a SQLite database").unwrap();
+    let real = fixture.dir.join("real");
+    fs::create_dir(&real).unwrap();
+    symlink("/bin/echo", real.join("codex")).unwrap();
+    let shim = fixture.dir.join("codex");
+    symlink(BIN, &shim).unwrap();
+    let output = Command::new(shim)
+        .env_clear()
+        .env("SWITCHER_STATE_DB", &db)
+        .env("PATH", real)
+        .arg("--switcher-test")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"--switcher-test\n");
+    assert!(output.stderr.is_empty());
+    assert_eq!(fs::read_to_string(db).unwrap(), "not a SQLite database");
+}
+
+#[test]
+fn disconnect_after_connect_exits_with_service_unavailable() {
+    let mut fixture = Instance::new("disconnect");
+    fixture.stop();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    fixture.addr = listener.local_addr().unwrap().to_string();
+    let server = std::thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        let mut request = BufReader::new(socket);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if request.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+        }
+    });
+    fixture.cli(&["status"], "", 3);
+    server.join().unwrap();
 }

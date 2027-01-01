@@ -92,7 +92,6 @@ impl ProcessCase {
 
         let mut child = RunningChild {
             child: command.spawn()?,
-            complete: false,
         };
         // Release the parent's copy of the PTY slave.
         drop(command);
@@ -133,7 +132,6 @@ impl ProcessCase {
                 Some(status) => status,
                 None => child.wait(deadline)?,
             };
-            child.complete = true;
             Ok(ProcessObservation {
                 pid,
                 caller_pid,
@@ -267,7 +265,6 @@ impl<R: Read + AsRawFd> Read for TimedReader<R> {
 
 struct RunningChild {
     child: Child,
-    complete: bool,
 }
 
 impl RunningChild {
@@ -286,10 +283,8 @@ impl RunningChild {
 
 impl Drop for RunningChild {
     fn drop(&mut self) {
-        if !self.complete {
-            let _ = signal(-(self.child.id() as c_int), SIGKILL);
-            let _ = self.child.wait();
-        }
+        let _ = signal(-(self.child.id() as c_int), SIGKILL);
+        let _ = self.child.wait();
     }
 }
 

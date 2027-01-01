@@ -4,7 +4,7 @@ use std::fs::{self, DirBuilder};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -62,7 +62,10 @@ fn explicit_and_linked_shims_match_all_four_p01_cases() {
     fs::copy(SHIM, &shim).unwrap();
     fs::hard_link(shim, &agy).unwrap();
     fs::hard_link(&fixture, real.join("codex")).unwrap();
-    fs::hard_link(&fixture, real.join("agy")).unwrap();
+    executable_script(
+        &real.join("agy"),
+        "#!/bin/sh\nexec \"$CONTRACT_FIXTURE\" --alter-exit \"$@\"\n",
+    );
     let path = env::join_paths([shims, real]).unwrap();
 
     for (route, target, resolved) in [
@@ -72,11 +75,15 @@ fn explicit_and_linked_shims_match_all_four_p01_cases() {
     ] {
         for case in CASES {
             let mut candidate = command(route);
-            candidate.env("PATH", &path);
+            candidate
+                .env("PATH", &path)
+                .env("CONTRACT_FIXTURE", &fixture);
             if let Some(target) = target {
                 candidate.env(TARGET, target);
             }
-            let differences = case.compare(command(&resolved), candidate, &cwd).unwrap();
+            let mut direct = command(&resolved);
+            direct.env("CONTRACT_FIXTURE", &fixture);
+            let differences = case.compare(direct, candidate, &cwd).unwrap();
             assert!(
                 differences.is_empty(),
                 "{route:?} {case:?}: {differences:?}"
@@ -214,6 +221,120 @@ fn path_search_handles_empty_relative_and_unusable_entries() {
     assert!(output
         .stderr
         .starts_with(b"switcher-shim: target path must be absolute"));
+
+    let caller = temp.mkdir("current");
+    symlink("/bin/echo", caller.join("antigravity")).unwrap();
+    for path in ["", ":"] {
+        let output = command(&linked)
+            .current_dir(&caller)
+            .env("PATH", path)
+            .arg("found in cwd")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"found in cwd\n");
+        assert!(output.stderr.is_empty());
+    }
+}
+
+#[test]
+fn antigravity_prefers_the_invoked_name_and_falls_back_to_its_sibling() {
+    let temp = TempDir::new_in(&env::temp_dir());
+    let earlier = temp.mkdir("earlier");
+    let later = temp.mkdir("later");
+    let path = env::join_paths([&earlier, &later]).unwrap();
+    let resolver = TargetResolver::for_current_process().unwrap();
+    for (name, alias) in [("antigravity", "agy"), ("agy", "antigravity")] {
+        let preferred = later.join(name);
+        let fallback = earlier.join(alias);
+        symlink("/bin/echo", &fallback).unwrap();
+        symlink("/bin/echo", &preferred).unwrap();
+        let resolve = || {
+            resolver
+                .resolve_target(OsStr::new(name), None, Some(&path))
+                .unwrap()
+        };
+        assert_eq!(resolve().path(), preferred);
+        fs::remove_file(preferred).unwrap();
+        assert_eq!(resolve().path(), fallback);
+        fs::remove_file(fallback).unwrap();
+    }
+}
+
+#[test]
+fn path_search_reports_the_first_unusable_match() {
+    let temp = TempDir::new_in(&env::temp_dir());
+    let shim = temp.mkdir("shim");
+    let blocked = temp.mkdir("blocked");
+    let directory = temp.mkdir("directory");
+    let name = OsStr::new("codex");
+    symlink("/proc/self/exe", shim.join(name)).unwrap();
+    let file = blocked.join(name);
+    fs::write(&file, "").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    let not_file = directory.join(name);
+    fs::create_dir(&not_file).unwrap();
+    let resolver = TargetResolver::for_current_process().unwrap();
+    let path = env::join_paths([&shim, &blocked, &directory]).unwrap();
+    assert!(matches!(
+        resolver.resolve_target(name, None, Some(&path)),
+        Err(LaunchError::NotExecutable(path)) if path == file
+    ));
+    let path = env::join_paths([&directory, &blocked]).unwrap();
+    assert!(matches!(
+        resolver.resolve_target(name, None, Some(&path)),
+        Err(LaunchError::NotFile(path)) if path == not_file
+    ));
+}
+
+#[test]
+fn shebang_interpreters_cannot_route_back_to_the_shim() {
+    let temp = TempDir::new_in(&env::temp_dir());
+    let shim = temp.0.join("claude");
+    symlink("/proc/self/exe", &shim).unwrap();
+    let target = temp.0.join("codex");
+    let resolver = TargetResolver::for_current_process().unwrap();
+    for line in [
+        format!("#!{}\n", shim.display()),
+        "#!/usr/bin/env claude\n".to_string(),
+    ] {
+        executable_script(&target, &line);
+        for configured in [Some(target.as_path()), None] {
+            assert!(matches!(
+                resolver.resolve_target(OsStr::new("codex"), configured, Some(temp.0.as_os_str())),
+                Err(LaunchError::SelfReference(path)) if path == target
+            ));
+        }
+    }
+
+    let earlier = temp.mkdir("earlier");
+    symlink("/bin/echo", earlier.join("claude")).unwrap();
+    let path = env::join_paths([&earlier, &temp.0]).unwrap();
+    assert_eq!(
+        resolver
+            .resolve_target(OsStr::new("codex"), None, Some(&path))
+            .unwrap()
+            .path(),
+        target
+    );
+}
+
+#[test]
+fn standalone_shim_preserves_arg0_for_named_harnesses() {
+    for (argv0, expected) in [
+        (raw(b"/raw\xff/codex"), &b"/raw\xff/codex"[..]),
+        ("switcher-shim".into(), &b"/bin/sh"[..]),
+    ] {
+        let output = command(SHIM)
+            .arg0(argv0)
+            .env(TARGET, "/bin/sh")
+            .args(["-c", r#"printf '%s' "$0""#])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, expected);
+        assert!(output.stderr.is_empty());
+    }
 }
 
 #[test]
@@ -313,6 +434,11 @@ fn command(program: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(program);
     command.env_clear();
     command
+}
+
+fn executable_script(path: &Path, script: &str) {
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 fn build_contract_fixture(dir: &Path) -> PathBuf {

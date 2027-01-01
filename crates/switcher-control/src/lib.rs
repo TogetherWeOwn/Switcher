@@ -2,15 +2,16 @@
 mod accounts;
 mod enrollment;
 mod http;
+mod local_file;
 mod skill;
 
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use switcher_domain::*;
 use switcher_state::{StateError, StateStore, BOOLEAN_SETTINGS};
 
-pub use http::{component, request, serve};
+pub use http::{component, request, serve, LocalToken};
 
 #[derive(Debug)]
 pub struct Error {
@@ -62,6 +63,7 @@ fn boolean(value: &Value) -> Result<bool> {
 pub struct Service {
     store: StateStore,
     logins: HashMap<String, enrollment::Login>,
+    closed_logins: VecDeque<String>,
     quitting: bool,
 }
 
@@ -70,6 +72,7 @@ impl Service {
         Self {
             store,
             logins: HashMap::new(),
+            closed_logins: VecDeque::new(),
             quitting: false,
         }
     }
@@ -151,6 +154,7 @@ impl Service {
             ),
             ("POST", ["quit"]) => {
                 self.logins.clear();
+                self.closed_logins.clear();
                 self.quitting = true;
                 Ok(json!({"status":"stopping"}))
             }

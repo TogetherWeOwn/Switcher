@@ -2,6 +2,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use switcher_contract::process::{ProcessCase, ProcessDifference};
 use switcher_contract::ByteDifference;
@@ -143,4 +144,44 @@ fn detects_surviving_target_when_wrapper_drops_sigterm() {
             }),
         ]
     );
+}
+
+#[test]
+fn successful_observation_kills_descendants_with_closed_pipes() {
+    let result = ProcessCase::EarlyEof
+        .observe(
+            shell(
+                r#"
+                /bin/sleep 10 </dev/null >/dev/null 2>&1 &
+                printf '%s 0\n%s\n' "$$" "$!"
+                "#,
+            ),
+            cwd(),
+        )
+        .unwrap();
+    assert!(result.status.success());
+    let pid = std::str::from_utf8(&result.stdout)
+        .unwrap()
+        .trim()
+        .parse::<u32>()
+        .unwrap();
+    let stat = format!("/proc/{pid}/stat");
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match std::fs::read_to_string(&stat) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Ok(stat) if stat.rsplit_once(") ").unwrap().1.starts_with('Z') => return,
+            result => {
+                assert!(result.is_ok(), "{result:?}");
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = Command::new("/bin/kill")
+                .arg("-KILL")
+                .arg(pid.to_string())
+                .status();
+            panic!("comparison left descendant {pid} running");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
