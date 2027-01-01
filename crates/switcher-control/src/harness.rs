@@ -3,13 +3,21 @@ use std::env;
 use std::ffi::OsString;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::time::Duration;
+use std::{
+    io::Read,
+    process::Command,
+    time::{Duration, Instant},
+};
 use switcher_continuity as continuity;
+use switcher_harness_antigravity::observe as agy;
 use switcher_harness_antigravity::{
     launch,
     local::{LocalMode, LocalModeState},
 };
-use switcher_harness_claude::{observe::auth_status, profile as claude};
+use switcher_harness_claude::{
+    observe::{parse_auth_status, Windows},
+    profile as claude,
+};
 use switcher_harness_codex::{
     app_server as rpc,
     profile::{self, CodexProfile},
@@ -18,6 +26,13 @@ use switcher_harness_codex::{
 };
 use switcher_harness_providers::{
     copilot::Copilot, gemini::Gemini, grok::Grok, opencode::OpenCodeGo, HarnessAdapter,
+};
+use switcher_harness_providers::{
+    copilot::{BillingRoute, CopilotUsage},
+    gemini::{GeminiEligibility, GeminiUsage},
+    grok::GrokUsage,
+    opencode::GoUsage,
+    AdapterError,
 };
 use switcher_launch::{EnvPatch, HarnessName, ResolvedTarget, TargetResolver};
 use switcher_remote::hub::{HubError, ManagementHub, OfficialHarness};
@@ -50,6 +65,7 @@ pub(super) fn checked_profile(path: PathBuf) -> Option<PathBuf> {
     let uid = unsafe { libc::geteuid() };
     (path.is_absolute()
         && meta.is_dir()
+        && meta.mode() & 0o500 == 0o500
         && meta.uid() == uid
         && meta.mode() & 0o022 == 0
         && path.canonicalize().ok()? == path)
@@ -57,7 +73,11 @@ pub(super) fn checked_profile(path: PathBuf) -> Option<PathBuf> {
 }
 
 /// Read one committed selection. Never initialize a missing DB or create a profile on launch.
-pub fn launch_env(db: &Path, name: HarnessName, args: &[OsString]) -> Option<EnvPatch> {
+pub fn launch_env(
+    db: &Path,
+    name: HarnessName,
+    args: &[OsString],
+) -> std::result::Result<Option<EnvPatch>, String> {
     let p = match name {
         HarnessName::Codex => Provider::Codex,
         HarnessName::Claude => Provider::Claude,
@@ -67,46 +87,81 @@ pub fn launch_env(db: &Path, name: HarnessName, args: &[OsString]) -> Option<Env
         HarnessName::Gemini => Provider::Gemini,
         HarnessName::Copilot => Provider::Copilot,
     };
-    let mut reader = SnapshotReader::open(db).ok()?;
-    let selection = reader.read_selection(p).ok()?;
-    let home = directory(
-        db,
-        p,
-        selection.active.as_ref()?,
-        selection.binding_ref.as_deref()?,
-    )?;
-    if reader.setting("handed_back").ok()?.as_deref() == Some("true") {
-        return None;
+    match db.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot inspect Switcher database: {e}")),
+        Ok(m) if !m.is_file() => return Err("invalid Switcher database file".into()),
+        _ => (),
     }
-    if p == Provider::Codex && reader.setting("codex.managed").ok()?.as_deref() == Some("false") {
-        return None;
+    let invalid = |e: StateError| format!("cannot read Switcher selection: {e}");
+    let mut reader = SnapshotReader::open(db).map_err(invalid)?;
+    let setting = |key| reader.setting(key).map_err(invalid);
+    if setting("handed_back")?.as_deref() == Some("true")
+        || (p == Provider::Codex && setting("codex.managed")?.as_deref() == Some("false"))
+        || (p == Provider::Antigravity && setting("agy.mode")?.as_deref() != Some("multi"))
+    {
+        return Ok(None);
     }
-    Some(match p {
+    let selection = reader.read_selection(p).map_err(invalid)?;
+    let Some(id) = selection.active else {
+        return Ok(None);
+    };
+    let binding = selection
+        .binding_ref
+        .ok_or("managed account is missing its profile binding")?;
+    if binding.starts_with("local:") {
+        return Err(
+            "unverified local account, sign in with the official harness or import a profile"
+                .into(),
+        );
+    }
+    let home = directory(db, p, &id, &binding)
+        .ok_or("managed profile directory is invalid, missing or unsafe")?;
+    profile_patch(p, &home, args, true).map(Some)
+}
+
+fn profile_patch(
+    p: Provider,
+    home: &Path,
+    args: &[OsString],
+    caller: bool,
+) -> std::result::Result<EnvPatch, String> {
+    Ok(match p {
         Provider::Codex => profile::env_patch(
-            &home,
-            env::var_os("CODEX_HOME").as_deref().map(Path::new),
-            &env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_default()
-                .join(".codex"),
+            home,
+            if caller {
+                env::var_os("CODEX_HOME")
+            } else {
+                None
+            }
+            .as_deref()
+            .map(Path::new),
+            home,
         )
-        .ok()?,
-        Provider::Claude => claude::Profile::Isolated(home)
+        .map_err(|_| "conflicting caller CODEX_HOME")?,
+        Provider::Claude => claude::Profile::Isolated(home.to_owned())
             .env_patch(
                 claude::Mode::from_args(args),
-                env::var_os(claude::CONFIG_DIR).as_deref(),
+                if caller {
+                    env::var_os(claude::CONFIG_DIR)
+                } else {
+                    None
+                }
+                .as_deref(),
             )
-            .ok()?,
-        Provider::Antigravity => {
-            if reader.setting("agy.mode").ok()?.as_deref() != Some("multi") {
-                return None;
+            .map_err(|e| e.to_string())?,
+        Provider::Antigravity => launch::env_patch(home, args),
+        Provider::Grok => Grok::env_patch(home),
+        Provider::Gemini => Gemini::env_patch(home),
+        Provider::OpenCode => {
+            let mut env = OpenCodeGo::env_patch(home);
+            // OpenCode itself appends "opencode" to XDG_DATA_HOME.
+            if home.ends_with(".local/share/opencode") {
+                env.set("XDG_DATA_HOME", home.parent().unwrap());
             }
-            launch::env_patch(&home, args)
+            env
         }
-        Provider::Grok => Grok::env_patch(&home),
-        Provider::Gemini => Gemini::env_patch(&home),
-        Provider::OpenCode => OpenCodeGo::env_patch(&home),
-        Provider::Copilot => Copilot::env_patch(&home),
+        Provider::Copilot => Copilot::env_patch(home),
     })
 }
 
@@ -119,13 +174,28 @@ fn unavailable() -> Error {
 
 fn executable(p: Provider) -> Result<ResolvedTarget> {
     let configured = env::var_os(format!("SWITCHER_{}_BIN", p.as_str().to_ascii_uppercase()))
-        .ok_or_else(unavailable)?;
+        .or_else(|| {
+            if p == Provider::Antigravity {
+                env::var_os("SWITCHER_AGY_BIN")
+            } else {
+                None
+            }
+        });
+    let path = env::var_os("PATH");
+    if configured.is_none() && path.is_none() {
+        return Err(unavailable());
+    }
     TargetResolver::for_current_process()
         .and_then(|r| {
             r.resolve_target(
-                p.as_str().as_ref(),
-                Some(Path::new(&configured)),
-                env::var_os("PATH").as_deref(),
+                if p == Provider::Antigravity {
+                    "agy"
+                } else {
+                    p.as_str()
+                }
+                .as_ref(),
+                configured.as_deref().map(Path::new),
+                path.as_deref(),
             )
         })
         .map_err(|_| unavailable())
@@ -152,18 +222,19 @@ impl Codex {
             revision: a.account_revision,
             auth_store: AuthStore::Unknown,
         };
-        let server = rpc::AppServer::spawn(
-            executable(Provider::Codex)?.path(),
-            &profile,
-            Duration::from_secs(5),
-        )?;
+        // RPC deadlines apply per call. Initialization, identity, limits
+        // and (only on a confirmed reset) consumption share ten seconds.
+        let server =
+            rpc::AppServer::spawn(executable(Provider::Codex)?.path(), &profile, TIMEOUT / 4)?;
         Ok(Self { profile, server })
     }
 
     fn observe(&mut self) -> Result<(rpc::ObservedAccount, rpc::RateLimits)> {
         let (account, limits) = self.server.identity_and_limits()?;
         let account = account.ok_or(CodexError::IdentityMismatch)?;
-        if self.profile.native_account_id.is_none() || self.profile.native_account_id != account.id
+        if account.id.is_none()
+            || (self.profile.native_account_id.is_some()
+                && self.profile.native_account_id != account.id)
         {
             return Err(CodexError::IdentityMismatch.into());
         }
@@ -208,36 +279,461 @@ impl continuity::OfficialHarness for Codex {
     }
 }
 
+const TIMEOUT: Duration = Duration::from_secs(10);
+const CAPTURE: usize = 64 * 1024;
+
+// A nonblocking pipe avoids a blocking wait on a descendant that inherited
+// stdout. Login also merges stderr because some CLIs prompt there.
+pub(super) struct Process {
+    child: Option<std::process::Child>,
+    pipe: std::os::unix::net::UnixStream,
+    pub output: Vec<u8>,
+    login: bool,
+}
+impl Process {
+    pub fn spawn(mut command: Command, login: bool) -> Result<Self> {
+        use std::os::{fd::OwnedFd, unix::process::CommandExt};
+        use std::process::Stdio;
+        let (pipe, writer) = std::os::unix::net::UnixStream::pair()?;
+        pipe.set_nonblocking(true)?;
+        if login {
+            command.stderr(OwnedFd::from(writer.try_clone()?));
+        } else {
+            command.stderr(Stdio::null());
+        }
+        let child = command
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(OwnedFd::from(writer))
+            .spawn()?;
+        Ok(Self {
+            child: Some(child),
+            pipe,
+            output: vec![],
+            login,
+        })
+    }
+    fn drain(&mut self) -> io::Result<()> {
+        let mut buf = [0; 4096];
+        for _ in 0..32 {
+            match self.pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if !self.login && self.output.len() + n > CAPTURE {
+                        return Err(io::Error::other("harness output too large"));
+                    }
+                    self.output
+                        .extend_from_slice(&buf[..n.min(CAPTURE - self.output.len())]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+    pub fn poll(&mut self) -> io::Result<Option<bool>> {
+        self.drain()?;
+        let Some(status) = self.child.as_mut().unwrap().try_wait()? else {
+            return Ok(None);
+        };
+        self.child = None;
+        self.drain()?;
+        Ok(Some(status.success()))
+    }
+    fn signal(child: &std::process::Child, signal: i32) {
+        // SAFETY: process_group(0) gave this unreaped child its own group.
+        unsafe {
+            libc::kill(-(child.id() as i32), signal);
+        }
+    }
+    pub fn cancel(mut self) {
+        if let Some(mut child) = self.child.take() {
+            Self::signal(&child, libc::SIGTERM);
+            std::thread::sleep(Duration::from_millis(200));
+            Self::signal(&child, libc::SIGKILL);
+            let _ = child.wait();
+        }
+    }
+}
+impl Drop for Process {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            Self::signal(child, libc::SIGKILL);
+            let _ = child.wait();
+        }
+    }
+}
+
+pub(super) fn command(p: Provider, home: &Path) -> Result<Command> {
+    let mut cmd = Command::new(executable(p)?.path());
+    cmd.current_dir(home);
+    for key in [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+    ] {
+        cmd.env_remove(key);
+    }
+    profile_patch(p, home, &[], false)
+        .map_err(|e| Error::new(409, e))?
+        .apply(&mut cmd);
+    Ok(cmd)
+}
+
+fn report(mut cmd: Command, args: &[&str], deadline: Instant) -> Result<Vec<u8>> {
+    if Instant::now() >= deadline {
+        return Err(Error::new(409, "official harness report timed out"));
+    }
+    cmd.args(args);
+    let mut process = Process::spawn(cmd, false)?;
+    while Instant::now() < deadline {
+        match process.poll()? {
+            Some(true) => return Ok(std::mem::take(&mut process.output)),
+            Some(false) => return Err(Error::new(409, "official harness report failed")),
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    Err(Error::new(409, "official harness report timed out"))
+}
+
+struct Probe {
+    db: PathBuf,
+    p: Provider,
+    a: AccountRecord,
+    binding: String,
+    provider_revision: Revision,
+    other: bool,
+}
+
+#[derive(Default)]
+struct Report {
+    native: Option<String>,
+    windows: Vec<UsageWindow>,
+    plan: PlanTier,
+    credit: Option<String>,
+    at: Option<Timestamp>,
+}
+
+impl From<AdapterError> for Error {
+    fn from(e: AdapterError) -> Self {
+        Self::new(409, e.to_string())
+    }
+}
+
+fn claude_windows(home: &Path, report: &mut Report) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    for name in [
+        ".switcher-claude-statusline.json",
+        ".switcher-windows.json",
+        "switcher-claude-statusline",
+    ] {
+        let path = home.join(name);
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(Error::new(409, "unsafe Claude statusline snapshot")),
+        };
+        let m = file.metadata()?;
+        if !m.is_file() || m.nlink() != 1 || m.len() > CAPTURE as u64 {
+            return Err(Error::new(409, "invalid Claude statusline snapshot"));
+        }
+        let mut bytes = Vec::new();
+        file.take(CAPTURE as u64 + 1).read_to_end(&mut bytes)?;
+        let w = Windows::parse(&bytes)
+            .map_err(|_| Error::new(409, "invalid Claude statusline snapshot"))?;
+        report.windows = [w.five_hour, w.seven_day, w.fable]
+            .into_iter()
+            .flatten()
+            .collect();
+        report.at = Some(Timestamp(m.mtime().min(now().0)));
+        break;
+    }
+    Ok(())
+}
+
+// The adapter's login_status uses the native HOME and its profile-aware
+// runners are private. Share the public parsers and one deadline across
+// both agy commands, including when a CLI descendant inherits stdout.
+fn agy_report(
+    home: Option<&Path>,
+    expected: Option<&str>,
+    other: bool,
+) -> Result<(AccountId, agy::Usage)> {
+    let deadline = Instant::now() + TIMEOUT;
+    let cmd = || match home {
+        Some(dir) => command(Provider::Antigravity, dir),
+        None => Ok(Command::new(executable(Provider::Antigravity)?.path())),
+    };
+    let login = report(cmd()?, &["login", "--status"], deadline)?;
+    let id = agy::parse_login(&login)
+        .map_err(|_| unavailable())?
+        .ok_or_else(unavailable)?;
+    if expected.is_some_and(|expected| expected != id.as_str()) {
+        return Err(Error::new(409, "Antigravity login identity changed"));
+    }
+    let bytes = report(cmd()?, &["usage", "--json"], deadline)?;
+    Ok((
+        id,
+        agy::Usage::parse(&bytes, now(), other).map_err(|_| unavailable())?,
+    ))
+}
+
+fn grouped(usage: agy::Usage) -> Vec<UsageWindow> {
+    let mut windows = Vec::new();
+    let mut add = |name: String, obs: Observation<agy::Quota>| {
+        if let Some((q, _)) = obs.parts() {
+            windows.push(UsageWindow {
+                kind: WindowKind::ModelSpecific(name),
+                used_percent: q.used_percent,
+                resets_at: q.resets_at,
+            });
+        }
+    };
+    for (name, g) in [("Gemini", usage.gemini), ("Claude/GPT", usage.claude_gpt)] {
+        add(format!("{name} 5h"), g.five_hour);
+        add(format!("{name} weekly"), g.weekly);
+    }
+    for (name, q) in usage.other {
+        add(name, q);
+    }
+    windows
+}
+
+impl Probe {
+    fn check(&self, s: &mut Service) -> Result<()> {
+        s.ensure_running()?;
+        let state = s.store.load_provider_state(self.p)?;
+        if state.revision != self.provider_revision
+            || (self.p == Provider::Antigravity
+                && (s.settings()?["antigravity_other_models"] == true) != self.other)
+            || !state.account(&self.a.id).is_some_and(|a| {
+                !a.inactive
+                    && a.account_revision == self.a.account_revision
+                    && a.quota_revision == self.a.quota_revision
+            })
+            || s.store.binding(&self.a.id)?.as_ref() != Some(&self.binding)
+        {
+            return Err(Error::new(409, "account changed during harness operation"));
+        }
+        Ok(())
+    }
+
+    fn observe(&self) -> Result<Report> {
+        let home =
+            directory(&self.db, self.p, &self.a.id, &self.binding).ok_or_else(unavailable)?;
+        let deadline = Instant::now() + TIMEOUT;
+        let mut r = Report::default();
+        match self.p {
+            Provider::Codex => {
+                let (account, limits) = Codex::open(&self.db, &self.a, &self.binding)?.observe()?;
+                r.native = account.id;
+                r.plan = account.plan;
+                r.windows = limits.windows().cloned().collect();
+                r.credit = limits
+                    .resets
+                    .credits
+                    .iter()
+                    .flatten()
+                    .find(|c| {
+                        c.status == "available"
+                            && c.kind == "codexRateLimits"
+                            && limits.resets.available_count != Some(0)
+                            && c.expires_at.is_none_or(|t| t > now())
+                    })
+                    .map(|c| c.id.clone());
+            }
+            Provider::Claude => {
+                let bytes = report(
+                    command(self.p, &home)?,
+                    &["auth", "status", "--json"],
+                    deadline,
+                )?;
+                let status = parse_auth_status(&bytes).map_err(|_| unavailable())?;
+                if status.logged_in != Some(true)
+                    || status.config_directory.as_ref().is_some_and(|d| d != &home)
+                {
+                    return Err(Error::new(409, "Claude login identity not verified"));
+                }
+                r.native = status.account_id.or(status.email);
+                r.plan = status
+                    .plan
+                    .as_deref()
+                    .map(PlanTier::from_label)
+                    .unwrap_or_default();
+                claude_windows(&home, &mut r)?;
+            }
+            Provider::Antigravity => {
+                let (id, usage) =
+                    agy_report(Some(&home), self.a.native_account_id.as_deref(), self.other)?;
+                r.native = Some(id.as_str().to_owned());
+                r.windows = grouped(usage);
+            }
+            _ => {
+                let bytes = report(command(self.p, &home)?, &["usage", "--json"], deadline)?;
+                self.parse_meters(&bytes, &mut r)?;
+            }
+        }
+        self.verify(r.native.as_deref())?;
+        if r.windows.is_empty() && self.p != Provider::Claude {
+            return Err(Error::new(409, "official harness returned no windows"));
+        }
+        Ok(r)
+    }
+
+    fn verify(&self, native: Option<&str>) -> Result<()> {
+        if native.is_none()
+            || self
+                .a
+                .native_account_id
+                .as_deref()
+                .is_some_and(|id| Some(id) != native)
+        {
+            return Err(Error::new(
+                409,
+                "official harness account identity not verified",
+            ));
+        }
+        Ok(())
+    }
+
+    fn parse_meters(&self, bytes: &[u8], r: &mut Report) -> Result<()> {
+        // The adapter parsers require a typed Profile even for an imported
+        // directory. Keep their XDG layout separate from the native store.
+        let root = private_root(&self.db)?;
+        let id = self.a.id.clone();
+        match self.p {
+            Provider::Grok => {
+                let usage = GrokUsage::parse(&Grok::profile(&root, id)?, bytes)?;
+                r.windows = usage.billing_window().into_iter().collect();
+                r.native = usage.account;
+            }
+            Provider::OpenCode => {
+                let usage = GoUsage::parse(&OpenCodeGo::profile(&root, id)?, bytes)?;
+                r.windows = usage.windows().collect();
+                r.native = usage.account;
+            }
+            Provider::Gemini => {
+                let usage = GeminiUsage::parse(&Gemini::profile(&root, id)?, bytes)?;
+                if usage.entitlement.is_some_and(|tier| {
+                    tier.eligibility(now()) == GeminiEligibility::BlockedByConsumerCutoff
+                }) {
+                    return Err(AdapterError::ConsumerCutoff.into());
+                }
+                r.native = usage.account;
+                r.windows = usage
+                    .groups
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|(name, g)| g.meter.window(WindowKind::ModelSpecific(name)))
+                    .collect();
+            }
+            Provider::Copilot => {
+                let usage = CopilotUsage::parse(&Copilot::profile(&root, id)?, bytes)?;
+                r.native = usage.account;
+                if let BillingRoute::Subscription(m) = usage.route {
+                    r.windows = [
+                        ("Chat", m.chat),
+                        ("Completions", m.completions),
+                        ("Premium Requests", m.premium_requests),
+                    ]
+                    .into_iter()
+                    .filter_map(|(name, m)| m?.window(WindowKind::ModelSpecific(name.into())))
+                    .collect();
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    fn refresh(self, access: &mut Access<'_>) -> Result<Value> {
+        let report = self.observe()?;
+        access.with(|s| {
+            self.check(s)?;
+            s.commit_observation(&self, report)
+        })
+    }
+}
+
+pub(super) fn private_root(db: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let root = profile_root(db);
+    if !root.is_absolute() {
+        return Err("expected absolute profile root".into());
+    }
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&root)?;
+    checked_profile(root).ok_or_else(|| Error::new(409, "unsafe profile root"))
+}
+
+struct Reservation(bool);
+impl continuity::OfficialHarness for Reservation {
+    fn resume_turn(
+        &mut self,
+        _: &continuity::ChatId,
+        _: &str,
+        _: &AccountId,
+    ) -> switcher_state::Result<()> {
+        Err("reset reservation cannot resume a chat".into())
+    }
+    fn use_reset(&mut self, _: &continuity::ResetAttempt) -> continuity::Receipt {
+        self.0 = true;
+        continuity::Receipt::Unknown
+    }
+}
 impl Service {
     pub(super) fn profile_home(&self, p: Provider, id: &AccountId) -> Result<PathBuf> {
         let binding = self.store.binding(id)?.ok_or_else(unavailable)?;
         directory(self.store.path(), p, id, &binding).ok_or_else(unavailable)
     }
 
-    fn codex(&self, a: &AccountRecord) -> Result<Codex> {
-        Codex::open(
-            self.store.path(),
-            a,
-            &self.store.binding(&a.id)?.ok_or_else(unavailable)?,
-        )
+    fn probe(&self, state: &ProviderPolicyState, a: &AccountRecord) -> Result<Probe> {
+        if a.inactive {
+            return Err(Error::new(409, "account inactive"));
+        }
+        Ok(Probe {
+            db: self.store.path().to_owned(),
+            p: state.provider,
+            provider_revision: state.revision,
+            a: a.clone(),
+            binding: self.store.binding(&a.id)?.ok_or_else(unavailable)?,
+            other: self.settings()?["antigravity_other_models"] == true,
+        })
     }
 
     pub(super) fn test_codex(&mut self) -> Result<Value> {
         let state = self.store.load_provider_state(Provider::Codex)?;
-        let account = state
+        let a = state
             .active
             .as_ref()
             .and_then(|id| state.account(id))
             .ok_or_else(unavailable)?;
-        self.codex(account)?.observe()?;
-        Ok(
-            json!({"account_id":account.id.as_str(),"identity_verified":true,"probe":"account and rate limits"}),
-        )
+        let probe = self.probe(&state, a)?;
+        self.submit(move |mut access| {
+            Codex::open(&probe.db, &probe.a, &probe.binding)?.observe()?;
+            access.with(|s| probe.check(s))?;
+            Ok(json!({
+                "account_id": probe.a.id.as_str(),
+                "identity_verified": true,
+                "probe": "account and rate limits"
+            }))
+        })
     }
 
     pub(super) fn refresh_all(&mut self) -> Result<Value> {
-        let mut refreshed = vec![];
-        let mut failures = vec![];
+        let mut accounts = vec![];
         for p in Provider::ALL {
             for a in self
                 .store
@@ -246,74 +742,80 @@ impl Service {
                 .into_iter()
                 .filter(|a| !a.inactive)
             {
-                match self.refresh(p, &a) {
+                accounts.push((p, a.id));
+            }
+        }
+        self.submit(move |mut access| {
+            let mut refreshed = vec![];
+            let mut failures = vec![];
+            for (p, id) in accounts {
+                // Earlier observations can change the provider revision and
+                // active selection. Snapshot each account just before its probe.
+                let probe = access.with(|s| {
+                    s.ensure_running()?;
+                    let state = s.store.load_provider_state(p)?;
+                    s.probe(&state, state.account(&id).ok_or(StateError::NotFound)?)
+                });
+                match probe.and_then(|probe| probe.refresh(&mut access)) {
                     Ok(value) => refreshed.push(value),
-                    Err(e) => failures.push(json!({"id":a.id.as_str(),"error":e.message})),
+                    Err(e) => {
+                        access.with(|s| s.ensure_running())?;
+                        failures.push(json!({"id":id.as_str(),"error":e.message}));
+                    }
                 }
             }
-        }
-        if refreshed.is_empty() {
-            return Err(failures
-                .first()
-                .and_then(|f| f["error"].as_str())
-                .map_or_else(unavailable, |msg| Error::new(409, msg)));
-        }
-        Ok(json!({"refreshed":refreshed,"failures":failures}))
+            if refreshed.is_empty() {
+                return Err(failures
+                    .first()
+                    .and_then(|f| f["error"].as_str())
+                    .map_or_else(unavailable, |msg| Error::new(409, msg)));
+            }
+            Ok(json!({"refreshed":refreshed,"failures":failures}))
+        })
     }
 
-    pub(super) fn refresh(&mut self, p: Provider, a: &AccountRecord) -> Result<Value> {
-        if a.inactive {
-            return Err(Error::new(409, "account inactive"));
-        }
-        if p == Provider::Claude {
-            let profile = claude::Profile::Isolated(self.profile_home(p, &a.id)?);
-            let status = auth_status(&executable(p)?, &profile)?;
-            if a.native_account_id.is_none()
-                || status.account_id != a.native_account_id
-                || status.logged_in != Some(true)
-            {
-                return Err(Error::new(409, "Claude login identity not verified"));
-            }
-            let mut view = self.account_view(p, &a.id)?;
-            view["identity_verified"] = json!(true);
-            view["usage_refreshed"] = json!(false);
-            return Ok(view);
-        }
-        if p != Provider::Codex {
-            return Err(Error::new(
-                409,
-                "no official harness quota adapter configured for this provider",
-            ));
-        }
-        let (observed, limits) = self.codex(a)?.observe()?;
-        let at = now();
-        let windows: Vec<_> = limits.windows().cloned().collect();
-        if windows.is_empty() {
-            return Err(Error::new(409, "official harness returned no windows"));
-        }
-        let credit = limits.resets.credits.iter().flatten().find(|c| {
-            c.status == "available"
-                && c.kind == "codexRateLimits"
-                && limits.resets.available_count != Some(0)
-                && c.expires_at.is_none_or(|t| t > at)
-        });
-        if self
+    pub(super) fn refresh(
+        &mut self,
+        state: &ProviderPolicyState,
+        a: &AccountRecord,
+    ) -> Result<Value> {
+        let probe = self.probe(state, a)?;
+        self.submit(move |mut access| probe.refresh(&mut access))
+    }
+
+    fn commit_observation(&mut self, probe: &Probe, report: Report) -> Result<Value> {
+        let (p, a) = (probe.p, &probe.a);
+        let at = report.at.unwrap_or_else(now);
+        let recorded = !report.windows.is_empty()
+            && self
+                .store
+                .record_observation(&a.id, a.account_revision, &report.windows, at)?;
+        let mut updated = self
             .store
-            .record_observation(&a.id, a.account_revision, &windows, at)?
-        {
-            let state = self.store.load_provider_state(p)?;
-            let mut updated = state.account(&a.id).ok_or(StateError::NotFound)?.clone();
-            updated.reset_state.banked_reset_available = credit.is_some();
-            if observed.plan != PlanTier::Unknown {
-                updated.plan_tier = observed.plan
-            }
-            let binding = self.store.binding(&a.id)?;
-            self.store.upsert_account(p, &updated, binding.as_deref())?;
+            .load_provider_state(p)?
+            .account(&a.id)
+            .ok_or(StateError::NotFound)?
+            .clone();
+        let original = updated.clone();
+        if updated.native_account_id.is_none() {
+            updated.native_account_id = report.native;
+        }
+        if report.plan != PlanTier::Unknown {
+            updated.plan_tier = report.plan;
+        }
+        if recorded && p == Provider::Codex {
+            updated.reset_state.banked_reset_available = report.credit.is_some();
             self.store.set_setting(
                 &format!("credit.{}", a.id.as_str()),
-                credit.map_or("", |c| c.id.as_str()),
+                report.credit.unwrap_or_default(),
             )?;
-            for w in windows {
+        }
+        if updated != original {
+            self.store
+                .upsert_account(p, &updated, Some(&probe.binding))?;
+        }
+        if recorded {
+            for w in report.windows {
                 self.archive()?.record_quota(
                     &QuotaKey {
                         provider: p,
@@ -325,26 +827,37 @@ impl Service {
                 )?;
             }
             let state = self.store.load_provider_state(p)?;
+            let time = now();
             if let Decision::Switch {
                 next,
                 cooldown_until,
                 ..
-            } = decide_on_observation(&state, at, &accounts::day_ends(&state)?)
+            } = decide_on_observation(&state, time, &accounts::day_ends(&state)?)
             {
                 self.store
                     .commit_auto_switch(p, state.revision, &next, cooldown_until)?;
-                self.archive()?.record_event(&QuotaEvent {
-                    provider: p,
-                    at,
-                    account: state.active.unwrap(),
-                    kind: QuotaEventKind::Switch { to: next },
-                })?;
+                if let Some(from) = state.active {
+                    self.archive()?.record_event(&QuotaEvent {
+                        provider: p,
+                        at: time,
+                        account: from,
+                        kind: QuotaEventKind::Switch { to: next },
+                    })?;
+                }
             }
         }
-        self.account_view(p, &a.id)
+        let mut view = self.account_view(p, &a.id)?;
+        view["identity_verified"] = json!(true);
+        view["usage_refreshed"] = json!(recorded);
+        Ok(view)
     }
-
-    pub(super) fn reset(&mut self, p: Provider, a: &AccountRecord, body: &Value) -> Result<Value> {
+    pub(super) fn reset(
+        &mut self,
+        state: &ProviderPolicyState,
+        a: &AccountRecord,
+        body: &Value,
+    ) -> Result<Value> {
+        let p = state.provider;
         confirmed(body)?;
         if p != Provider::Codex {
             return Err(Error::new(
@@ -352,6 +865,9 @@ impl Service {
                 "no official reset adapter configured for this provider",
             ));
         }
+        let requested = body
+            .get("credit_id")
+            .ok_or("credit_id required for reset confirmation")?;
         let Some(quota_rev) = body.get("quota_revision").and_then(Value::as_u64) else {
             return Err("quota_revision required for reset confirmation".into());
         };
@@ -364,7 +880,7 @@ impl Service {
         if a.inactive || a.health.needs_relogin {
             return Err(Error::new(409, "account unavailable for reset"));
         }
-        let mut codex = self.codex(a)?;
+
         a.native_account_id.as_deref().ok_or_else(unavailable)?;
         let settings = self.store.get_settings()?;
         let credit = settings
@@ -373,10 +889,10 @@ impl Service {
             .ok_or_else(|| {
                 Error::new(
                     409,
-                    "refresh to observe an available Codex reset credit first",
+                    "refresh with the official harness to observe an available Codex reset credit first",
                 )
             })?;
-        if body.get("credit_id").is_some_and(|v| v != credit)
+        if requested != credit
             || body
                 .get("kind")
                 .is_some_and(|v| v != "codexRateLimits" && v != "weekly")
@@ -399,75 +915,89 @@ impl Service {
             account_revision: a.account_revision,
             quota_revision: a.quota_revision,
         };
-        let receipt = continuity::ContinuityCoordinator::default().spend(
-            &mut self.store,
-            &attempt,
-            now(),
-            &mut codex,
-        )?;
-        match receipt {
-            continuity::Receipt::Unknown => Err(Error::new(
-                409,
-                "official reset receipt unknown, further spending blocked",
-            )),
-            continuity::Receipt::Rejected => {
-                Err(Error::new(409, "official harness rejected reset"))
+        let probe = self.probe(state, a)?;
+        self.submit(move |mut access| {
+            let mut codex = Codex::open(&probe.db, &probe.a, &probe.binding)?;
+            // Reserve durably under the writer lock. Only the request that
+            // created the pending journal entry may call the harness.
+            let mut reservation = Reservation(false);
+            let mut coordinator = continuity::ContinuityCoordinator::default();
+            let mut receipt = access.with(|s| {
+                probe.check(s)?;
+                let key = format!("credit.{}", probe.a.id.as_str());
+                if s.store.get_settings()?.get(&key) != Some(&attempt.credit_id) {
+                    return Err(Error::new(409, "credit changed"));
+                }
+                Ok(coordinator.spend(&mut s.store, &attempt, now(), &mut reservation)?)
+            })?;
+            if reservation.0 {
+                receipt = continuity::OfficialHarness::use_reset(&mut codex, &attempt);
+                // Receipts belong to the exact journal binding even if an
+                // account changed in flight. Never overwrite newer windows.
+                receipt = access
+                    .with(|s| Ok(coordinator.acknowledge(&mut s.store, &attempt, receipt)?))?;
             }
-            _ => Ok(
-                json!({"account_id":a.id.as_str(),"receipt":format!("{receipt:?}"),"windows_verified":false,"idempotency_key":attempt.idempotency_key}),
-            ),
-        }
+            match receipt {
+                continuity::Receipt::Unknown => Err(Error::new(
+                    409,
+                    "official reset receipt unknown, further spending blocked",
+                )),
+                continuity::Receipt::Rejected => {
+                    Err(Error::new(409, "official harness rejected reset"))
+                }
+                _ => Ok(json!({
+                    "account_id":probe.a.id.as_str(),
+                    "receipt":format!("{receipt:?}"),
+                    "windows_verified":false,
+                    "idempotency_key":attempt.idempotency_key
+                })),
+            }
+        })
     }
-
     pub(super) fn hub(&mut self, method: &str, path: &str, body: &Value) -> Result<Value> {
+        // Keep the hub's strict allowlist and eligibility checks before
+        // submitting any work. The direct quota route is a typed alias.
+        let mut request = body.clone();
+        let path = if method == "POST" && path == "/v0/management/quota" {
+            if let Some(fields) = request.as_object_mut() {
+                fields.entry("operation").or_insert(json!("quota"));
+            }
+            "/v0/management/api-call"
+        } else {
+            path
+        };
         let mut bindings = HashMap::new();
-        let mut harness = None;
-        if let Some(id) = body["account_id"].as_str() {
+        if let Some(id) = request["account_id"].as_str() {
             let id = AccountId::new(id)?;
-            if let Some((p, _, _)) = self
+            if self
                 .store
                 .account_identities()?
-                .into_iter()
-                .find(|(_, i, _)| i == &id)
+                .iter()
+                .any(|(_, i, _)| i == &id)
             {
                 if let Some(binding) = self.store.binding(&id)? {
-                    bindings.insert(id.clone(), binding);
-                }
-                if p == Provider::Codex {
-                    harness = self.store.load_provider_state(p)?.account(&id).cloned();
+                    bindings.insert(id, binding);
                 }
             }
         }
-        struct Quota<'a>(
-            &'a Path,
-            Option<AccountRecord>,
-            &'a HashMap<AccountId, String>,
-        );
-        impl OfficialHarness for Quota<'_> {
+        struct Quota(Option<(Provider, AccountId)>);
+        impl OfficialHarness for Quota {
             fn quota(
                 &mut self,
                 p: Provider,
                 id: &AccountId,
             ) -> std::result::Result<Vec<UsageWindow>, HubError> {
-                let a = self
-                    .1
-                    .as_ref()
-                    .filter(|a| p == Provider::Codex && &a.id == id)
-                    .ok_or(HubError::Unavailable)?;
-                let (_, limits) =
-                    Codex::open(self.0, a, self.2.get(id).ok_or(HubError::Unavailable)?)
-                        .and_then(|mut c| c.observe())
-                        .map_err(|_| HubError::Unavailable)?;
-                Ok(limits.windows().cloned().collect())
+                self.0 = Some((p, id.clone()));
+                Ok(vec![])
             }
         }
-        let db = self.store.path().to_owned();
-        ManagementHub {
+        let mut quota = Quota(None);
+        let result = ManagementHub {
             store: &mut self.store,
             bindings: &bindings,
-            harness: &mut Quota(&db, harness, &bindings),
+            harness: &mut quota,
         }
-        .handle(method, path, body)
+        .handle(method, path, &request)
         .map_err(|e| match e {
             HubError::Forbidden => {
                 Error::new(403, "only official harness quota operations are allowed")
@@ -475,6 +1005,28 @@ impl Service {
             HubError::Unavailable => unavailable(),
             HubError::State(e) => e.into(),
             HubError::UnknownRoute => missing(),
+        })?;
+        let Some((p, id)) = quota.0 else {
+            return Ok(result);
+        };
+        let state = self.store.load_provider_state(p)?;
+        let probe = self.probe(&state, state.account(&id).ok_or_else(unavailable)?)?;
+        self.submit(move |mut access| {
+            let report = probe.observe()?;
+            access.with(|s| probe.check(s))?;
+            let windows = report
+                .windows
+                .iter()
+                .map(|w| {
+                    let mut value = accounts::window(w);
+                    let model = value.as_object_mut().unwrap().remove("model").unwrap();
+                    if !model.is_null() {
+                        value["kind"] = model;
+                    }
+                    value
+                })
+                .collect::<Vec<_>>();
+            Ok(json!({"windows":windows}))
         })
     }
 
@@ -504,13 +1056,6 @@ impl Service {
             ("GET", []) => (),
             ("POST", ["enable"]) => mode.enable(),
             ("POST", ["disable"]) => mode.disable(),
-            ("POST", ["dismiss"]) => {
-                let target = executable(Provider::Antigravity)?;
-                mode.offer(switcher_harness_antigravity::observe::login_status(
-                    &target,
-                )?);
-                mode.dismiss()?;
-            }
             ("POST", ["mode"]) => {
                 let multi = match string(&body["mode"])? {
                     "multi" => {
@@ -523,34 +1068,57 @@ impl Service {
                 mode.enable();
                 mode.set_multi_account(multi)?;
             }
-            ("POST", ["sync"]) => {
-                let target = executable(Provider::Antigravity)?;
-                if matches!(
+            ("POST", ["sync" | "dismiss"]) => {
+                let sync = rest == ["sync"];
+                let revision = self.store.revision()?;
+                let other = self.settings()?["antigravity_other_models"] == true;
+                let multi = matches!(
                     mode.state(),
                     Enabled {
                         multi_account: true
                     }
-                ) {
+                );
+                let mut home = None;
+                let mut native = None;
+                if sync && multi {
                     let state = self.store.load_provider_state(Provider::Antigravity)?;
-                    if let Some(active) = state.active.as_ref().and_then(|id| state.account(id)) {
-                        let home = self.profile_home(Provider::Antigravity, &active.id)?;
-                        let native = AccountId::new(
-                            active
-                                .native_account_id
-                                .as_deref()
-                                .ok_or_else(unavailable)?,
-                        )?;
-                        mode.manual_select(&target, native, &home)?;
+                    if let Some(a) = state.active.as_ref().and_then(|id| state.account(id)) {
+                        home = Some(self.profile_home(state.provider, &a.id)?);
+                        native = a.native_account_id.clone();
                     }
                 }
-                let (id, report) = mode.sync(
-                    &target,
-                    now(),
-                    self.settings()?["antigravity_other_models"] == true,
-                )?;
-                let observed = json!({"account_id":id.as_str(),"status_line":report.status_line(),"observed_at":now().0});
-                self.store.set_setting("agy.usage", &observed)?;
-                usage = Some(observed);
+                return self.submit(move |mut access| {
+                    let (state, usage) = if sync {
+                        if !matches!(mode.state(), Enabled { .. }) {
+                            return Err(Error::new(409, "Antigravity local mode is disabled"));
+                        }
+                        let (id, report) = agy_report(home.as_deref(), native.as_deref(), other)?;
+                        let observed = json!({
+                            "account_id":id.as_str(),
+                            "status_line":report.status_line(),
+                            "observed_at":now().0
+                        });
+                        (if multi { "multi" } else { "local" }, observed.to_string())
+                    } else {
+                        let cmd = Command::new(executable(Provider::Antigravity)?.path());
+                        let bytes = report(cmd, &["login", "--status"], Instant::now() + TIMEOUT)?;
+                        mode.offer(agy::parse_login(&bytes).map_err(|_| unavailable())?);
+                        mode.dismiss()
+                            .map_err(|_| Error::new(409, "no Antigravity offer to dismiss"))?;
+                        ("dismissed", String::new())
+                    };
+                    access.with(|s| {
+                        s.ensure_running()?;
+                        if s.store.revision()? != revision {
+                            return Err(Error::new(409, "Antigravity state changed"));
+                        }
+                        s.store.set_settings(&[
+                            ("agy.usage", usage),
+                            ("agy.mode", state.to_owned()),
+                        ])?;
+                        s.antigravity("GET", &[], &Value::Null)
+                    })
+                });
             }
             _ => return Err(missing()),
         }
@@ -564,11 +1132,9 @@ impl Service {
             _ => "unprompted",
         };
         if method == "POST" {
-            if rest != ["sync"] {
-                usage = None;
-                self.store.set_setting("agy.usage", "")?;
-            }
-            self.store.set_setting("agy.mode", state)?
+            usage = None;
+            self.store
+                .set_settings(&[("agy.usage", String::new()), ("agy.mode", state.to_owned())])?;
         }
         Ok(json!({"mode":state,"enabled":matches!(mode.state(),Enabled{..}),"usage":usage}))
     }

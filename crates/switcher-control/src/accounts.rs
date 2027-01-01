@@ -52,7 +52,7 @@ pub(super) fn day_ends(state: &ProviderPolicyState) -> Result<LocalDayEnds> {
         .collect()
 }
 
-fn window(w: &UsageWindow) -> Value {
+pub(super) fn window(w: &UsageWindow) -> Value {
     let (kind, model) = match &w.kind {
         WindowKind::Session => ("session", None),
         WindowKind::Weekly => ("weekly", None),
@@ -66,7 +66,19 @@ fn window(w: &UsageWindow) -> Value {
     })
 }
 
-fn view(s: &ProviderPolicyState, a: &AccountRecord, time: Timestamp) -> Value {
+fn view(
+    store: &StateStore,
+    settings: &std::collections::BTreeMap<String, String>,
+    s: &ProviderPolicyState,
+    a: &AccountRecord,
+    time: Timestamp,
+) -> Result<Value> {
+    let credit = settings
+        .get(&format!("credit.{}", a.id.as_str()))
+        .filter(|v| !v.is_empty());
+    let ready = store
+        .binding(&a.id)?
+        .is_some_and(|b| b.starts_with("profile:") || b.starts_with("harness:"));
     let usage = a.usage.parts().map(|(windows, at)| {
         json!({
             "observed_at": at.0,
@@ -80,7 +92,8 @@ fn view(s: &ProviderPolicyState, a: &AccountRecord, time: Timestamp) -> Value {
         PlanTier::Paid(name) => Some(name.as_str()),
         PlanTier::Unknown => None,
     };
-    json!({
+    Ok(json!({
+        "credit_id":credit, "profile_ready":ready,
         "id": a.id.as_str(), "email": a.email, "provider": s.provider.as_str(),
         "active": s.active.as_ref() == Some(&a.id),
         "hand_picked": s.hand_picked.as_ref() == Some(&a.id),
@@ -93,7 +106,7 @@ fn view(s: &ProviderPolicyState, a: &AccountRecord, time: Timestamp) -> Value {
         "usage": usage, "plan": plan, "needs_relogin": a.health.needs_relogin,
         "account_revision": a.account_revision.0, "quota_revision": a.quota_revision.0,
         "provider_revision": s.revision.0
-    })
+    }))
 }
 
 fn edit(a: &mut AccountRecord, body: &Value) -> Result<()> {
@@ -138,9 +151,12 @@ impl Service {
     pub(super) fn state(&mut self) -> Result<Value> {
         let time = now();
         let mut accounts = Vec::new();
+        let settings = self.store.get_settings()?;
         for (provider, _, _) in self.store.providers()? {
             let s = self.store.load_provider_state(provider)?;
-            accounts.extend(s.accounts.iter().map(|a| view(&s, a, time)));
+            for a in &s.accounts {
+                accounts.push(view(&self.store, &settings, &s, a, time)?);
+            }
         }
         Ok(json!({
             "revision": self.store.revision()?.0, "providers": self.providers()?,
@@ -150,7 +166,13 @@ impl Service {
 
     pub(super) fn account_view(&mut self, p: Provider, id: &AccountId) -> Result<Value> {
         let s = self.store.load_provider_state(p)?;
-        Ok(view(&s, s.account(id).ok_or(StateError::NotFound)?, now()))
+        view(
+            &self.store,
+            &self.store.get_settings()?,
+            &s,
+            s.account(id).ok_or(StateError::NotFound)?,
+            now(),
+        )
     }
 
     fn lookup(&self, query: &str) -> Result<(Provider, AccountId)> {
@@ -200,9 +222,9 @@ impl Service {
         let a = s.account(&id).ok_or(StateError::NotFound)?;
         let time = now();
         match (method, action) {
-            ("POST", ["refresh" | "recheck"]) => return self.refresh(p, a),
-            ("POST", ["use-reset"]) => return self.reset(p, a, body),
-            ("GET", []) => return Ok(view(&s, a, time)),
+            ("POST", ["refresh" | "recheck"]) => return self.refresh(&s, a),
+            ("POST", ["use-reset"]) => return self.reset(&s, a, body),
+            ("GET", []) => return view(&self.store, &self.store.get_settings()?, &s, a, time),
             ("DELETE", []) => {
                 self.store.remove_account(&id, time, &day_ends(&s)?)?;
                 return Ok(json!({"removed":id.as_str()}));

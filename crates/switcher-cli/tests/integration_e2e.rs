@@ -482,8 +482,26 @@ for line in sys.stdin:
         s.ok(&["setup", "codex", "--test"])["identity_verified"],
         true
     );
+    let view = s.ok(&["refresh", "alpha"]);
+    assert_eq!(view["usage"]["windows"][0]["used_percent"], 71);
+    assert_eq!(view["credit_id"], "one");
+    assert_eq!(view["profile_ready"], true);
+    let mut confirmation = json!({"confirmed":true,"quota_revision":view["quota_revision"],"account_revision":view["account_revision"]});
+    s.api(
+        "POST",
+        "/api/accounts/alpha/use-reset",
+        confirmation.clone(),
+        400,
+    );
+    confirmation["credit_id"] = json!("another");
+    s.api("POST", "/api/accounts/alpha/use-reset", confirmation, 409);
     assert_eq!(
-        s.ok(&["refresh", "alpha"])["usage"]["windows"][0]["used_percent"],
+        s.api(
+            "POST",
+            "/v0/management/quota",
+            json!({"account_id":"alpha"}),
+            200
+        )["windows"][0]["used_percent"],
         71
     );
     assert_eq!(
@@ -505,7 +523,7 @@ for line in sys.stdin:
     s.api(
         "POST",
         "/api/accounts/alpha/use-reset",
-        json!({"confirmed":true,"quota_revision":0,"account_revision":0}),
+        json!({"confirmed":true,"quota_revision":0,"account_revision":0,"credit_id":"one"}),
         409,
     );
     s.cli(&["reset", "alpha"], "", 2);
@@ -648,4 +666,131 @@ fn opencode_key_uses_private_harness_store() {
         String::from_utf8(output.stdout).unwrap().trim(),
         data.to_str().unwrap()
     );
+}
+
+#[test]
+fn managed_shim_never_falls_back_on_invalid_selection() {
+    use std::os::unix::process::CommandExt;
+    let mut s = Instance::empty("fail-loud");
+    let db = s.dir.join("state.db");
+    let launch = |name: &str, conflict: Option<&str>| {
+        let mut cmd = Command::new(BIN);
+        cmd.arg0(name)
+            .env_clear()
+            .env("SWITCHER_STATE_DB", &db)
+            .env("SWITCHER_SHIM_TARGET", "/bin/echo")
+            .arg("direct");
+        if let Some(key) = conflict {
+            cmd.env(key, "/caller");
+        }
+        cmd.output().unwrap()
+    };
+    let direct = |name| {
+        let out = launch(name, None);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"direct\n");
+    };
+    let fails = |name, key, reason: &str| {
+        let out = launch(name, key);
+        assert_eq!(out.status.code(), Some(126), "{out:?}");
+        assert!(out.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{out:?}"
+        );
+    };
+    direct("codex");
+    assert!(!db.exists());
+    s.seed(&[(Provider::Codex, "alpha"), (Provider::Claude, "beta")]);
+    direct("codex");
+    s.start();
+    s.ok(&["use", "alpha"]);
+    s.ok(&["use", "beta"]);
+    fails("codex", Some("CODEX_HOME"), "CODEX_HOME");
+    fails("claude", Some("CLAUDE_CONFIG_DIR"), "CLAUDE_CONFIG_DIR");
+    fs::set_permissions(s.dir.join("alpha"), fs::Permissions::from_mode(0o777)).unwrap();
+    fails("codex", None, "unsafe");
+    fs::remove_dir(s.dir.join("alpha")).unwrap();
+    fails("codex", None, "missing");
+    for p in ["codex", "antigravity"] {
+        let placeholder = s.ok(&["login", "import", p]);
+        assert_eq!(placeholder["profile_ready"], false);
+        assert!(placeholder["credit_id"].is_null());
+        s.ok(&["use", placeholder["id"].as_str().unwrap()]);
+    }
+    fails("codex", None, "unverified");
+    direct("agy");
+    s.stop();
+    {
+        let mut store = StateStore::open(&db).unwrap();
+        store.set_setting("handed_back", true).unwrap();
+        direct("codex");
+    }
+    fs::write(&db, "corrupt").unwrap();
+    fails("codex", None, "Switcher selection");
+}
+
+#[test]
+fn state_and_quit_respond_while_codex_is_waiting() {
+    use std::{thread, time::Instant};
+    let mut s = Instance::empty("slow-refresh");
+    s.seed(&[(Provider::Codex, "alpha")]);
+    let mock = s.dir.join("offline-codex");
+    fs::write(
+        &mock,
+        r#"#!/usr/bin/python3 -I
+import os, json, sys, time
+os.chdir(os.environ["CODEX_HOME"])
+for line in sys.stdin:
+    msg=json.loads(line)
+    method=msg["method"]
+    if method=="initialized": continue
+    if method=="initialize": result={}
+    if method=="account/read":
+        open("started","w").close()
+        while not os.path.exists("release"): time.sleep(.01)
+        result={"account":{"accountId":"A"}}
+    if method=="account/rateLimits/read":
+        result={"accountId":"A","rateLimits":{"primary":{"usedPercent":71}}}
+    print(json.dumps({"id":msg["id"],"result":result}),flush=True)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&mock, fs::Permissions::from_mode(0o700)).unwrap();
+    s.start();
+    for quit in [false, true] {
+        let started = s.dir.join("alpha/started");
+        let release = s.dir.join("alpha/release");
+        thread::scope(|scope| {
+            let worker =
+                scope.spawn(|| s.api("POST", "/api/accounts/alpha/refresh", json!({}), 409));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !started.exists() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            }
+            let start = Instant::now();
+            let state = s.api("GET", "/api/state", Value::Null, 200);
+            assert!(state["accounts"][0]["usage"].is_null());
+            if quit {
+                s.api("POST", "/api/quit", json!({}), 200);
+            } else {
+                s.api("PATCH", "/api/accounts/alpha", json!({"reserve":20}), 200);
+            }
+            assert!(start.elapsed() < Duration::from_secs(1));
+            assert!(!worker.is_finished());
+            fs::write(&release, "").unwrap();
+            let error = worker.join().unwrap();
+            assert!(
+                error["error"].as_str().unwrap().contains(if quit {
+                    "stopping"
+                } else {
+                    "changed"
+                }),
+                "{error}"
+            );
+        });
+        fs::remove_file(started).unwrap();
+        fs::remove_file(release).unwrap();
+    }
 }
