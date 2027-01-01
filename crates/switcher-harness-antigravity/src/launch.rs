@@ -25,6 +25,15 @@ pub fn has_explicit_profile(args: &[OsString]) -> bool {
     })
 }
 
+pub fn env_patch(home: &Path, args: &[OsString]) -> switcher_launch::EnvPatch {
+    let mut env = switcher_launch::EnvPatch::default();
+    if !has_explicit_profile(args) {
+        env.set("HOME", home);
+        env.set("GEMINI_HOME", home.join(".gemini"));
+    }
+    env
+}
+
 /// No injected flags, status probes, or session-bus changes. An explicit ACP
 /// profile belongs to the caller, even with a manual terminal selection.
 pub fn plan(
@@ -37,9 +46,8 @@ pub fn plan(
         arg0: Some(argv0),
         ..Default::default()
     };
-    if let Some((_, home)) = mode.selected().filter(|_| !has_explicit_profile(&args)) {
-        overrides.env.set("HOME", home);
-        overrides.env.set("GEMINI_HOME", home.join(".gemini"));
+    if let Some((_, home)) = mode.selected() {
+        overrides.env = env_patch(home, &args);
     }
     LaunchPlan {
         target,

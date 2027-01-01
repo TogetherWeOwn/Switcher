@@ -124,6 +124,7 @@ fn bump(db: &Connection, p: Provider) -> Result<()> {
 }
 
 pub struct StateStore {
+    path: std::path::PathBuf,
     db: Connection,
     _writer_lock: File,
 }
@@ -162,8 +163,23 @@ impl StateStore {
         db.transaction(true, migrate)?;
         Ok(Self {
             db,
+            path: path.into(),
             _writer_lock: lock,
         })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    pub fn binding(&self, id: &AccountId) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .one(
+                "SELECT binding_ref FROM accounts WHERE account_id=?",
+                &[val(id.as_str())],
+            )?
+            .text(0)
+            .map(String::from))
     }
 
     pub fn get_settings(&self) -> Result<BTreeMap<String, String>> {
@@ -405,6 +421,14 @@ fn snapshot(db: &Connection, p: Provider) -> Result<SelectionSnapshot> {
 pub struct SnapshotReader(Connection);
 
 impl SnapshotReader {
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .0
+            .query("SELECT value FROM settings WHERE key=?", &[val(key)])?
+            .first()
+            .and_then(|r| r.text(0))
+            .map(String::from))
+    }
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let db = Connection::open(path.as_ref(), true)?;
         if db.one("PRAGMA user_version", &[])?.number::<i64>(0)? != 1 {

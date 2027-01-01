@@ -17,7 +17,7 @@ pub enum Confirmation {
 #[derive(Clone, Debug)]
 pub struct CodexSelection {
     account: AccountId,
-    profile_root: PathBuf,
+    profile: PathBuf,
 }
 
 impl CodexSelection {
@@ -30,16 +30,16 @@ impl CodexSelection {
         {
             return Err(Error::Invalid("invalid Codex profile directory name"));
         }
-        Ok(Self {
-            account,
-            profile_root,
-        })
+        Self::from_profile(account.clone(), profile_root.join(account.as_str()))
+    }
+
+    pub fn from_profile(account: AccountId, profile: PathBuf) -> Result<Self> {
+        files::path_text(&profile)?;
+        Ok(Self { account, profile })
     }
 
     fn login(&self) -> PathBuf {
-        self.profile_root
-            .join(self.account.as_str())
-            .join("auth.json")
+        self.profile.join("auth.json")
     }
 }
 

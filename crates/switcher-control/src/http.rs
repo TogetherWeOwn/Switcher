@@ -4,9 +4,10 @@ use sha2::{Digest, Sha256};
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_HEADERS: u64 = 16 * 1024;
@@ -112,8 +113,23 @@ fn socket_options(socket: &TcpStream) -> io::Result<()> {
     socket.set_write_timeout(Some(TIMEOUT))
 }
 
+struct BrowserSession {
+    digest: [u8; 32],
+    host: String,
+    expires: Instant,
+}
+type Response = (&'static str, String);
+fn json_response(value: Value) -> Response {
+    ("application/json", value.to_string())
+}
+
 // One request per connection. Never interpret a second framing or pipeline a mutation.
-fn receive(socket: &TcpStream, service: &mut Service, token_hash: &[u8]) -> Result<Value> {
+fn receive(
+    socket: &TcpStream,
+    service: &mut Service,
+    token_hash: &[u8],
+    sessions: &mut VecDeque<BrowserSession>,
+) -> Result<Response> {
     let addr = socket.local_addr()?;
     let mut reader = BufReader::new(socket);
     let mut headers = String::new();
@@ -137,12 +153,19 @@ fn receive(socket: &TcpStream, service: &mut Service, token_hash: &[u8]) -> Resu
     else {
         return Err("expected HTTP/1.1".into());
     };
+    if method.is_empty()
+        || !method.bytes().all(|b| b.is_ascii_uppercase())
+        || !target.starts_with('/')
+        || target.contains(char::is_control)
+    {
+        return Err("invalid request".into());
+    }
     let mut fields = HashMap::new();
     for line in lines {
         let (key, value) = line.split_once(':').ok_or("invalid header")?;
         if key.is_empty()
             || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            || value.contains(['\n', '\r'])
+            || value.contains(['\n', '\r', '\0'])
             || fields
                 .insert(key.to_ascii_lowercase(), value.trim())
                 .is_some()
@@ -155,33 +178,20 @@ fn receive(socket: &TcpStream, service: &mut Service, token_hash: &[u8]) -> Resu
     {
         return Err(Error::new(403, "invalid loopback Host"));
     }
-    let authenticated = fields
-        .get("authorization")
-        .and_then(|header| header.strip_prefix("Bearer "))
-        .is_some_and(|token| {
-            token.len() == TOKEN_LENGTH && &Sha256::digest(token)[..] == token_hash
-        });
-    if !authenticated {
-        return Err(Error::new(401, "management authentication required"));
-    }
-    if method != "GET" {
-        let origin = fields.get("origin");
-        let json = fields.get("content-type").is_some_and(|s| {
-            s.split(';')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .eq_ignore_ascii_case("application/json")
-        });
-        // A browser cannot send JSON cross-origin without a successful preflight.
-        if origin.is_some_and(|s| !s.eq_ignore_ascii_case(&format!("http://{host}")))
-            || fields
-                .get("sec-fetch-site")
-                .is_some_and(|s| !matches!(*s, "same-origin" | "none"))
-            || (origin.is_none() && !json)
-        {
-            return Err(Error::new(403, "same-origin or JSON request required"));
-        }
+    let origin = fields.get("origin");
+    let site = fields.get("sec-fetch-site");
+    let json = fields.get("content-type").is_some_and(|s| {
+        s.split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("application/json")
+    });
+    if origin.is_some_and(|s| !s.eq_ignore_ascii_case(&format!("http://{host}")))
+        || site.is_some_and(|s| !matches!(*s, "same-origin" | "none"))
+        || (method != "GET" && origin.is_none() && (!json || site.is_some()))
+    {
+        return Err(Error::new(403, "same origin or local JSON required"));
     }
     if fields.contains_key("transfer-encoding") {
         return Err("unsupported transfer encoding".into());
@@ -194,6 +204,30 @@ fn receive(socket: &TcpStream, service: &mut Service, token_hash: &[u8]) -> Resu
     if length > MAX_BODY {
         return Err(Error::new(413, "request too large"));
     }
+    let path = target.split('?').next().unwrap();
+    if method == "GET" && length == 0 {
+        if let Some((mime, content)) = switcher_web::get(path) {
+            return Ok((mime, content.into()));
+        }
+    }
+    let bearer = fields
+        .get("authorization")
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    let digest: [u8; 32] = Sha256::digest(bearer).into();
+    let local = bearer.len() == TOKEN_LENGTH && digest == token_hash;
+    let now = Instant::now();
+    sessions.retain(|s| s.expires > now);
+    let browser = sessions
+        .iter()
+        .any(|s| s.host == host && s.digest == digest);
+    if method == "GET" && target == "/api/auth/status" {
+        return Ok(json_response(json!({"locked":!browser && !local})));
+    }
+    let phone = path.starts_with("/phone/api/");
+    if !local && !browser && !(phone && !bearer.is_empty()) {
+        return Err(Error::new(401, "management authentication required"));
+    }
     let mut bytes = vec![0; length];
     reader
         .read_exact(&mut bytes)
@@ -203,20 +237,85 @@ fn receive(socket: &TcpStream, service: &mut Service, token_hash: &[u8]) -> Resu
     } else {
         serde_json::from_slice(&bytes).map_err(|_| "invalid JSON")?
     };
-    service.handle(method, target, &body)
+    match (method, target) {
+        ("POST", "/api/auth/login") => {
+            if !local || origin.is_none() || !json {
+                return Err(Error::new(403, "same-origin token login required"));
+            }
+            let session = random_hex::<32>()?;
+            if sessions.len() >= 32 {
+                sessions.pop_front();
+            }
+            sessions.push_back(BrowserSession {
+                host: host.to_owned(),
+                digest: Sha256::digest(&session).into(),
+                expires: now + Duration::from_secs(8 * 3600),
+            });
+            Ok(json_response(json!({"session":session})))
+        }
+        ("POST", "/api/auth/logout") => {
+            sessions.retain(|s| s.digest != digest);
+            Ok(json_response(json!({"locked":true})))
+        }
+        ("DELETE", "/api/auth/sessions") => {
+            sessions.clear();
+            Ok(json_response(json!({"revoked":true})))
+        }
+        _ if phone => service
+            .phone_request(
+                (!local && !browser).then_some(bearer),
+                method,
+                &target[6..],
+                body,
+            )
+            .map(json_response),
+        _ => service.handle(method, target, &body).map(json_response),
+    }
 }
 
 pub fn serve(listener: TcpListener, mut service: Service, token: LocalToken) -> io::Result<()> {
     check_address(listener.local_addr()?)?;
+    service
+        .awake
+        .restore_after_update(&mut service.store)
+        .map_err(io::Error::other)?;
     let token_hash = Sha256::digest(&token.0);
+    let mut sessions = VecDeque::new();
+    listener.set_nonblocking(true)?;
+    let mut readiness = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let mut tick = Instant::now();
     loop {
-        let (mut socket, _) = accept_connection(|| listener.accept())?;
+        let (mut socket, _) = accept_connection(|| {
+            if tick.elapsed() >= Duration::from_secs(1) {
+                service.awake.tick();
+                tick = Instant::now();
+            }
+            // Sleep until a connection or the next power check. Only this thread accepts.
+            // SAFETY: readiness holds one initialized pollfd and the listener remains open.
+            match unsafe { libc::poll(&mut readiness, 1, 1000) } {
+                -1 => Err(io::Error::last_os_error()),
+                0 => Err(io::ErrorKind::Interrupted.into()),
+                _ => listener.accept(),
+            }
+        })?;
+        if socket
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .is_err()
+            || !matches!(socket.peek(&mut [0]), Ok(1))
+        {
+            continue;
+        }
         if socket_options(&socket).is_err() {
             continue;
         }
-        let (code, value) = match receive(&socket, &mut service, &token_hash) {
+        let (code, (mime, body)) = match receive(&socket, &mut service, &token_hash, &mut sessions)
+        {
             Ok(value) => (200, value),
-            Err(e) => (e.status, json!({"error":e.message})),
+            Err(e) => (e.status, json_response(json!({"error":e.message}))),
         };
         let reason = match code {
             200 => "OK",
@@ -233,13 +332,25 @@ pub fn serve(listener: TcpListener, mut service: Service, token: LocalToken) -> 
         } else {
             ""
         };
-        let body = value.to_string();
         let _ = write!(
             socket,
-            "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\n{challenge}\
+            "HTTP/1.1 {code} {reason}\r\nContent-Type: {mime}\r\n{challenge}\
+             Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'\r\n\
+             X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n\
              Cache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
+        let _ = socket.flush();
+        let _ = socket.shutdown(std::net::Shutdown::Write);
+        if socket.set_nonblocking(true).is_ok() {
+            let mut drain = [0u8; 1024];
+            for _ in 0..8 {
+                match socket.read(&mut drain) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => continue,
+                }
+            }
+        }
         if service.quitting {
             return Ok(());
         }
@@ -282,6 +393,12 @@ pub fn request(
     })?;
     let mut socket = TcpStream::connect_timeout(&addr, TIMEOUT).map_err(|_| unavailable())?;
     socket_options(&socket).map_err(|_| unavailable())?;
+    // A harness round-trip or signed installation can outlast the HTTP header timeout.
+    if method == "POST" {
+        socket
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .map_err(|_| unavailable())?;
+    }
     let body = if method == "GET" {
         String::new()
     } else {

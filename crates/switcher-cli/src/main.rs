@@ -1,5 +1,6 @@
 mod commands;
 mod output;
+mod utilities;
 
 use serde_json::{json, Value};
 use std::env;
@@ -10,6 +11,7 @@ use switcher_control::{serve, LocalToken, Service};
 use switcher_launch::{replace_process, CallerOverrides, HarnessName, LaunchPlan, TargetResolver};
 use switcher_state::StateStore;
 
+#[derive(Clone, Copy)]
 #[repr(u8)]
 enum Exit {
     Success = 0,
@@ -56,14 +58,19 @@ fn shim(
     argv0: std::ffi::OsString,
     args: env::ArgsOs,
 ) -> std::result::Result<std::convert::Infallible, Box<dyn std::error::Error>> {
-    // Load managed selection only once the harness has a verified selector.
     let configured = env::var_os("SWITCHER_SHIM_TARGET");
     let target = TargetResolver::for_current_process()?.resolve_target(
         &argv0,
         configured.as_deref().map(Path::new),
         env::var_os("PATH").as_deref(),
     )?;
+    let args: Vec<_> = args.collect();
     let mut overrides = CallerOverrides {
+        env: database()
+            .and_then(|db| {
+                switcher_control::launch_env(&db, HarnessName::from_argv0(&argv0)?, &args)
+            })
+            .unwrap_or_default(),
         arg0: Some(argv0),
         ..Default::default()
     };
@@ -72,7 +79,7 @@ fn shim(
     }
     Err(replace_process(&LaunchPlan {
         target,
-        args: args.collect(),
+        args,
         overrides,
     })
     .into())
@@ -100,7 +107,12 @@ fn main() -> ExitCode {
         Ok(()) => Exit::Success,
         Err(Failure(exit, msg)) => {
             if json {
-                println!("{}", json!({"error":msg}))
+                let code = match exit {
+                    Exit::Unavailable => "not_running",
+                    Exit::Usage => "usage",
+                    _ => "failed",
+                };
+                println!("{}", json!({"error":msg,"code":code}))
             } else {
                 eprintln!("switcher: {msg}")
             }
@@ -111,18 +123,21 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &[String], json: bool) -> Result<()> {
-    let mut address = env::var("SWITCHER_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".into());
+    let mut address = env::var("SWITCHER_ADDR")
+        .or_else(|_| env::var("SWITCHER_URL"))
+        .unwrap_or_else(|_| "127.0.0.1:8787".into());
     let mut words = Vec::new();
     let mut iter = args.iter().map(String::as_str);
     while let Some(arg) = iter.next() {
         match arg {
             "--json" => (),
-            "--addr" => {
+            "--addr" | "--url" => {
                 address = iter
                     .next()
                     .ok_or_else(|| usage("missing --addr value"))?
                     .into()
             }
+            _ if arg.starts_with("--url=") => address = arg[6..].into(),
             _ if arg.starts_with("--addr=") => address = arg[7..].into(),
             _ => words.push(arg),
         }
@@ -137,12 +152,19 @@ fn run(args: &[String], json: bool) -> Result<()> {
         ("help", []) => Value::String(commands::help(None)?),
         ("help", [name]) => Value::String(commands::help(Some(name))?),
         (name, ["--help" | "-h"]) => Value::String(commands::help(Some(name))?),
+        ("install" | "uninstall" | "install-cli", _) => utilities::install(cmd, params)?,
+        ("antigravity-statusline", [] | ["--other-models"]) => {
+            utilities::statusline(!params.is_empty())?
+        }
         ("version", []) => json!({"version":env!("CARGO_PKG_VERSION")}),
         ("licenses", []) => json!({
-            "SQLite": "Public domain", "libsqlite3-sys": "MIT", "sha2": "MIT OR Apache-2.0",
+            "ed25519-dalek":"BSD-3-Clause","curve25519-dalek":"BSD-3-Clause","SQLite": "Public domain", "libsqlite3-sys": "MIT", "sha2": "MIT OR Apache-2.0",
             "serde_json": "MIT OR Apache-2.0", "libc": "MIT OR Apache-2.0"
         }),
         _ => {
+            if let Some(url) = address.strip_prefix("http://") {
+                address = url.trim_end_matches('/').to_owned();
+            }
             if let Some(port) = address.strip_prefix("localhost:") {
                 address = format!("127.0.0.1:{port}");
             }
@@ -165,7 +187,11 @@ fn run(args: &[String], json: bool) -> Result<()> {
                 }
                 return serve(listener, service, token).map_err(failure);
             }
-            if let ("login", [provider, "--wait"] | ["--wait", provider]) = (cmd, params) {
+            if cmd == "start" && params.is_empty() {
+                utilities::start(addr)?
+            } else if matches!(cmd, "tray" | "open") && params.is_empty() {
+                utilities::open(addr, cmd == "tray", json)?
+            } else if let ("login", [provider, "--wait"] | ["--wait", provider]) = (cmd, params) {
                 let pending = commands::invoke(addr, cmd, &[*provider])?;
                 let state = pending["state"]
                     .as_str()

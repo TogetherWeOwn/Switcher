@@ -51,7 +51,10 @@ pub fn auth_status(target: &ResolvedTarget, profile: &Profile) -> io::Result<Aut
     if !matches!(profile, Profile::Native) {
         command.env(CONFIG_DIR, dir);
     }
-    let output = command.args(["auth", "status", "--json"]).output()?;
+    let output = run_bounded(
+        command.args(["auth", "status", "--json"]),
+        std::time::Duration::from_secs(10),
+    )?;
     let status = parse_auth_status(&output.stdout)?;
     if !output.status.success()
         && !(output.status.code() == Some(1) && status.logged_in == Some(false))
@@ -59,6 +62,56 @@ pub fn auth_status(target: &ResolvedTarget, profile: &Profile) -> io::Result<Aut
         return Err(io::Error::other("Claude auth status failed"));
     }
     Ok(status)
+}
+
+fn run_bounded(
+    command: &mut Command,
+    timeout: std::time::Duration,
+) -> io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+    thread::scope(|scope| {
+        let out_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout_pipe.read_to_end(&mut buf);
+            buf
+        });
+        let err_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr_pipe.read_to_end(&mut buf);
+            buf
+        });
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Claude auth status timed out",
+                ));
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        Ok(std::process::Output {
+            status,
+            stdout: out_handle.join().unwrap_or_default(),
+            stderr: err_handle.join().unwrap_or_default(),
+        })
+    })
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]

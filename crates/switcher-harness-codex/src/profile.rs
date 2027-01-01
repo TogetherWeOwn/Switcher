@@ -34,6 +34,19 @@ pub struct CodexLaunchBinding {
     pub env: EnvPatch,
 }
 
+/// Reuse an already prepared directory without creating files at launch.
+pub fn env_patch(home: &Path, caller: Option<&Path>, native: &Path) -> Result<EnvPatch> {
+    if let Some(path) = caller.filter(|p| *p != home && *p != native) {
+        return Err(CodexError::CallerHomeConflict(CallerHomeConflict {
+            caller: path.into(),
+            selected: home.into(),
+        }));
+    }
+    let mut env = EnvPatch::default();
+    env.set("CODEX_HOME", home);
+    Ok(env)
+}
+
 /// `profile_root` is the absolute parent of the managed account directories.
 pub fn prepare_launch_env(
     selection: &SelectionSnapshot,
@@ -80,12 +93,7 @@ pub fn prepare_launch_env_in(
         return Err(CodexError::InvalidSelection);
     }
     let home = root.join(id.as_str());
-    if let Some(path) = caller.filter(|p| *p != home && *p != native) {
-        return Err(CodexError::CallerHomeConflict(CallerHomeConflict {
-            caller: path.to_owned(),
-            selected: home,
-        }));
-    }
+    let env = env_patch(&home, caller, native)?;
     if !root.is_absolute() || !native.is_absolute() || native.starts_with(root) {
         return Err(CodexError::UnsafePath);
     }
@@ -135,7 +143,6 @@ pub fn prepare_launch_env_in(
             Err(e) => return Err(e.into()),
         }
     }
-    env.set("CODEX_HOME", &home);
     let profile = CodexProfile {
         account: id.clone(),
         native_account_id: selection.native_account_id.clone(),

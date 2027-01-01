@@ -47,6 +47,14 @@ impl HarnessName {
 pub struct EnvPatch(BTreeMap<OsString, Option<OsString>>);
 
 impl EnvPatch {
+    pub fn apply(&self, command: &mut Command) {
+        for (key, value) in &self.0 {
+            match value {
+                Some(value) => command.env(key, value),
+                None => command.env_remove(key),
+            };
+        }
+    }
     pub fn set(&mut self, key: impl Into<OsString>, value: impl Into<OsString>) {
         self.0.insert(key.into(), Some(value.into()));
     }
@@ -74,12 +82,7 @@ pub struct LaunchPlan {
 pub fn replace_process(plan: &LaunchPlan) -> io::Error {
     let mut command = Command::new(plan.target.path());
     command.args(&plan.args);
-    for (key, value) in &plan.overrides.env.0 {
-        match value {
-            Some(value) => command.env(key, value),
-            None => command.env_remove(key),
-        };
-    }
+    plan.overrides.env.apply(&mut command);
     if let Some(cwd) = &plan.overrides.cwd {
         command.current_dir(cwd);
     }

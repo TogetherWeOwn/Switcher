@@ -1,7 +1,7 @@
 use super::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn now() -> Timestamp {
+pub(super) fn now() -> Timestamp {
     Timestamp(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -29,7 +29,7 @@ fn today(time: Timestamp) -> Result<EndDate> {
     .parse()?)
 }
 
-fn day_ends(state: &ProviderPolicyState) -> Result<LocalDayEnds> {
+pub(super) fn day_ends(state: &ProviderPolicyState) -> Result<LocalDayEnds> {
     state
         .accounts
         .iter()
@@ -89,6 +89,7 @@ fn view(s: &ProviderPolicyState, a: &AccountRecord, time: Timestamp) -> Value {
         "end_date": a.end_date.map(|d| d.to_string()).unwrap_or_default(),
         "auto_use_override": a.reset_state.auto_use_override,
         "auto_use_fable": a.reset_state.auto_use_fable,
+        "banked_reset_available": a.reset_state.banked_reset_available,
         "usage": usage, "plan": plan, "needs_relogin": a.health.needs_relogin,
         "account_revision": a.account_revision.0, "quota_revision": a.quota_revision.0,
         "provider_revision": s.revision.0
@@ -199,6 +200,8 @@ impl Service {
         let a = s.account(&id).ok_or(StateError::NotFound)?;
         let time = now();
         match (method, action) {
+            ("POST", ["refresh" | "recheck"]) => return self.refresh(p, a),
+            ("POST", ["use-reset"]) => return self.reset(p, a, body),
             ("GET", []) => return Ok(view(&s, a, time)),
             ("DELETE", []) => {
                 self.store.remove_account(&id, time, &day_ends(&s)?)?;
@@ -221,6 +224,14 @@ impl Service {
                     .or_else(|| manual_hold_until(a, time));
                 self.store
                     .commit_selection(p, s.revision, &id, true, hold)?;
+                if let Some(from) = s.active.filter(|from| from != &id) {
+                    self.archive()?.record_event(&switcher_usage::QuotaEvent {
+                        provider: p,
+                        account: from,
+                        at: time,
+                        kind: switcher_usage::QuotaEventKind::Switch { to: id.clone() },
+                    })?;
+                }
             }
             ("PATCH", []) => {
                 let mut changed = a.clone();

@@ -58,6 +58,27 @@ pub struct UninstallReport {
 }
 
 impl InstallPlan {
+    pub fn from_env() -> Result<Self> {
+        use std::env::var_os;
+        let home = PathBuf::from(var_os("HOME").ok_or(Error::Invalid("set HOME"))?);
+        let xdg = |key, folder: &str| {
+            var_os(key)
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .unwrap_or_else(|| home.join(folder))
+        };
+        Self::with_xdg(
+            home.clone(),
+            var_os("SWITCHER_PREFIX").map(PathBuf::from),
+            xdg("XDG_CONFIG_HOME", ".config"),
+            xdg("XDG_STATE_HOME", ".local/state"),
+        )
+    }
+
+    pub fn handed_back(&self) -> Result<bool> {
+        Ok(!matches!(Node::read(&self.hand_back_path())?, Node::Absent))
+    }
+
     pub fn new(home: impl Into<PathBuf>, prefix: Option<PathBuf>) -> Result<Self> {
         let home = home.into();
         let config = home.join(".config");

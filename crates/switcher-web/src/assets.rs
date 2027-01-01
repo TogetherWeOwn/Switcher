@@ -16,7 +16,7 @@ const CSS: &str = "text/css; charset=utf-8";
 const JS: &str = "text/javascript; charset=utf-8";
 
 // A closed route table. Request paths never reach the filesystem.
-pub(crate) fn get(path: &str) -> Option<(&'static str, &'static str)> {
+pub fn get(path: &str) -> Option<(&'static str, &'static str)> {
     Some(match path {
         "/" => (HTML, DASHBOARD.as_str()),
         "/compact" => (HTML, include_str!("../assets/compact.html")),

@@ -192,7 +192,7 @@ impl AppServer {
         usage(&self.call("account/usage/read", json!({}))?)
     }
 
-    pub(crate) fn identity_and_limits(&mut self) -> Result<(Option<ObservedAccount>, RateLimits)> {
+    pub fn identity_and_limits(&mut self) -> Result<(Option<ObservedAccount>, RateLimits)> {
         let mut account = self.read_account()?;
         let limits = self.read_rate_limits()?;
         if let Some(a) = account.as_mut() {

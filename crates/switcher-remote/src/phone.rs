@@ -3,8 +3,11 @@
 use super::*;
 use serde_json::Value;
 use std::collections::HashMap;
-use switcher_control::Service;
 use switcher_domain::AccountId;
+
+pub trait LocalControl {
+    fn dispatch(&mut self, method: &str, path: &str, body: &Value) -> Result<Value>;
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionState {
@@ -91,6 +94,13 @@ pub struct PhoneHandler {
 }
 
 impl PhoneHandler {
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+    pub fn check_device(&self, token: &DeviceToken) -> Result<()> {
+        self.authorize(&token.digest())
+    }
+
     pub fn set_tailnet_access(&mut self, enabled: bool) {
         self.enabled = enabled;
         if !enabled {
@@ -172,14 +182,14 @@ impl PhoneHandler {
     pub fn execute(
         &self,
         command: Command,
-        service: &mut Service,
+        service: &mut impl LocalControl,
         extension: impl FnOnce(PhoneAction, Value) -> Result<Value>,
     ) -> Result<Value> {
         self.authorize(&command.device)?;
         use PhoneAction::*;
         let mut local = |method: &str, path: &str| {
             service
-                .handle(method, path, &command.body)
+                .dispatch(method, path, &command.body)
                 .map_err(|_| AccessError::Forbidden)
         };
         // The local CLI accepts fuzzy selectors. A delayed phone command

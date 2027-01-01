@@ -43,13 +43,7 @@ fn run() -> Result<()> {
         return Ok(());
     }
 
-    let home = env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or(Error::Invalid("set HOME"))?;
-    let config = xdg_path("XDG_CONFIG_HOME", home.join(".config"));
-    let state = xdg_path("XDG_STATE_HOME", home.join(".local/state"));
-    let prefix = env::var_os("SWITCHER_PREFIX").map(PathBuf::from);
-    let plan = InstallPlan::with_xdg(home, prefix, config, state)?;
+    let plan = InstallPlan::from_env()?;
     let hand_back = || {
         let manager = HandBackManager::new(&plan, service);
         match env::var_os("CODEX_HOME") {
@@ -112,13 +106,6 @@ fn run() -> Result<()> {
         _ => return Err(Error::Invalid(HELP)),
     }
     Ok(())
-}
-
-fn xdg_path(var: &str, default: PathBuf) -> PathBuf {
-    env::var_os(var)
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or(default)
 }
 
 fn show_preserved(paths: &[PathBuf]) {

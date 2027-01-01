@@ -1,6 +1,11 @@
 use super::*;
 use local_file::random_hex;
 use sha2::{Digest, Sha256};
+use std::os::unix::fs::DirBuilderExt;
+use switcher_harness_providers::{
+    opencode::{KeyInput, OpenCodeGo},
+    HarnessAdapter,
+};
 
 const MAX_CLOSED_LOGINS: usize = 64;
 
@@ -30,15 +35,48 @@ impl Login {
 }
 
 impl Service {
-    fn enroll(&mut self, p: Provider, email: Option<&str>, binding: &str) -> Result<AccountId> {
+    fn enroll(
+        &mut self,
+        p: Provider,
+        email: Option<&str>,
+        binding: &str,
+        native: Option<&str>,
+    ) -> Result<AccountId> {
         if let Some(id) = self.store.account_for_binding(p, binding)? {
+            if let Some(native) = native {
+                let state = self.store.load_provider_state(p)?;
+                if state
+                    .account(&id)
+                    .and_then(|a| a.native_account_id.as_deref())
+                    != Some(native)
+                {
+                    return Err(Error::new(409, "profile already bound to another identity"));
+                }
+            }
             return Ok(id);
         }
-        let id = AccountId::new(random_hex::<16>()?)?;
+        self.save_account(
+            p,
+            AccountId::new(random_hex::<16>()?)?,
+            email,
+            binding,
+            native,
+        )
+    }
+
+    fn save_account(
+        &mut self,
+        p: Provider,
+        id: AccountId,
+        email: Option<&str>,
+        binding: &str,
+        native: Option<&str>,
+    ) -> Result<AccountId> {
         let mut a = AccountRecord::new(id.clone());
         a.email = email
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{}-{}@local.invalid", p.as_str(), &id.as_str()[..8]));
+        a.native_account_id = native.map(String::from);
         a.has_binding = true;
         self.store.upsert_account(p, &a, Some(binding))?;
         Ok(id)
@@ -47,9 +85,28 @@ impl Service {
     pub(super) fn add_key(&mut self, body: &Value) -> Result<Value> {
         let p: Provider = string(&body["provider"])?.parse()?;
         let key = string(&body["key"]).map_err(|_| Error::from("expected a nonempty key"))?;
-        // Synthetic identity only. No usable key enters the database or the launch plan.
+        let email = body.get("email").map(string).transpose()?;
+        if p == Provider::OpenCode {
+            let root = harness::profile_root(self.store.path());
+            if !root.is_absolute() {
+                return Err("expected absolute profile root".into());
+            }
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(&root)?;
+            let root = harness::checked_profile(root).ok_or("unsafe profile root")?;
+            let id = AccountId::new(random_hex::<16>()?)?;
+            let profile = OpenCodeGo::profile(&root, id.clone())
+                .map_err(|_| Error::new(409, "cannot create private OpenCode profile"))?;
+            OpenCodeGo::enroll_key(&profile, KeyInput::Web(key))
+                .map_err(|e| Error::new(400, e.to_string()))?;
+            self.save_account(p, id.clone(), email, &profile.binding_ref(), None)?;
+            return self.account_view(p, &id);
+        }
+        // Other providers still use synthetic identities for offline enrollment.
         let binding = format!("local:key:{:x}", Sha256::digest(key.trim().as_bytes()));
-        let id = self.enroll(p, body.get("email").map(string).transpose()?, &binding)?;
+        let id = self.enroll(p, email, &binding, None)?;
         self.account_view(p, &id)
     }
 
@@ -73,7 +130,7 @@ impl Service {
             id.clone()
         } else {
             let email = login.email.clone();
-            self.enroll(p, email.as_deref(), &format!("local:login:{state}"))?
+            self.enroll(p, email.as_deref(), &format!("local:login:{state}"), None)?
         };
         self.logins.get_mut(state).unwrap().status = Status::Complete(id);
         Ok(())
@@ -115,6 +172,16 @@ impl Service {
         let existing = if let Some(id) = account_id {
             let s = self.store.load_provider_state(provider)?;
             let a = s.account(&id).ok_or(StateError::NotFound)?;
+            if self
+                .store
+                .binding(&id)?
+                .is_some_and(|b| !b.starts_with("local:"))
+            {
+                return Err(Error::new(
+                    409,
+                    "reauthenticate the managed profile in its official harness",
+                ));
+            }
             Some((id, a.account_revision))
         } else {
             None
@@ -137,8 +204,17 @@ impl Service {
             ("POST", ["import"]) => {
                 let p: Provider = string(&body["provider"])?.parse()?;
                 let email = body.get("email").map(string).transpose()?;
-                let binding = format!("local:import:{}", email.unwrap_or("default"));
-                let id = self.enroll(p, email, &binding)?;
+                let (binding, native) = if let Some(path) = body.get("profile") {
+                    let binding = format!("profile:{}", string(path)?);
+                    // Validate the existing directory without opening any login files.
+                    harness::checked_profile(PathBuf::from(string(path)?))
+                        .ok_or("expected an absolute, owned profile directory without links or shared write access")?;
+                    let native = body.get("native_id").map(string).transpose()?;
+                    (binding, native)
+                } else {
+                    (format!("local:import:{}", email.unwrap_or("default")), None)
+                };
+                let id = self.enroll(p, email, &binding, native)?;
                 return self.account_view(p, &id);
             }
             ("POST", []) if body.get("state").is_none() => return self.start_login(body),

@@ -66,6 +66,20 @@ pub trait HarnessAdapter: Sized {
     const HOME_VARIABLE: Option<&'static str>;
     const CLEAR_ENV: &'static [&'static str] = &[];
 
+    fn env_patch(home: &Path) -> switcher_launch::EnvPatch {
+        let mut env = switcher_launch::EnvPatch::default();
+        if let Some(key) = Self::HOME_VARIABLE {
+            env.set(key, home);
+        }
+        for (key, name) in XDG_DIRS {
+            env.set(key, home.join(name));
+        }
+        for key in Self::CLEAR_ENV {
+            env.unset(key);
+        }
+        env
+    }
+
     /// Create a private profile for enrollment or reopen an existing one.
     fn profile(root: &Path, account: AccountId) -> Result<Profile<Self>> {
         Profile::open(root, account, true)
@@ -155,15 +169,7 @@ impl<A: HarnessAdapter> Profile<A> {
 
     fn command(&self, executable: Option<&Path>) -> Result<Command> {
         let mut command = command(A::PROVIDER, executable)?;
-        if let Some(key) = A::HOME_VARIABLE {
-            command.env(key, &self.home);
-        }
-        for (key, name) in XDG_DIRS {
-            command.env(key, self.home.join(name));
-        }
-        for key in A::CLEAR_ENV {
-            command.env_remove(key);
-        }
+        A::env_patch(&self.home).apply(&mut command);
         Ok(command)
     }
 }
