@@ -17,10 +17,10 @@ Use the unmodified client with the official executable as the comparison for the
 | P05 | P04 | `crates/harness/codex`, `tests/codex` | First full official CLI and T3 compatibility case |
 | P06 | P04 | `crates/harness/claude`, `tests/claude` | Claude Code terminal and SDK |
 | P07 | P04 | `crates/harness/antigravity`, `tests/antigravity` | Manual selection and quota |
-| P08 | P04 | `crates/harness/grok`, `tests/grok` | Grok Build |
-| P09 | P04 | `crates/harness/opencode`, `tests/opencode` | OpenCode Go |
-| P10 | P04 | `crates/harness/gemini`, `tests/gemini` | Gemini |
-| P11 | P04 | `crates/harness/copilot`, `tests/copilot` | GitHub Copilot |
+| P08 | P04 | `crates/switcher-harness-providers/src/grok.rs` | Grok Build |
+| P09 | P04 | `crates/switcher-harness-providers/src/opencode.rs` | OpenCode Go |
+| P10 | P04 | `crates/switcher-harness-providers/src/gemini.rs` | Gemini |
+| P11 | P04 | `crates/switcher-harness-providers/src/copilot.rs` | GitHub Copilot |
 | P12 | P04 | `crates/web`, `tests/web` | Dashboard, settings, login, and compact panel |
 | P13 | P03, P12 | `crates/usage`, usage and insights views | History, costs, and forecasts |
 | P14 | P12 | `crates/linux`, load and power views | Load, keep awake, and alerts |
@@ -117,6 +117,28 @@ Run `cargo test --locked -p switcher-harness-codex` for the [offline contract](.
 - [x] Observe identity, plan, usage, quota updates and missing versus empty reset details over stdio. Journal a confirmed credit and caller-supplied key before consumption. Retry a lost receipt with that key and read the windows independently.
 - [x] Exercise explicit config setup, reselect, legacy cleanup, rollback, external edits and file versus keyring hand-back eligibility. Setup writes the upstream loopback provider entry. The adapter does not implement its listener or transfer a login.
 - [ ] Integrate with the production shim and management actions. Verify the installed official CLI and real T3 Code, including authentication storage, enrollment, session discovery and resume, approvals, cancellation and writes that replace shared files. The explicit probe reads account and rate limits through the harness. A live model route, supported reset RPC version, provider idempotency and authorized redemption remain unverified.
+
+### P08 · Grok Build adapter
+
+The [provider suite](../crates/switcher-harness-providers/tests/providers.rs) runs with `cargo test --locked -p switcher-harness-providers`. P08–P11 use synthetic Linux executables and normalized local reports. Each adapter is exercised through a SQLite selection and all four P01 process cases. Production shim, management CLI and web integration, native terminal report capture, and live vendor verification remain open for all four providers.
+
+- [x] Exercise `grok login --device-auth` and cancellation, isolated Grok and XDG directories, A/B selection, streaming and interrupted resume on the original profile. Decode credit and billing-period fields with missing resets. Verify the optional stream relay in both directions, including half-closes, over synthetic loopback traffic.
+- [ ] Confirm Build entitlement, native auth storage, the installed CLI's `/usage` fields and streaming/resume behavior with an authorized account. Establish whether any traffic observation is needed. A live relay transport remains open if local evidence is insufficient.
+
+### P09 · OpenCode Go adapter
+
+- [x] Stage keys from CLI flag, stdin and web field inputs in the harness's local `opencode-go` auth binding. Verify the reported product and reject Zen even when the report includes Go meter labels. Normalize Go Session, Go Weekly and Go Monthly and exercise the exact weekly reserve threshold in domain policy.
+- [ ] Connect the enrollment inputs to the management endpoints. Confirm the installed CLI uses the binding and obtain native product and quota evidence with an authorized Go subscription and a non-Go control.
+
+### P10 · Gemini adapter
+
+- [x] Track eligibility under the June 18, 2026 consumer cutoff for Individual, Google AI Pro and Google AI Ultra. Exercise an Enterprise profile separately and keep the Gemini binding independent of Antigravity. Decode the account, project and grouped `/stats model` observation, including missing group percentages and reset times.
+- [ ] Confirm authorized Standard, Enterprise and API key eligibility separately, including the applicable vendor schedules. Verify local auth isolation and the installed CLI's account, project and quota output for each eligible path.
+
+### P11 · GitHub Copilot adapter
+
+- [x] Exercise device enrollment and local import and selection through `copilot login`, `/user list` and `/user switch`. Check the selected identity after the switch. Lease the store across exec to block overlapping managed processes on the same store while independent profiles run concurrently. Decode Chat, Completions and Premium Requests separately from session spend and BYOK.
+- [ ] Verify how the installed CLI persists identities and last-used selection across processes and credential stores, including launches outside Switcher and existing caller overrides. Confirm the CLI's actual login, account picker, subscription and BYOK outputs on authorized accounts.
 
 ## P12 to P19 · complete product workflows
 

@@ -5,6 +5,7 @@ members = [
     "crates/switcher-contract",
     "crates/switcher-domain",
     "crates/switcher-harness-codex",
+    "crates/switcher-harness-providers",
     "crates/switcher-launch",
     "crates/switcher-state",
     "crates/switcher-web",
