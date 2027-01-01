@@ -416,6 +416,7 @@ fn seven_committed_profile_selectors() {
         ]);
         s.ok(&["use", account["id"].as_str().unwrap()]);
     }
+    s.ok(&["antigravity", "mode", "multi", "--yes"]);
     s.stop();
     let bin = s.dir.join("bin");
     fs::create_dir(&bin).unwrap();
@@ -498,7 +499,13 @@ for line in sys.stdin:
     s.api(
         "POST",
         "/api/accounts/alpha/use-reset",
-        json!({"confirmed":true,"quota_revision":0}),
+        json!({"confirmed":true}),
+        400,
+    );
+    s.api(
+        "POST",
+        "/api/accounts/alpha/use-reset",
+        json!({"confirmed":true,"quota_revision":0,"account_revision":0}),
         409,
     );
     s.cli(&["reset", "alpha"], "", 2);

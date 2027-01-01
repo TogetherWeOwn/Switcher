@@ -98,11 +98,7 @@ pub fn launch_env(db: &Path, name: HarnessName, args: &[OsString]) -> Option<Env
             )
             .ok()?,
         Provider::Antigravity => {
-            if reader
-                .setting("agy.mode")
-                .ok()?
-                .is_some_and(|s| s != "multi")
-            {
+            if reader.setting("agy.mode").ok()?.as_deref() != Some("multi") {
                 return None;
             }
             launch::env_patch(&home, args)
@@ -356,13 +352,13 @@ impl Service {
                 "no official reset adapter configured for this provider",
             ));
         }
-        if body
-            .get("quota_revision")
-            .is_some_and(|v| v != a.quota_revision.0)
-            || body
-                .get("account_revision")
-                .is_some_and(|v| v != a.account_revision.0)
-        {
+        let Some(quota_rev) = body.get("quota_revision").and_then(Value::as_u64) else {
+            return Err("quota_revision required for reset confirmation".into());
+        };
+        let Some(account_rev) = body.get("account_revision").and_then(Value::as_u64) else {
+            return Err("account_revision required for reset confirmation".into());
+        };
+        if quota_rev != a.quota_revision.0 || account_rev != a.account_revision.0 {
             return Err(Error::new(409, "stale reset confirmation"));
         }
         if a.inactive || a.health.needs_relogin {

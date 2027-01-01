@@ -15,12 +15,56 @@ fn invalid() -> io::Error {
 }
 
 fn probe(target: &ResolvedTarget, home: Option<&Path>, args: [&str; 2]) -> io::Result<Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
     let mut cmd = Command::new(target.path());
     if let Some(home) = home {
         cmd.env("HOME", home)
             .env("GEMINI_HOME", home.join(".gemini"));
     }
-    cmd.args(args).output()
+    let mut child = cmd
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+    thread::scope(|scope| {
+        let out_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout_pipe.read_to_end(&mut buf);
+            buf
+        });
+        let err_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr_pipe.read_to_end(&mut buf);
+            buf
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Antigravity probe timed out",
+                ));
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        Ok(Output {
+            status,
+            stdout: out_handle.join().unwrap_or_default(),
+            stderr: err_handle.join().unwrap_or_default(),
+        })
+    })
 }
 
 pub fn login_status(target: &ResolvedTarget) -> io::Result<Option<AccountId>> {
