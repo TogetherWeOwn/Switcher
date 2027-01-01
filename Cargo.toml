@@ -1,5 +1,7 @@
 [workspace]
 members = [
+    "crates/switcher-cli",
+    "crates/switcher-control",
     "crates/switcher-contract",
     "crates/switcher-domain",
     "crates/switcher-launch",

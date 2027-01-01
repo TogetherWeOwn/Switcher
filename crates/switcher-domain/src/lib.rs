@@ -183,6 +183,10 @@ impl fmt::Display for EndDate {
 }
 
 impl EndDate {
+    pub fn ymd(self) -> (u16, u8, u8) {
+        (self.0, self.1, self.2)
+    }
+
     pub fn check_settable(self, today: Self) -> Result<(), &'static str> {
         if self < today || self > Self(today.0 + 10, today.1, today.2) {
             return Err("end date must be today through ten years ahead");
