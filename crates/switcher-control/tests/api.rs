@@ -629,8 +629,8 @@ fn password_lifecycle_and_atomic_device_rotation() {
         .unwrap()
         .remove("auth.password_hash")
         .unwrap();
-    assert!(hash.starts_with("pbkdf2-sha256$100000$"));
-    assert_eq!(hash.split('$').nth(2).unwrap().len(), 32);
+    assert!(hash.starts_with("$argon2id$"));
+    assert!(hash.split('$').nth(4).unwrap().len() >= 22);
     assert!(!hash.contains("long passphrase"));
     let (addr, server) = start_server(&f);
     assert_eq!(

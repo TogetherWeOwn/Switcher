@@ -159,7 +159,7 @@ fn run(args: &[String], json: bool) -> Result<()> {
         }
         ("version", []) => json!({"version":env!("CARGO_PKG_VERSION")}),
         ("licenses", []) => json!({
-            "ed25519-dalek":"BSD-3-Clause","curve25519-dalek":"BSD-3-Clause","SQLite": "Public domain", "libsqlite3-sys": "MIT", "sha2": "MIT OR Apache-2.0",
+            "argon2": "MIT OR Apache-2.0", "ed25519-dalek":"BSD-3-Clause","curve25519-dalek":"BSD-3-Clause","SQLite": "Public domain", "libsqlite3-sys": "MIT", "sha2": "MIT OR Apache-2.0",
             "serde_json": "MIT OR Apache-2.0", "libc": "MIT OR Apache-2.0"
         }),
         _ => {

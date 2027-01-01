@@ -1,5 +1,9 @@
 use super::*;
-use local_file::{random_hex, StagedFile};
+use argon2::{
+    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+    Argon2,
+};
+use local_file::{random_bytes, random_hex, StagedFile};
 use sha2::{Digest, Sha256};
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -129,7 +133,6 @@ fn json_response(value: Value) -> Response {
 }
 
 const PASSWORD: &str = "auth.password_hash";
-const ITERATIONS: u32 = 100_000;
 
 fn equal(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len()
@@ -139,56 +142,24 @@ fn equal(a: &[u8], b: &[u8]) -> bool {
             == 0
 }
 
-// PBKDF2 needs just block 1 for a 32-byte derived key. Cache the two
-// HMAC prefix states so even a long password is hashed only once.
-fn derive(password: &[u8], salt: &[u8], rounds: u32) -> [u8; 32] {
-    let mut key = [0u8; 64];
-    if password.len() > 64 {
-        key[..32].copy_from_slice(&Sha256::digest(password));
-    } else {
-        key[..password.len()].copy_from_slice(password);
-    }
-    let inner = Sha256::new().chain_update(key.map(|x| x ^ 0x36));
-    let outer = Sha256::new().chain_update(key.map(|x| x ^ 0x5c));
-    let mac = |message: &[u8]| -> [u8; 32] {
-        let digest = inner.clone().chain_update(message).finalize();
-        outer.clone().chain_update(digest).finalize().into()
-    };
-    let mut u = mac(&[salt, &1u32.to_be_bytes()].concat());
-    let mut result = u;
-    for _ in 1..rounds {
-        u = mac(&u);
-        for (byte, x) in result.iter_mut().zip(u) {
-            *byte ^= x;
-        }
-    }
-    result
-}
-
-fn password_hash(password: &str, salt: &str) -> Option<String> {
-    if salt.len() != 32 || !salt.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut raw = [0; 16];
-    for (i, b) in raw.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&salt[2 * i..2 * i + 2], 16).ok()?;
-    }
-    let digest = derive(password.as_bytes(), &raw, ITERATIONS);
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    Some(format!("pbkdf2-sha256${ITERATIONS}${salt}${hex}"))
+fn hash_password(password: &str) -> Result<String> {
+    let bytes = random_bytes(16)?;
+    let salt =
+        SaltString::encode_b64(&bytes).map_err(|_| Error::new(500, "password salt failed"))?;
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|hash| hash.to_string())
+        .map_err(|_| Error::new(500, "password hashing failed"))
 }
 
 fn verify(stored: &str, value: &Value) -> Result<()> {
-    if let Some(hash) = value
-        .as_str()
-        .zip(stored.split('$').nth(2))
-        .and_then(|(p, s)| password_hash(p, s))
-    {
-        if equal(hash.as_bytes(), stored.as_bytes()) {
-            return Ok(());
-        }
-    }
-    Err(Error::new(403, "invalid password"))
+    let Some(candidate) = value.as_str() else {
+        return Err(Error::new(403, "invalid password"));
+    };
+    let parsed = PasswordHash::new(stored).map_err(|_| Error::new(403, "invalid password"))?;
+    Argon2::default()
+        .verify_password(candidate.as_bytes(), &parsed)
+        .map_err(|_| Error::new(403, "invalid password"))
 }
 
 struct Auth {
@@ -281,7 +252,7 @@ impl Server {
                         .and_then(Value::as_str)
                         .filter(|s| s.chars().count() >= 8 && !s.trim().is_empty())
                         .ok_or("new_password must contain at least 8 characters")?;
-                    password_hash(password, &random_hex::<16>()?).unwrap()
+                    hash_password(password)?
                 };
                 auth = self.auth.lock().unwrap();
                 if stored != auth.password || !auth.authorized(host, digest) {
@@ -727,13 +698,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pbkdf2_sha256_known_answer() {
-        let key = derive(b"password", b"salt", 2);
-        let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(
-            hex,
-            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
-        );
+    fn argon2_password_round_trip_uses_unique_salts() {
+        let secret = random_hex::<16>().unwrap();
+        let other = random_hex::<16>().unwrap();
+        let first = hash_password(&secret).unwrap();
+        let second = hash_password(&secret).unwrap();
+        assert_ne!(first, second);
+        assert!(first.starts_with("$argon2id$"));
+        assert!(verify(&first, &json!(secret)).is_ok());
+        assert!(verify(&first, &json!(other)).is_err());
     }
 
     #[test]
