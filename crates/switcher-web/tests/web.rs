@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use switcher_control::Service;
+use switcher_control::{serve, LocalToken};
 use switcher_state::{StateStore, BOOLEAN_SETTINGS};
-use switcher_web::serve;
 
 struct Server {
     addr: SocketAddr,
@@ -27,9 +27,10 @@ impl Server {
         ));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("test.db");
+        let token = LocalToken::load_or_create(&path).unwrap();
         let worker = thread::spawn(move || {
             let service = Service::new(StateStore::open(path).unwrap());
-            serve(listener, service).unwrap();
+            serve(listener, service, token).unwrap();
         });
         Self {
             addr,
@@ -43,6 +44,8 @@ impl Server {
         socket
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
+        let token = fs::read_to_string(self.dir.join("test.db.token")).unwrap();
+        let headers = format!("{headers}\r\nAuthorization: Bearer {token}");
         let request = format!(
             "{method} {path} HTTP/1.1\r\n{headers}\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
@@ -117,8 +120,8 @@ impl Drop for Server {
             if let Ok(mut socket) = TcpStream::connect(self.addr) {
                 let _ = write!(
                     socket,
-                    "POST /api/quit HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{}}",
-                    self.addr
+                    "POST /api/quit HTTP/1.1\r\nAuthorization: Bearer {}\r\nHost: {}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{}}",
+                    fs::read_to_string(self.dir.join("test.db.token")).unwrap(), self.addr
                 );
             }
             let _ = worker.join();
@@ -318,7 +321,7 @@ fn accounts_settings_and_provider_order_survive_http_edits() {
     server.api("PATCH", &path, json!({"reserve":96}), 400);
     server.api("PATCH", &path, json!({"end_date":"2000-01-01"}), 400);
     server.api("PATCH", "/api/settings", json!({"unknown":true}), 400);
-    server.api("POST", &format!("{path}/use-reset"), json!({}), 404);
+    server.api("POST", &format!("{path}/use-reset"), json!({}), 400);
     assert_eq!(server.state(), state);
     server.api("POST", "/api/providers/opencode/show", json!({}), 200);
     server.api("PATCH", &path, json!({"reserve":0,"end_date":""}), 200);

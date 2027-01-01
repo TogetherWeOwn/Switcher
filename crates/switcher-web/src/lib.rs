@@ -1,6 +1,3 @@
-//! Embedded, loopback-only desktop UI for the local management service.
-//! See `examples/dashboard.rs` for starting a standalone instance.
+//! Embedded UI served by the authenticated switcher-control listener.
 mod assets;
-mod server;
-
-pub use server::serve;
+pub use assets::get;

@@ -1,9 +1,18 @@
 //! Single-writer local management. No provider transports or credentials.
 mod accounts;
 mod enrollment;
+mod harness;
 mod http;
+mod lifecycle;
 mod local_file;
+mod remote;
 mod skill;
+mod telemetry;
+use accounts::now;
+pub use harness::launch_env;
+use std::path::PathBuf;
+use switcher_desktop::{Desktop, LinuxDesktop};
+use switcher_linux::{AwakeController, LinuxFs, MetricsReader, SystemClock, SystemdInhibit};
 
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -65,6 +74,12 @@ pub struct Service {
     logins: HashMap<String, enrollment::Login>,
     closed_logins: VecDeque<String>,
     quitting: bool,
+    awake: AwakeController<SystemdInhibit, LinuxFs, SystemClock>,
+    awake_options: switcher_linux::AwakeOptions,
+    metrics: MetricsReader<LinuxFs, SystemClock>,
+    remote: remote::Remote,
+    desktop: Option<Desktop>,
+    archive: Option<switcher_usage::Archive>,
 }
 
 impl Service {
@@ -74,7 +89,20 @@ impl Service {
             logins: HashMap::new(),
             closed_logins: VecDeque::new(),
             quitting: false,
+            awake: AwakeController::new(SystemdInhibit::default(), LinuxFs, SystemClock),
+            awake_options: Default::default(),
+            metrics: MetricsReader::new(LinuxFs, SystemClock),
+            remote: remote::Remote::default(),
+            desktop: None,
+            archive: None,
         }
+    }
+
+    fn home(&self) -> Result<PathBuf> {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| Error::new(409, "set an absolute HOME"))
     }
 
     fn settings(&self) -> Result<Value> {
@@ -98,13 +126,40 @@ impl Service {
     }
 
     pub fn handle(&mut self, method: &str, target: &str, body: &Value) -> Result<Value> {
+        if method != "GET"
+            && !matches!(target, "/api/handback" | "/api/quit")
+            && self
+                .store
+                .get_settings()?
+                .get("handed_back")
+                .is_some_and(|s| s == "true")
+        {
+            return Err(Error::new(409, "Switcher is handed back"));
+        }
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        if path.starts_with("/v0/management/") {
+            return self.hub(method, path, body);
+        }
+        if let Some(api) = target.strip_prefix("/phone/") {
+            return self.phone_request(None, method, &format!("/{api}"), body.clone());
+        }
         let parts: Vec<_> = path
             .strip_prefix("/api/")
             .unwrap_or("")
             .split('/')
             .collect();
         match (method, parts.as_slice()) {
+            (_, ["tokens" | "insights", ..]) => self.usage(method, &parts, query, body),
+            (_, ["awake" | "system", ..]) => self.linux(method, &parts, body),
+            (_, ["remote" | "phone", ..]) => self.sharing(method, &parts, body),
+            (_, ["desktop-relay", ..]) | ("POST", ["claude", "sync"]) => {
+                self.desktop(method, path, body)
+            }
+            (_, ["antigravity", "local", rest @ ..]) => self.antigravity(method, rest, body),
+            (_, ["autostart" | "cli-setup" | "update" | "handback", ..]) => {
+                self.lifecycle(method, &parts, body)
+            }
+            ("POST", ["usage", "refresh"]) => self.refresh_all(),
             ("GET", ["state"]) => self.state(),
             ("GET", ["state", "changes"]) => Ok(json!({"revision":self.store.revision()?.0})),
             ("GET", ["settings"]) => self.settings(),
@@ -161,4 +216,15 @@ impl Service {
             _ => Err(Error::new(404, "unknown management route")),
         }
     }
+}
+
+fn confirmed(body: &Value) -> Result<()> {
+    if body["confirmed"] != true {
+        return Err("explicit confirmation required".into());
+    }
+    Ok(())
+}
+
+fn missing() -> Error {
+    Error::new(404, "unknown management route")
 }

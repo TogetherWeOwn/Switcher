@@ -35,12 +35,19 @@ class ApiError extends Error {
 }
 
 async function api(path, method = "GET", data, signal) {
+  const headers = data ? { "Content-Type": "application/json" } : {};
+  const token = path === "auth/login" ? data.token : sessionStorage.getItem("switcher.session");
+  if (token) headers.Authorization = "Bearer " + token;
   const response = await fetch("/api/" + path, {
     method, signal, mode: "same-origin", redirect: "error", cache: "no-store",
-    headers: data ? { "Content-Type": "application/json" } : {},
-    body: JSON.stringify(data)
+    headers,
+    body: JSON.stringify(path === "auth/login" ? {} : data)
   });
   const result = await response.json();
+  if (response.status === 401 && path !== "auth/login") {
+    sessionStorage.removeItem("switcher.session");
+    if (location.pathname !== "/login") location.replace("/login" + (location.pathname === "/compact" ? "?compact" : ""));
+  }
   if (!response.ok) throw new ApiError(response.status, result.error || "Request failed");
   return result;
 }
@@ -239,15 +246,16 @@ function accountCard(account) {
   actions.append(
     button("Reauthenticate", () => startLogin({provider: account.provider, account_id: account.id})),
     button("Use banked reset", () => confirmAction("Use a banked reset?",
-      "This may spend one reset. Bank status is currently unknown.", "Use reset", () =>
+      account.banked_reset_available ? "Spend one observed reset credit on this account?" : "No available credit has been confirmed. Refresh usage first.", "Use reset", () =>
         mutate(async () => {
           try {
-            await write(path + "/use-reset", {quota_revision: account.quota_revision});
+            await write(path + "/use-reset", {confirmed: true, quota_revision: account.quota_revision, account_revision: account.account_revision});
           } catch (error) {
             if (error.status === 404) throw new ApiError(404, "Banked resets are unavailable for this account.");
             throw error;
           }
         }, "Reset requested"))),
+    button("Refresh usage", () => mutate(() => write(path + "/refresh"), "Harness check complete")),
     button("Remove", () => confirmAction("Remove account?",
       `Remove this ${providers[account.provider]} account and its local settings? This cannot be undone.`,
       "Remove", () => mutate(() => write(path, {}, "DELETE"), "Account removed")), "danger")
@@ -416,6 +424,8 @@ function initEnrollment() {
   method.onchange = () => {
     key.value = "";
     toggleField(key, method.value === "key");
+    toggleField($("#profile"), method.value === "import");
+    toggleField($("#native-id"), method.value === "import");
     $("#begin").textContent = {login: "Start login", import: "Import account", key: "Add key"}[method.value];
   };
   form.onsubmit = event => {
@@ -429,6 +439,8 @@ function initEnrollment() {
         key.value = "";
         await request;
       } else {
+        data.profile = $("#profile").value;
+        if ($("#native-id").value) data.native_id = $("#native-id").value;
         await write("login/import", data);
       }
       form.reset();
@@ -449,10 +461,10 @@ function initEnrollment() {
     $("#unlock").onsubmit = event => {
       event.preventDefault();
       mutate(async () => {
-        const request = write("auth/login", {password: $("#password").value});
+        const request = write("auth/login", {token: $("#password").value.trim()});
         $("#password").value = "";
-        await request;
-        location.assign("/");
+        sessionStorage.setItem("switcher.session", (await request).session);
+        location.assign(location.search === "?compact" ? "/compact" : "/");
       }, "Unlocked");
     };
   }
@@ -553,6 +565,33 @@ function initSettings() {
     $("#settings").showModal();
     refresh();
   };
+  $("#import-logs").onclick = () => mutate(() => write("tokens/refresh"), "Local log import complete");
+  $("#check-update").onclick = () => mutate(async () => {
+    const result = await write("update/check");
+    $("#release").textContent = result.version + (result.available ? " available" : " installed");
+  }, "Signature verified");
+  $("#install-update").onclick = () => confirmAction("Install signed update?",
+    "Replace the installed binary with the verified local bundle. Restart to use the new version.",
+    "Install", () => mutate(() => write("update", {confirmed:true}), "Installation checked"));
+  $("#test-codex").onclick = () => mutate(() => write("cli-setup/codex/test"), "Codex identity and rate limits verified");
+  $("#enable-codex").onclick = () => mutate(() => write("cli-setup/codex/install"));
+  $("#restore-codex").onclick = () => confirmAction("Restore Codex?", "Undo managed config edits and stop overriding CODEX_HOME on new launches.", "Restore",
+    () => mutate(() => write("cli-setup/codex/restore")));
+  $("#agy-local").onclick = () => mutate(() => write("antigravity/local/mode", {mode:"local"}));
+  $("#agy-multi").onclick = () => confirmAction("Use multiple profiles?", "Allow the selected profile to control new Antigravity launches.",
+    "Enable", () => mutate(() => write("antigravity/local/mode", {mode:"multi", confirmed:true})));
+  $("#agy-sync").onclick = () => mutate(() => write("antigravity/local/sync"));
+  $("#agy-off").onclick = () => mutate(() => write("antigravity/local/disable"));
+  for (const [id,path] of [["host-access","remote/host"],["phone-access","phone/access"]]) {
+    $("#" + id).onchange = e => mutate(() => write(path,{enabled:e.target.checked}));
+  }
+  const lock = all => mutate(async () => {
+    await write(all ? "auth/sessions" : "auth/logout", {}, all ? "DELETE" : "POST");
+    sessionStorage.removeItem("switcher.session");
+    location.replace("/login");
+  }, "Locked");
+  $("#logout").onclick = () => lock(false);
+  $("#revoke-all").onclick = () => lock(true);
   $("#preferences").onchange = event => {
     const {name, checked} = event.target;
     if (busy) return renderSettings();
@@ -673,19 +712,41 @@ async function readView(signal) {
     const status = await get("auth/status");
     return () => {
       $("#access").textContent = !status ? "Password protection unavailable on this local service." :
-        status.locked ? "Enter the local password to continue." : "Unlocked";
+        status.locked ? "Paste the contents of your private state.db.token file to unlock this tab." : "Unlocked";
       $("#unlock").hidden = !status?.locked;
       $("#add").hidden = !!status?.locked;
     };
   }
   if ($("#settings")?.open) {
-    const [awake, autostart, update] = await Promise.all(["awake", "autostart", "update"].map(get));
+    const [awake, autostart, update, setup, handback, agy, remote, phone] = await Promise.all(
+      ["awake", "autostart", "update", "cli-setup", "handback", "antigravity/local", "remote", "phone"].map(get));
     return () => {
       for (const [id, value] of [["awake", awake], ["autostart", autostart]]) {
         $("#" + id).disabled = !value;
         $("#" + id).checked = !!value?.enabled;
       }
       $("#desktop-status").hidden = !!awake && !!autostart;
+      $("#setup-status").textContent = "Codex · " + setup.codex + (setup.managed_profiles ? " · Managed profiles" : " · Native launch");
+      $("#handback").textContent = handback.handed_back ? "Re-enable management" : "Hand back";
+      $("#handback").onclick = () => confirmAction($("#handback").textContent + "?",
+        handback.handed_back ? "Restore managed launchers." : "Suspend launchers and restore native configuration. An eligible selected file login may be transferred if the native login is missing.",
+        "Continue", () => mutate(() => write("handback", {enabled: !handback.handed_back, confirmed:true})));
+      $("#agy-status").textContent = "Antigravity · " + agy.mode + (agy.usage ? " · " + agy.usage.status_line : "");
+      $("#host-access").checked = remote.enabled;
+      $("#phone-access").checked = phone.enabled;
+      $("#devices").replaceChildren();
+      for (const device of [...phone.devices, ...remote.devices]) {
+        const row = el("div", null, "actions");
+        row.append(el("small", (device.name || device.id) + " · " + (device.state || (device.revoked ? "revoked" : "paired"))));
+        if (device.state === "pending") {
+          for (const action of ["approve","deny"]) row.append(button(action, () => mutate(() => write("phone/" + action, {id:device.id}))));
+        } else if (device.state === "approved" || device.revoked === false) {
+          const base = device.state ? "phone" : "remote/host";
+          row.append(button("Revoke", () => confirmAction("Revoke access?", "Disconnect this device.", "Revoke",
+            () => mutate(() => write(base + "/devices/" + encodeURIComponent(device.id), {}, "DELETE")))));
+        }
+        $("#devices").append(row);
+      }
       $("#update").textContent = update?.status || "Update status unavailable";
     };
   }

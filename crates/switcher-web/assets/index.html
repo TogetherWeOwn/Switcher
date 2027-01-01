@@ -35,7 +35,7 @@
   </section>
   <section id="usage" role="tabpanel" aria-labelledby="tab-usage" tabindex="0" hidden>
     <div class="heading">
-      <h1>Usage</h1>
+      <h1>Usage</h1><button id="import-logs">Import local usage logs</button>
       <div class="actions">
         <label>Range<select id="usage-range"><option value="today">Today</option><option selected>7d</option><option>30d</option><option>90d</option></select></label>
         <label>Measure<select id="measure"><option value="cost">Cost</option><option value="tokens">Tokens</option></select></label>
@@ -49,7 +49,7 @@
       <h1>Insights</h1>
       <div class="actions">
         <label>Range<select id="insight-range"><option>7d</option><option selected>30d</option><option>90d</option><option>365d</option><option value="all">All</option></select></label>
-        <label>Burn rate<select id="burn"><option>1d</option><option selected>7d</option><option>30d</option></select></label>
+        <label>Burn rate<select id="burn"><option>1h</option><option>3h</option><option selected>6h</option><option>24h</option></select></label>
         <label>Forecast<select id="forecast"><option>1d</option><option selected>7d</option><option>30d</option></select></label>
       </div>
     </div>
@@ -136,6 +136,35 @@
     <label><input type="checkbox" id="autostart" disabled> Start on login</label>
     <p id="desktop-status">Power and startup controls unavailable</p>
     <p id="update">Update status unavailable</p>
+    <div class="actions">
+      <button id="check-update">Check signed bundle</button>
+      <button id="install-update">Install update</button>
+    </div>
+    <output id="release"></output>
+  </section>
+  <section>
+    <h3>Harness management</h3>
+    <p id="setup-status"></p>
+    <div class="actions">
+      <button id="enable-codex">Use selected profile</button>
+      <button id="test-codex">Check Codex identity</button>
+      <button id="restore-codex">Use native Codex</button>
+      <button id="handback">Hand back</button>
+    </div>
+    <p id="agy-status"></p>
+    <div class="actions">
+      <button id="agy-local">Use local mode</button>
+      <button id="agy-multi">Use multiple profiles</button>
+      <button id="agy-sync">Sync Antigravity</button>
+      <button id="agy-off">Disable</button>
+    </div>
+  </section>
+  <section>
+    <h3>Local access</h3>
+    <label><input id="host-access" type="checkbox"> Enable local pairing</label>
+    <label><input id="phone-access" type="checkbox"> Allow phone sessions</label>
+    <div id="devices"></div>
+    <div class="actions"><button id="logout">Lock this session</button><button id="revoke-all">Lock all browser sessions</button></div>
     <div class="actions"><a href="/login">Login &amp; enrollment</a><button class="danger" id="quit">Quit Switcher</button></div>
   </section>
 </dialog>

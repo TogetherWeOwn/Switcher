@@ -95,6 +95,21 @@ impl Drop for Browser {
 fn browser_controls_and_stale_replies() {
     let server = Server::new();
     let browser = Browser::open();
+    browser.post(
+        "/url",
+        json!({"url":format!("http://{}/login",server.addr)}),
+    );
+    browser.post("/execute/sync",json!({"script":"document.getElementById('password').value=arguments[0];document.getElementById('unlock').requestSubmit();","args":[fs::read_to_string(server.dir.join("test.db.token")).unwrap()]}));
+    for _ in 0..100 {
+        if browser.post(
+            "/execute/sync",
+            json!({"script":"return location.pathname","args":[]}),
+        ) == "/"
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
     for path in ["/", "/compact", "/login"] {
         browser.post(
             "/url",

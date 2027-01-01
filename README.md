@@ -1,8 +1,8 @@
 # Switcher
 
-Switcher is a planned Rust port of [00xmario/Switcher](https://github.com/00xmario/Switcher) for Linux. It will put every graphical control in a web UI. Switcher manages accounts and switching. Only the supported official harnesses use authentication to communicate with providers and originate provider requests.
+Switcher is a Rust port in development of [00xmario/Switcher](https://github.com/00xmario/Switcher) for Linux. It will put every graphical control in a web UI. Switcher manages accounts and switching. Only the supported official harnesses use authentication to communicate with providers and originate provider requests.
 
-**Research stage.** This repository contains the design, source inventory, and verification plan. There is no installable Switcher release here.
+**Offline integration stage.** Build with `cargo build --locked -p switcher-cli` and run `target/debug/switcher serve`. See [local access and profile setup](docs/plan.md#loopback-authentication-and-profiles) and the [P19 verification record](docs/parity.md#implementation--verification-status). Release acceptance remains open.
 
 ## What should work
 

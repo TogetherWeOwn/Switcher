@@ -17,6 +17,10 @@ switcher-control = { path = "../switcher-control" }
 switcher-domain = { path = "../switcher-domain" }
 switcher-launch = { path = "../switcher-launch" }
 switcher-state = { path = "../switcher-state" }
+switcher-lifecycle = { path = "../switcher-lifecycle" }
+switcher-harness-antigravity = { path = "../switcher-harness-antigravity" }
 
 [dev-dependencies]
 switcher-contract = { path = "../switcher-contract" }
+ed25519-dalek = { version = "2", default-features = false }
+sha2 = "0.10"
