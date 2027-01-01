@@ -1,6 +1,6 @@
 # Offline design experiments
 
-These are disposable Linux experiments. They use synthetic selections A and B and an inert local process. No official CLI, API request, private profile, upstream code, or browser is involved. Nothing here is an installer. The Rust fixture passes arguments to Python. Use only the bundled test driver in a fresh temporary directory.
+These are disposable Linux experiments. They use synthetic selections A and B and an inert local process. No official CLI, API request, private profile, upstream code, or browser is involved. Nothing here is an installer. The Rust fixture passes arguments to Python. Use only the bundled test driver in a fresh temporary directory. These instructions describe how to reproduce these particular tests. Other development methods are subject to the same [project requirements](../AGENTS.md#project-requirements).
 
 ## Process identity
 
@@ -16,7 +16,7 @@ The reference is a direct launch. The other cases run a Rust launcher that reads
 
 All five consecutive rounds produced these observations with Rust 1.101.0 and Python 3.12.3 on Linux. Each mode also preserved a non-UTF-8 argument, working directory, binary pipe contents, separate stderr, exit code 37, and terminal detection on stdin. The first process still reported A after a new process saw B.
 
-The caller's exit status alone would have hidden the surviving child. Prefer `exec`. This test does not rule out a more complex supervisor. It does not test job control, terminal resizing, complete signal disposition, session resume, actual billing identity, or T3 Code. A selected label stands in for a process environment choice only.
+The caller's exit status alone would have hidden the surviving child. This supports trying `exec` first. This test does not rule out a more complex supervisor. It does not test job control, terminal resizing, complete signal disposition, session resume, actual billing identity, or T3 Code. A selected label stands in for a process environment choice only.
 
 ### Reproduce the launch comparison
 
@@ -118,7 +118,7 @@ wait same_pid False term -15 child_stderr ff00
 
 The test compares querying the same committed record through a local Unix socket and reading it from SQLite. Both returned A, then B. A reader saw A during an uncommitted switch and after rollback. A stale write based on revision 1 changed zero rows. After clean shutdown the socket refused the connection and the reader still returned B at revision 2.
 
-This test used a single local database and separate connections. It did not simulate power loss, schema migration, stale remote grants, file replacement, filesystem faults, or concurrent process crashes. Never use an offline cache as authority for revoked or remote access.
+This test used a single local database and separate connections. It did not simulate power loss, schema migration, stale remote grants, file replacement, filesystem faults, or concurrent process crashes. A local selection surviving a restart gives no evidence that a remote grant is still valid.
 
 Save as `state.py` and run `/usr/bin/python3 -I -S state.py` in the disposable directory.
 
@@ -175,4 +175,4 @@ service stopped: socket refused, snapshot ('B', 2)
 
 ## What still needs proof
 
-The experiments establish process and storage properties only. A CLI might select accounts through another mechanism, relocate history when its profile changes, or depend on the exact executable path. The next experiment uses a real client with an inert target in an isolated environment. Provider compatibility and relay fidelity remain unverified.
+The experiments establish process and storage properties only. A CLI might select accounts through another mechanism, relocate history when its profile changes, or depend on the exact executable path. A proposed follow-up uses a real client with an inert target in an isolated environment. Provider compatibility and relay fidelity remain unverified.

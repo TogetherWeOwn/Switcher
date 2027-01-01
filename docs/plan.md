@@ -1,19 +1,19 @@
 # Implementation plan
 
-Give Linux users one web UI for their accounts and one executable path per official CLI. The first demonstration should show an account change in Codex through an unchanged client. Prove what happens to a new process and an existing chat separately.
+Recreate the upstream workflows in Rust on Linux, put all graphical controls on the web and support transparent switching through the official harnesses. A useful first demonstration would change Codex accounts through an unchanged client. Compare a new process with a second chat on a running server.
 
-**Research stage.** P01 through P19 are proposed units of review, not open pull requests. None has passed product acceptance. See the [decision log](decisions.tsv) and [offline experiments](experiments.md) for completed work.
+**Research stage.** The [project requirements](../AGENTS.md#project-requirements) and [upstream behavior](parity.md) define the target. P01 through P19 propose a way to organize the work. File paths, sequencing, experiments and measures can change as we learn. They do not prescribe a PR count or add approval gates. No unit has passed product acceptance. See the [scope audit](scope.md), [decision log](decisions.tsv) and [offline experiments](experiments.md).
 
 ## Order and scope
 
-Start with the unmodified client and official executable as the comparison. Verify the smallest launch path before building the rest of the dashboard. Treat authentication, concurrent identity, spending, and public distribution as high-risk decisions.
+Use the unmodified client with the official executable as the comparison for the shim. Compare management features, settings and UI against the pinned Switcher reference. For each experiment, identify what the result would establish and which alternatives remain if it fails.
 
-| Unit | Depends on | Proposed files owned by the unit | Result |
+| Unit | Suggested starting point | Candidate files | Result |
 | --- | --- | --- | --- |
 | P01 | Planning baseline | `Cargo.toml`, `tests/fixtures`, `tests/contract`, CI | Offline comparison and evidence collection |
 | P02 | P01 | `crates/launch`, `tests/process` | Transparent native launch |
-| P03 | P01 | `crates/domain`, `crates/state`, `tests/policy` | Atomic picks and deterministic policy |
-| P04 | P02, P03 | `crates/control`, `crates/switcher`, `skill` | User service, management CLI, and agent skill |
+| P03 | P01 | `crates/domain`, `crates/state`, `tests/policy` | Account state, selection, fallback and switching policy |
+| P04 | P02, P03 | `crates/control`, `crates/switcher`, `skill` | Account workflows, user service, management CLI and agent skill |
 | P05 | P04 | `crates/harness/codex`, `tests/codex` | First full official CLI and T3 compatibility case |
 | P06 | P04 | `crates/harness/claude`, `tests/claude` | Claude Code terminal and SDK |
 | P07 | P04 | `crates/harness/antigravity`, `tests/antigravity` | Manual selection and quota |
@@ -24,125 +24,125 @@ Start with the unmodified client and official executable as the comparison. Veri
 | P12 | P04 | `crates/web`, `tests/web` | Dashboard, settings, login, and compact panel |
 | P13 | P03, P12 | `crates/usage`, usage and insights views | History, costs, and forecasts |
 | P14 | P12 | `crates/linux`, load and power views | Load, keep awake, and alerts |
-| P15 | P05, P06, P07 | `tests/continuity`, native transitions in relevant adapters | Live switching and refusal behavior |
+| P15 | P03 and relevant adapters | `tests/continuity`, affected adapters | Live switching, failover, resets and recovery |
 | P16 | P04, P12 | `crates/remote`, phone and sharing views, `tests/peers` | Sharing, phone, and hub compatibility |
-| P17 | P06, P12 | `crates/desktop`, Desktop view, `tests/desktop` | Desktop feasibility and supported controls |
+| P17 | P06, P12 | `crates/desktop`, Desktop view, `tests/desktop` | Desktop routing, switching and session sync |
 | P18 | P04, P12 | `packaging`, `crates/lifecycle`, `tests/lifecycle` | Install, updates, rollback, and hand-back |
 | P19 | P01 through P18 | `docs/parity.md`, sanitized acceptance records | Per-capability verdict and release decision |
 
-P02 and P03 can branch independently after P01. P05 through P12 can proceed independently on P04. Start with P05 to find shared problems early. P13, P14, P16, P17, and P18 can use fixtures until live dependencies are available. Add a P15 case for each later adapter that supports a running handoff. Coordinate overlapping changes through the owner of the affected type.
+P02 and P03 could proceed in parallel. Provider investigations, UI work and early tests of running sessions can start with the interfaces or fixtures they need. The first proposed end-to-end case is P05 because T3 Code can share a process across chats. Exercise P15 wherever upstream switches or recovers during work.
 
-The first estimate is 19 review units, including seven provider investigations. Budget one engineering day per provider for the initial feasibility attempt, then reassess from evidence. This is a proposed investigation budget, not an implementation estimate or permission to spend money.
+A gap in a candidate solution leaves the corresponding workflow open. For example, if an official status command lacks a quota field, investigate other sources under the [observation rules](architecture.md#observation-and-forwarding). The missing field does not remove quota support from the target.
 
-## Common verification contract
+## Verification approach
 
-Use the [development boundary](../AGENTS.md) at every step. Test code may start an authorized, supported official CLI. Test code may never originate a provider request, hold provider credentials, or replay a captured exchange. Public CI gets synthetic cases only. Isolate untrusted code and browser work. Keep live proof private.
+The [provider rules](../AGENTS.md#provider-access-throughout-development-and-operation) apply to every experiment. A test can exercise account management or drive an authorized official harness. Only the supported official harness can originate provider requests and use provider authentication to communicate with a provider. The byte and inspection rules apply during development too.
 
-Apply this checklist to each unit below. A test on an inert process certifies only the property it exercises.
+Choose tests that answer the question at hand. Offline fixtures, isolated reference tests, real clients and authorized live checks provide different kinds of evidence. A launch fixture can establish process behavior while leaving account identity unknown.
 
-- [ ] Start at the listed dependencies. Record base and candidate revisions, versions, distribution, client mode, account class without identity, and allowed data source.
-- [ ] Change the listed responsibility and its tests. Update the linked commands, documentation, agent skill, and view contract where they expose that change.
-- [ ] Run the offline case, its negative control, and the live case on the actual interface. Exercise interruption, delay, and repetition where applicable. Record expected and observed behavior, including failed attempts.
-- [ ] Measure the listed cost on the base first and the candidate second. Compare against direct native execution for new launch paths. Use identical fixtures, alternate runs, and record variance and failures. Avoid live provider calls for timing. No baseline means the cost check remains open.
-- [ ] Require independent review against the exact head and current base. Require owner review of changed interactions before landing. P01 is infrastructure. P02 through P18 can affect interactions. P19 requires an explicit release decision. Preserve CI and all existing protections.
+- [ ] Record relevant versions, environment, client mode, account class without identity and source of evidence.
+- [ ] Compare affected actions across the command line, agent skill, dashboard, phone and sharing views as applicable.
+- [ ] Exercise success, failure, interruption, delay and repetition where relevant. Include controls that expose an incorrect result. Record verification gaps.
+- [ ] Measure latency, work and side effects against an appropriate baseline. Investigate regressions against observed user impact. Benchmark cutoffs and sample sizes remain open. Preserve upstream product timers and thresholds.
+- [ ] Follow applicable isolation, authorization, privacy, CI, independent review and release protections. Keep secrets, private proof and unresolved security findings off public runners and out of public commits.
 
-The numeric regression limits below are proposed engineering budgets. For time comparisons, use the median of five alternating batches of 30 operations. Record slower outliers and errors separately. A failure, lost action, extra provider request, or different protocol byte fails regardless of speed.
+Check provider traffic fidelity separately from CLI compatibility. For any relay, compare both directions byte-for-byte. Preserve the requirement to avoid reading traffic whenever a feature can work without it. Compare the caller's behavior with a direct launch, including exact bytes wherever its protocol depends on them. Account for legitimate differences such as timestamps, selected account and session identifiers.
 
 ## P01 to P04 · establish the comparison
 
 ### P01 · Evidence first
 
-- [ ] Freeze the [inventory](research.md#reproduce-the-inventory), help and option contracts, and source-based UI references. Build a no-network Linux fixture for pipes, PTYs, early EOF, binary arguments, and repeated events. Require Cargo formatting, lint, and test checks before product work.
-- [ ] Run an inert executable directly. Verify the comparator catches a changed byte, extra stderr, altered exit, and a dropped signal. Establish the direct official baseline only in an authorized private environment.
-- [ ] Compare fixture executions to the direct script. Fail if one intended invocation becomes two or any network request occurs.
+- [ ] Capture the [inventory](research.md#reproduce-the-inventory), help and option contracts, and source-based UI references. Build a no-network Linux fixture for pipes, PTYs, early EOF, binary arguments and repeated events. Set up Cargo formatting, lint and test checks.
+- [ ] Run an inert executable directly. Verify the comparator catches a changed byte, extra stderr, altered exit and a dropped signal. Use an authorized environment for observations from real clients.
+- [ ] Compare fixture executions to the direct script. Check that the fixture itself runs once and stays offline. A wrapper with additional internal processes needs a separate compatibility comparison.
 
 ### P02 · One executable path per CLI
 
-- [ ] Implement name dispatch, explicit absolute target, self-reference rejection, and Unix process replacement. Run through a shell, pipes, a PTY, and T3 Code's process discovery in isolation.
-- [ ] Compare direct and shim behavior for binary output, terminal resize, interrupts, working directory, child cleanup, a missing binary, and a bad link. Stop on a mismatch. Preserve configured callers without any extra flag.
-- [ ] Measure additional launch-to-first-byte time with an inert target. Investigate and fail above 10 ms median added latency.
+- [ ] Try name dispatch, an explicit absolute target, self-reference rejection and Unix process replacement. Compare with supervision for persistent clients. Exercise a shell, pipes, a PTY and T3 Code's process discovery in isolation.
+- [ ] Compare binary output, terminal resize, interrupts, working directory, child cleanup, missing binary and bad link. Verify an existing application can keep its configuration apart from the binary path.
+- [ ] Measure launch-to-first-byte overhead and variation with an inert target. Investigate delays visible to callers.
 
 ### P03 · Account choices and observations
 
-- [ ] Encode [F01 to F07](parity.md#account-management-and-switching) as pure event decisions over a controlled clock. Use one transaction for selection and revision. Reject old observations and conflicting writes.
-- [ ] Run two readers while alternating profiles. Kill the writer before and after commit, repeat a manual pick, and deliver an earlier refresh last. Observe only a coherent old or new binding. No stale switch or duplicate action.
-- [ ] Compare read time against a committed single-row read. Fail above 5 ms median additional latency or one mixed revision in 1,000 alternating reads.
+- [ ] Model [F01 to F07](parity.md#account-management-and-switching) with a controlled clock. Try one transaction for selection and revision. Test unusable active accounts against upstream fallback, separately from corrupt configuration.
+- [ ] Run concurrent readers while alternating profiles. Interrupt the writer around commit, repeat a manual pick and deliver an earlier refresh last. Check for mixed state, stale switches and duplicate effects.
+- [ ] Compare read time against a committed single-row read. Vary concurrency, account count and storage conditions.
 
 ### P04 · One management path
 
-- [ ] Serve typed local operations, login protections, CLI output, filtered change events, and the agent skill. Preserve management exit codes and confirmations. Keep provider actions unavailable until independently proven.
-- [ ] Use the real `switcher` command with two synthetic profiles. Change selection, reopen state, stop the service, and verify an eligible local selection still launches. Test missing and corrupt bindings and a delayed write. Reject secret-taking operations before any prompt.
-- [ ] Compare idle and watching states. Fail if one user command produces more than one mutation or an idle service starts a provider client without an enabled feature.
+- [ ] Cover the [management CLI and account actions](parity.md#account-management-and-switching), including `add-key`, login completion, import, native synchronization, removal and reauthentication. Preserve JSON, exit codes, confirmations and the agent skill.
+- [ ] Try local operations from the CLI and web UI. Test both `add-key` inputs, cancellation, failure, delayed completion, re-enrollment and rollback with synthetic accounts. Verify which work continues if the service restarts. Compare with the real account workflows under the provider rules.
+- [ ] Compare idle and watching states. Distinguish intended background operations, including scheduled harness activity, from duplicate actions or unexpected work.
 
-## P05 to P11 · one provider per change
+## P05 to P11 · provider investigations
 
-Apply this checklist separately to each row. See the [provider assessment](providers.md) for missing fields and disqualifying results.
+Apply relevant checks to each row. See the [provider assessment](providers.md) for missing fields, vendor limitations and alternatives.
 
-- [ ] Test explicit caller configuration, default installation, conflicting selection, unavailable native support, stale data, and an unknown CLI version against fixtures.
-- [ ] Record direct results on the authorized official CLI, then change only the executable path in the same client. Compare two disposable official profiles where supported. Verify native sign-in, profile A, profile B, two simultaneous clients, a resumed session, and cancellation.
-- [ ] Test the row-specific case below. Verify each supported capability independently. Preserve original errors. A failure to verify the identity keeps selection open even if the command exits successfully.
-- [ ] Repeat P02's launch budget per executable with inert fixtures. Fail on any extra launch for help or version, any management work inserted into a caller session, or any unrequested provider action.
+- [ ] Compare explicit caller configuration, default installation, conflicting selection, stale data and different CLI versions. Test alternatives if a candidate selector is absent.
+- [ ] Compare direct use and a change of only the binary path in the same client. Exercise enrollment, import, A/B selection, concurrent clients, resumed work and cancellation. Compare native profiles with other account management options as appropriate.
+- [ ] Test the row-specific case below. Record the evidence for each capability separately. A successful command alone cannot verify account identity.
+- [ ] Compare startup, help and version behavior against the direct CLI. Trace unexpected work, prompts and side effects. Evaluate any extra process by its effect on the client and the provider rules.
 
-| Unit | Native case and success condition |
+| Unit | Proposed compatibility case |
 | --- | --- |
-| P05 | T3 Code starts `codex app-server` through its custom path. A fresh process uses the selected profile. Existing chats, config, history, skills, approvals, and usage buckets remain correct. Verify a missing reset list independently from a known empty one. |
-| P06 | Test `claude` in terminal, print, and SDK modes. Verify selected identity, session list, resume, existing status line, and optional windows. Disabling automatic switching preserves manual picks. |
-| P07 | T3 discovery, `agy usage --json` and ACP preserve caller flags and profile state. Missing windows stay unknown. A limit never causes an automatic account change. |
-| P08 | Test an authorized Grok Build plan through its native CLI. Verify period, credit usage, streaming, and interrupted sessions. No separate Switcher session transport. |
-| P09 | Confirm native enrollment selects an actual Go subscription. Show only reported session, weekly and monthly data. Test a different OpenCode product as the negative case. |
-| P10 | Check the [Gemini eligibility notice](providers.md#confirm-entitlement-before-testing-gemini) first. Record the consumer cutoff without attempting a sign-in. For eligible accounts, check project and quota groups. A switch cannot change an active Antigravity profile. A missing group remains unknown. |
-| P11 | Exercise Copilot's own account choices with concurrent sessions. Verify account-level meters independently of session spend. Do not silently use a different billing source. |
+| P05 | T3 Code starts `codex app-server` through its custom path. A fresh process uses the selected profile. Existing chats, config, history, skills, approvals, and usage buckets remain correct. Verify a missing reset list independently from a known empty one. Test the explicit [route check](https://github.com/00xmario/Switcher/blob/a72a92166502d4dd0cd61e33989cd86aa16ddb94/docs/details.md#L460-L465) with the official harness originating the request. |
+| P06 | Test `claude` in terminal, print, and SDK modes. Verify selected identity, session list, resume, existing status line, and optional windows. Check import, native synchronization, relogin and the distinction between automatic exhaustion switching and reserve limits. |
+| P07 | T3 discovery, `agy usage --json` and ACP preserve caller flags and profile state. Missing windows stay unknown. Preserve upstream manual selection, safe local mode and opt-in multi-account use. |
+| P08 | Test an authorized Grok Build plan through its native CLI. Verify period, credit usage, streaming, and interrupted sessions. If a relay is needed, test exact forwarding in both directions. |
+| P09 | Test both CLI and web key enrollment with OpenCode Go. Verify the harness uses the intended subscription. Check session, weekly and monthly meters. Use a different OpenCode product as the negative case. |
+| P10 | Distinguish the [Gemini consumer cutoff](providers.md#confirm-entitlement-before-testing-gemini) from other eligibility and local tests. Check project, account and quota groups. Verify independence from Antigravity. Track missing data. |
+| P11 | Exercise Copilot login import, device enrollment and account changes with concurrent sessions. Verify account-level meters independently of session spend. Check the billing source. |
 
 ## P12 to P19 · complete product workflows
 
 ### P12 · Web UI
 
-- [ ] Rebuild the [four main tabs and compact panel](parity.md#interfaces-and-system-behavior). Include login, settings, appearance, agent tools, controls, and pending or failed actions. Use the same backend as the CLI.
-- [ ] Compare matched viewports with upstream. Test keyboard and touch, narrow widths, two windows, dark mode, custom themes, slow responses and repeated clicks. Require no lost action, stale overwrite, or credential field.
-- [ ] Measure commit to visible selection. Fail if a healthy local change exceeds one second in the median or a hidden tab continues long polling.
+- [ ] Rebuild the [four main tabs and compact panel](parity.md#interfaces-and-system-behavior). Include login, settings, appearance, agent tools, enrollment, switching, controls and pending or failed actions. Compare the management operations across interfaces.
+- [ ] Compare matched viewports with upstream. Test keyboard and touch, narrow widths, two windows, dark mode, custom themes, slow responses and repeated clicks. Check web key entry, import, cancellation and reauthentication against upstream permissions.
+- [ ] Measure time to visible selection. Compare background work when a tab is visible, hidden or disconnected. Preserve [upstream behavior for hidden tabs](https://github.com/00xmario/Switcher/blob/a72a92166502d4dd0cd61e33989cd86aa16ddb94/docs/details.md#L430-L439). Check for lost actions and stale replies.
 
 ### P13 · Usage and Insights
 
-- [ ] Import only approved usage fields. Store provenance and deduplicate by source and record. Compare fixture pricing, optional credits, activity, forecast, and per-device totals with independently calculated values.
-- [ ] Import the same records twice. Rotate the source, restart mid-import, and view totals in the CLI and dashboard. Confirm no prompt storage, loss, or duplicate charge.
-- [ ] Measure records reprocessed on an unchanged second scan. Fail on any duplicate ledger entry or any previously committed record added twice.
+- [ ] Reproduce the upstream CLI log imports, history and forecasts. Compare pricing, optional credits, activity, forecast and per-device totals with independently calculated values.
+- [ ] Import the same records twice. Rotate the source, restart mid-import and view totals in the CLI and dashboard. Check for gaps and double counting. Prefer extracting just the needed fields and keeping private content out of diagnostics.
+- [ ] Measure unchanged records reprocessed on a second scan and check that totals stay correct.
 
 ### P14 · Linux controls
 
 - [ ] Exercise CPU, memory, GPU availability, per-app visibility, fleet layout, reset notifications, inhibitors, and battery thresholds. Stub the clock and system information first.
-- [ ] Verify on an isolated Linux session with an actual supported power manager. Test denied permissions and absent hardware. Cancel and restart a timed hold. No changes to the development host.
-- [ ] Measure app-detail polls while a load view is open and closed. Fail on any new detail poll after the last viewer closes and pending work settles.
+- [ ] Test a supported Linux power manager, denied permissions and absent hardware in an appropriate test environment. Cancel and restart a timed hold.
+- [ ] Compare app-detail polls while the load view is open and closed, including pending work and multiple viewers, with the original behavior.
 
 ### P15 · Live continuity and spending
 
-- [ ] First establish an official native transition for each client. Test a controlled refusal, unrelated throttle, incomplete stream, pending approval, background command, inactive account, and no eligible account. No independent resend.
-- [ ] Demonstrate two simultaneous T3 chats and cancellation without duplicating effects. Compare selected and actual identities on the next turn. Keep handoff open if a restart or protocol rewrite is required. Test duplicate reset attempts and delayed acknowledgments offline. Require separate authorization before any actual redemption.
-- [ ] Count duplicate tool calls, lost messages, hidden errors and extra logical redemptions. Any count above zero fails. A failed feasibility test produces a documented gap.
+- [ ] Compare a native transition, coordinated resume and transparent supervision. Test a controlled refusal, unrelated throttle, incomplete stream, pending approval, background command, inactive account and no eligible account. Every new provider attempt must come from the official harness. A proxy must forward the original response unaltered even during recovery.
+- [ ] Demonstrate two simultaneous T3 chats and cancellation without duplicating effects. Compare intended and actual identities on the next turn. Evaluate a restart by whether the client preserves continuity, work and approvals. Check credit use after duplicate actions, lost receipts and delayed acknowledgments. Distinguish manual confirmation from configured auto-use.
+- [ ] Record duplicate tool calls, lost messages, incorrect final errors, unintended extra spending and differences from upstream refusal behavior. Test actual spending only within existing authorization.
 
 ### P16 · Sharing and phone
 
-- [ ] Separate paired management, execution on the correct machine, local fallback, and hub reporting. Preserve the phone allowlist and revoke access independently. Do not substitute remote execution for a local working directory without evidence.
-- [ ] Exercise a host, client and paired phone privately. Disconnect during selection, reconnect twice, revoke the phone and issue a delayed command. Verify local work, authority and revocation. Test hub summaries without a general API-call relay.
-- [ ] Compare steady-state peer work before and after revocation. Fail if one revoked command is applied or any unrequested provider check is added.
+- [ ] Compare paired enrollment, local-only import and removal, host-side account use, local fallback and hub operations with upstream. Preserve the phone allowlist and independent revocation. Verify local working-directory and tool behavior when using host accounts.
+- [ ] Exercise a host, client and paired phone privately. Disconnect during selection, reconnect twice, revoke the phone and issue a delayed command. Check host and client activity. Test each hub operation, including the equivalent of authenticated queries through the official harness.
+- [ ] Compare peer work before and after revocation. Check delayed commands against the original permissions and track unexpected provider activity.
 
 ### P17 · Claude Desktop
 
-- [ ] Establish supported Linux client controls for connection, per-conversation selection, restart and index visibility. Preserve current settings on cancellation. Stop any subtask that needs request substitution.
-- [ ] Compare two live conversations only if a supported route exists. Require independent native evidence of the intended account for each. Check the original session remains resumable. Record an explicit gap if the client exposes no compliant control.
-- [ ] Fail on one unrequested restart, replay, duplicated session, or changed provider byte.
+- [ ] Compare Linux options for connection, per-conversation selection, restart and index visibility. Preserve settings on cancellation. Investigate selecting the account before the harness generates a request. Substitution inside a proxied request violates byte identity.
+- [ ] Compare two conversations with different selections, verify each actual account and check the original session remains resumable. Test confirmation, backup, interruption and recovery for sync. Track platform and routing gaps separately.
+- [ ] Exercise disconnect and restart. Check for unrequested restarts, duplicated sessions and differences in client behavior. Apply the [provider requirements](../AGENTS.md#provider-access-throughout-development-and-operation) to any relay.
 
 ### P18 · Installation and recovery
 
-- [ ] Package Linux x86-64 and ARM64, autostart, skill ownership, signed update checks, and reversible shim setup. Keep distribution and signing separate from the upstream projects.
-- [ ] In a clean environment install, change one managed file externally, interrupt an update, restart, and hand back twice. Verify the original CLI still works, user edits survive, inactive hooks stop, and no official credentials change hands.
-- [ ] Compare the pre-install and post-hand-back filesystem manifest of owned paths. Fail on any unexpected leftover executable, active service, or overwritten user file.
+- [ ] Compare Linux x86-64 and ARM64 packaging, autostart, skill ownership, signed updates and reversible setup with the reference. Determine distribution and signing arrangements for this project.
+- [ ] Install in a clean environment, edit a managed file externally, interrupt an update, restart and repeat hand-back. Exercise [existing and missing logins](parity.md#interfaces-and-system-behavior), eligible transfer to the official tool, changes while handed back, restoration, interrupted rollback and re-enabling. Check service and sharing state.
+- [ ] Compare filesystem and account state before installation, during hand-back and after undo. Check for lost edits, duplicate ownership, unexpected active services and leftover executables.
 
 ### P19 · Decide readiness
 
-- [ ] Re-run the inventory and compare every [F01 through F21](parity.md) row with direct evidence. Track versions, provider, client mode, Linux architecture, outcome, and remaining gaps. Publish only sanitized evidence.
-- [ ] Walk the complete onboarding, selection, quota, refusal, cancellation, update, and hand-back story with an unchanged client. Repeat each provider-specific claim on an authorized supported version.
-- [ ] Recheck timing and work budgets against recorded baselines. Missing proof is inconclusive. Require zero unapproved differences for a full-parity claim. Preserve protections, independent review, and explicit release authorization.
+- [ ] Re-run the inventory and compare every [F01 through F21](parity.md) row with relevant evidence. Track versions, provider, client mode, Linux architecture, outcome and remaining gaps. Publish only sanitized evidence.
+- [ ] Walk the complete onboarding, selection, quota, refusal, cancellation, update and hand-back story with an unchanged client. Record which provider-specific claims have been exercised in practice.
+- [ ] Summarize coverage, performance observations and unresolved differences. A missing result leaves the claim unverified. Keep applicable review, release and deployment protections in effect.
 
-## Decisions reserved for the product owner
+## Unresolved outcomes
 
-First test all official alternatives. If the evidence rules out a required outcome, present the exact user-visible difference and affected providers. Only the owner can accept a scope change such as next-launch-only switching, unavailable Desktop controls, or management-only sharing. No experiment or scope decision silently relaxes the provider rules.
+If an approach fails, record the precise difference and affected providers and investigate alternatives within the requirements. Next-launch-only switching, unavailable Desktop controls and management-only sharing would each leave a gap. A workaround or an incomplete experiment does not authorize reducing scope or relaxing the provider rules.
