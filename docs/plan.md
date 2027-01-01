@@ -52,9 +52,12 @@ Check provider traffic fidelity separately from CLI compatibility. For any relay
 
 ### P01 · Evidence first
 
-- [ ] Capture the [inventory](research.md#reproduce-the-inventory), help and option contracts, and source-based UI references. Build a no-network Linux fixture for pipes, PTYs, early EOF, binary arguments and repeated events. Set up Cargo formatting, lint and test checks.
-- [ ] Run an inert executable directly. Verify the comparator catches a changed byte, extra stderr, altered exit and a dropped signal. Use an authorized environment for observations from real clients.
-- [ ] Compare fixture executions to the direct script. Check that the fixture itself runs once and stays offline. A wrapper with additional internal processes needs a separate compatibility comparison.
+- [x] Build an offline Linux fixture for pipes, PTYs, early EOF, binary arguments and repeated invocations. Set up Cargo formatting, lint and test checks.
+- [x] Compare direct execution with Unix process replacement. Verify the comparator catches a changed byte, extra stderr, altered exit and a dropped signal. Compare both relay directions over loopback TCP.
+- [x] Compare fixture executions to the [direct script](experiments.md#reproduce-the-launch-comparison). Check that the fixture itself runs once per case and stays offline. A wrapper with additional internal processes needs a separate compatibility comparison.
+- [ ] Reproduce the [recorded inventory](research.md#reproduce-the-inventory) and verify the [source-based UI references and CLI option contracts](parity.md#cli-and-web-details-to-retain) against the pinned source. The upstream Git object was unavailable in the offline workspace. Observations from real clients require an authorized environment.
+
+On Linux x86-64 with Rust 1.100.1, the documented process script reproduced the direct, exec and spawn-and-wait outcomes in all five rounds. A syscall trace recorded four direct fixture executions across four cases, with zero fixture socket calls. The relay suite made 12 TCP connections to loopback. These results cover the synthetic process and transport contract.
 
 ### P02 · One executable path per CLI
 
