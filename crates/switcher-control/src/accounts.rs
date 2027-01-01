@@ -212,6 +212,9 @@ impl Service {
                 if a.inactive || !a.has_binding {
                     return Err(Error::new(409, "account inactive or missing binding"));
                 }
+                if a.health.needs_relogin {
+                    return Err(Error::new(409, "account needs relogin"));
+                }
                 let hold = a
                     .manual_hold_until
                     .filter(|&t| t > time)

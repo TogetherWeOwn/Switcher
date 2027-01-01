@@ -1,12 +1,8 @@
 use super::*;
+use local_file::random_hex;
 use sha2::{Digest, Sha256};
-use std::io::Read;
 
-fn identifier() -> Result<String> {
-    let mut bytes = [0; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
-}
+const MAX_CLOSED_LOGINS: usize = 64;
 
 enum Status {
     Pending,
@@ -18,6 +14,7 @@ pub(super) struct Login {
     provider: Provider,
     email: Option<String>,
     existing: Option<(AccountId, Revision)>,
+    idempotency_key: Option<String>,
     status: Status,
 }
 
@@ -37,7 +34,7 @@ impl Service {
         if let Some(id) = self.store.account_for_binding(p, binding)? {
             return Ok(id);
         }
-        let id = AccountId::new(identifier()?)?;
+        let id = AccountId::new(random_hex::<16>()?)?;
         let mut a = AccountRecord::new(id.clone());
         a.email = email
             .map(str::to_owned)
@@ -82,6 +79,59 @@ impl Service {
         Ok(())
     }
 
+    fn remember_closed(&mut self, state: &str) {
+        self.closed_logins.push_back(state.to_owned());
+        if self.closed_logins.len() > MAX_CLOSED_LOGINS {
+            let oldest = self.closed_logins.pop_front().unwrap();
+            self.logins.remove(&oldest);
+        }
+    }
+
+    fn start_login(&mut self, body: &Value) -> Result<Value> {
+        let provider = string(&body["provider"])?.parse()?;
+        let email = body.get("email").map(string).transpose()?;
+        let account_id = body
+            .get("account_id")
+            .map(string)
+            .transpose()?
+            .map(AccountId::new)
+            .transpose()?;
+        let key = body.get("idempotency_key").map(string).transpose()?;
+        if let Some(key) = key {
+            if let Some((state, login)) = self
+                .logins
+                .iter()
+                .find(|(_, login)| login.idempotency_key.as_deref() == Some(key))
+            {
+                if provider != login.provider
+                    || email != login.email.as_deref()
+                    || account_id.as_ref() != login.existing.as_ref().map(|(id, _)| id)
+                {
+                    return Err(Error::new(409, "login idempotency key already used"));
+                }
+                return Ok(login.view(state));
+            }
+        }
+        let existing = if let Some(id) = account_id {
+            let s = self.store.load_provider_state(provider)?;
+            let a = s.account(&id).ok_or(StateError::NotFound)?;
+            Some((id, a.account_revision))
+        } else {
+            None
+        };
+        let login = Login {
+            provider,
+            existing,
+            email: email.map(str::to_owned),
+            idempotency_key: key.map(str::to_owned),
+            status: Status::Pending,
+        };
+        let state = random_hex::<16>()?;
+        let result = login.view(&state);
+        self.logins.insert(state, login);
+        Ok(result)
+    }
+
     pub(super) fn login(&mut self, method: &str, path: &[&str], body: &Value) -> Result<Value> {
         let (state, action) = match (method, path) {
             ("POST", ["import"]) => {
@@ -91,27 +141,7 @@ impl Service {
                 let id = self.enroll(p, email, &binding)?;
                 return self.account_view(p, &id);
             }
-            ("POST", []) if body.get("state").is_none() => {
-                let provider = string(&body["provider"])?.parse()?;
-                let existing = if let Some(id) = body.get("account_id") {
-                    let id = AccountId::new(string(id)?)?;
-                    let s = self.store.load_provider_state(provider)?;
-                    let a = s.account(&id).ok_or(StateError::NotFound)?;
-                    Some((id, a.account_revision))
-                } else {
-                    None
-                };
-                let login = Login {
-                    provider,
-                    existing,
-                    email: body.get("email").map(string).transpose()?.map(String::from),
-                    status: Status::Pending,
-                };
-                let state = identifier()?;
-                let result = login.view(&state);
-                self.logins.insert(state, login);
-                return Ok(result);
-            }
+            ("POST", []) if body.get("state").is_none() => return self.start_login(body),
             ("POST", []) => (string(&body["state"])?, string(&body["action"])?),
             ("GET", [state]) => (*state, "poll"),
             ("POST", [state, action]) => (*state, *action),
@@ -124,8 +154,14 @@ impl Service {
             .ok_or(Error::new(404, "unknown login"))?;
         match (action, &login.status) {
             ("poll", _) | ("finish", Status::Complete(_)) | ("cancel", Status::Cancelled) => (),
-            ("cancel", Status::Pending) => login.status = Status::Cancelled,
-            ("finish", Status::Pending) => self.finish(state)?,
+            ("cancel", Status::Pending) => {
+                login.status = Status::Cancelled;
+                self.remember_closed(state);
+            }
+            ("finish", Status::Pending) => {
+                self.finish(state)?;
+                self.remember_closed(state);
+            }
             ("cancel" | "finish", _) => return Err(Error::new(409, "login already closed")),
             _ => return Err("unknown login action".into()),
         }

@@ -1,7 +1,7 @@
 use std::env;
 use std::path::Path;
 use std::process::ExitCode;
-use switcher_launch::{replace_process, CallerOverrides, LaunchPlan, TargetResolver};
+use switcher_launch::{replace_process, CallerOverrides, HarnessName, LaunchPlan, TargetResolver};
 
 // Configuration for the standalone shim prototype.
 const TARGET: &str = "SWITCHER_SHIM_TARGET";
@@ -25,7 +25,10 @@ fn launch() -> Result<std::convert::Infallible, Box<dyn std::error::Error>> {
         configured.as_deref().map(Path::new),
         path.as_deref(),
     )?;
-    let mut overrides = CallerOverrides::default();
+    let mut overrides = CallerOverrides {
+        arg0: HarnessName::from_argv0(&argv0).map(|_| argv0),
+        ..Default::default()
+    };
     if configured.is_some() {
         overrides.env.unset(TARGET);
     }

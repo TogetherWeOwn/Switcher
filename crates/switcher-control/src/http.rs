@@ -1,11 +1,69 @@
 use super::*;
+use local_file::{random_hex, StagedFile};
+use sha2::{Digest, Sha256};
+use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_HEADERS: u64 = 16 * 1024;
 const MAX_BODY: usize = 64 * 1024;
+const MAX_RESPONSE: u64 = 16 * 1024 * 1024;
+const TOKEN_LENGTH: usize = 64;
+
+pub struct LocalToken(String);
+
+impl LocalToken {
+    /// Load the existing management token or publish a complete private file.
+    pub fn load_or_create(db: &Path) -> io::Result<Self> {
+        let path = db.with_added_extension("token");
+        match Self::read(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            other => return other,
+        }
+        let value = random_hex::<32>()?;
+        let staged = StagedFile::write(
+            path.parent().unwrap_or(Path::new(".")),
+            value.as_bytes(),
+            0o600,
+        )?;
+        match staged.link(&path) {
+            Ok(()) => (),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error),
+        }
+        Self::read(&path)
+    }
+
+    fn read(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let meta = file.metadata()?;
+        // SAFETY: geteuid has no arguments or preconditions.
+        let uid = unsafe { libc::geteuid() };
+        if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o7777 != 0o600 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "management token must be a regular file owned by the current user with mode 0600",
+            ));
+        }
+        let mut token = String::new();
+        file.take(TOKEN_LENGTH as u64 + 1)
+            .read_to_string(&mut token)?;
+        if token.len() != TOKEN_LENGTH || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid management token",
+            ));
+        }
+        Ok(Self(token))
+    }
+}
 
 pub fn component(text: &str) -> String {
     use std::fmt::Write;
@@ -55,7 +113,7 @@ fn socket_options(socket: &TcpStream) -> io::Result<()> {
 }
 
 // One request per connection. Never interpret a second framing or pipeline a mutation.
-fn receive(socket: &TcpStream, service: &mut Service) -> Result<Value> {
+fn receive(socket: &TcpStream, service: &mut Service, token_hash: &[u8]) -> Result<Value> {
     let addr = socket.local_addr()?;
     let mut reader = BufReader::new(socket);
     let mut headers = String::new();
@@ -96,6 +154,15 @@ fn receive(socket: &TcpStream, service: &mut Service) -> Result<Value> {
     if host != addr.to_string() && !host.eq_ignore_ascii_case(&format!("localhost:{}", addr.port()))
     {
         return Err(Error::new(403, "invalid loopback Host"));
+    }
+    let authenticated = fields
+        .get("authorization")
+        .and_then(|header| header.strip_prefix("Bearer "))
+        .is_some_and(|token| {
+            token.len() == TOKEN_LENGTH && &Sha256::digest(token)[..] == token_hash
+        });
+    if !authenticated {
+        return Err(Error::new(401, "management authentication required"));
     }
     if method != "GET" {
         let origin = fields.get("origin");
@@ -139,48 +206,82 @@ fn receive(socket: &TcpStream, service: &mut Service) -> Result<Value> {
     service.handle(method, target, &body)
 }
 
-pub fn serve(listener: TcpListener, mut service: Service) -> io::Result<()> {
+pub fn serve(listener: TcpListener, mut service: Service, token: LocalToken) -> io::Result<()> {
     check_address(listener.local_addr()?)?;
-    for socket in listener.incoming() {
-        let mut socket = socket?;
+    let token_hash = Sha256::digest(&token.0);
+    loop {
+        let (mut socket, _) = accept_connection(|| listener.accept())?;
         if socket_options(&socket).is_err() {
             continue;
         }
-        let (code, value) = match receive(&socket, &mut service) {
+        let (code, value) = match receive(&socket, &mut service, &token_hash) {
             Ok(value) => (200, value),
             Err(e) => (e.status, json!({"error":e.message})),
         };
         let reason = match code {
             200 => "OK",
             400 => "Bad Request",
+            401 => "Unauthorized",
             403 => "Forbidden",
             404 => "Not Found",
             409 => "Conflict",
             413 => "Content Too Large",
             _ => "Internal Server Error",
         };
+        let challenge = if code == 401 {
+            "WWW-Authenticate: Bearer\r\n"
+        } else {
+            ""
+        };
         let body = value.to_string();
         let _ = write!(
             socket,
-            "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\n\
+            "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\n{challenge}\
              Cache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         if service.quitting {
-            break;
+            return Ok(());
         }
     }
-    Ok(())
 }
 
-pub fn request(addr: SocketAddr, method: &str, target: &str, body: &Value) -> Result<Value> {
+fn accept_connection<T>(mut accept: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match accept() {
+            Ok(socket) => return Ok(socket),
+            Err(error) => match error.kind() {
+                io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
+                io::ErrorKind::Interrupted
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::ConnectionReset => (),
+                _ => return Err(error),
+            },
+        }
+    }
+}
+
+pub fn request(
+    addr: SocketAddr,
+    db: &Path,
+    method: &str,
+    target: &str,
+    body: &Value,
+) -> Result<Value> {
     check_address(addr)?;
     if method.contains(char::is_whitespace) || target.contains(char::is_whitespace) {
         return Err("invalid request target".into());
     }
-    let mut socket = TcpStream::connect_timeout(&addr, TIMEOUT)
-        .map_err(|_| Error::new(503, format!("service unavailable at {addr}")))?;
-    socket_options(&socket)?;
+    let unavailable = || Error::new(503, format!("service unavailable at {addr}"));
+    let token = LocalToken::read(&db.with_added_extension("token")).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            unavailable()
+        } else {
+            error.into()
+        }
+    })?;
+    let mut socket = TcpStream::connect_timeout(&addr, TIMEOUT).map_err(|_| unavailable())?;
+    socket_options(&socket).map_err(|_| unavailable())?;
     let body = if method == "GET" {
         String::new()
     } else {
@@ -189,21 +290,45 @@ pub fn request(addr: SocketAddr, method: &str, target: &str, body: &Value) -> Re
     write!(
         socket,
         "{method} {target} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
-         Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+         Authorization: Bearer {}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        token.0,
         body.len()
-    )?;
-    let mut response = String::new();
+    )
+    .map_err(|_| unavailable())?;
+    let mut response = Vec::new();
     socket
-        .take(16 * 1024 * 1024)
-        .read_to_string(&mut response)?;
+        .take(MAX_RESPONSE + 1)
+        .read_to_end(&mut response)
+        .map_err(|_| unavailable())?;
     let invalid = || Error::new(502, "invalid management response");
-    let (headers, body) = response.split_once("\r\n\r\n").ok_or_else(invalid)?;
+    if response.len() as u64 > MAX_RESPONSE {
+        return Err(invalid());
+    }
+    let end = response
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .ok_or_else(unavailable)?;
+    let headers = std::str::from_utf8(&response[..end]).map_err(|_| invalid())?;
+    let body = &response[end + 4..];
     let status = headers
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse().ok())
         .ok_or_else(invalid)?;
-    let value: Value = serde_json::from_str(body).map_err(|_| invalid())?;
+    let length: usize = headers
+        .split("\r\n")
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse().ok())
+        .ok_or_else(invalid)?;
+    if body.len() < length {
+        return Err(unavailable());
+    }
+    if body.len() > length {
+        return Err(invalid());
+    }
+    let value: Value = serde_json::from_slice(body).map_err(|_| invalid())?;
     if status != 200 {
         return Err(Error::new(
             status,
@@ -211,4 +336,33 @@ pub fn request(addr: SocketAddr, method: &str, target: &str, body: &Value) -> Re
         ));
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accept_retries_transient_errors_and_propagates_fatal_errors() {
+        use io::ErrorKind::*;
+        let mut incoming = [
+            Err(Interrupted.into()),
+            Err(ConnectionAborted.into()),
+            Err(ConnectionReset.into()),
+            Err(WouldBlock.into()),
+            Ok("connection"),
+            Err(PermissionDenied.into()),
+        ]
+        .into_iter();
+        assert_eq!(
+            accept_connection(|| incoming.next().unwrap()).unwrap(),
+            "connection"
+        );
+        assert_eq!(
+            accept_connection(|| incoming.next().unwrap())
+                .unwrap_err()
+                .kind(),
+            PermissionDenied
+        );
+    }
 }

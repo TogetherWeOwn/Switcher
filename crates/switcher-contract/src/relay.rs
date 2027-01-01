@@ -4,6 +4,9 @@ use crate::{compare_bytes, ByteDifference, TIMEOUT};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::thread;
+use std::time::Instant;
+
+const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct RelayDifferences {
@@ -62,12 +65,37 @@ fn send(socket: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn receive(socket: &mut TcpStream) -> io::Result<Vec<u8>> {
+    let deadline = Instant::now() + TIMEOUT;
+    let timeout = || io::Error::new(io::ErrorKind::TimedOut, "relay receive deadline");
     let mut bytes = Vec::new();
-    let mut chunk = [0; 17];
+    let mut chunk = [0; 4096];
     loop {
-        let count = socket.read(&mut chunk)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(timeout());
+        }
+        socket.set_read_timeout(Some(remaining))?;
+        let count = match socket.read(&mut chunk) {
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(timeout());
+            }
+            Err(error) => return Err(error),
+        };
         if count == 0 {
             return Ok(bytes);
+        }
+        if bytes.len() + count > MAX_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "relay byte limit",
+            ));
         }
         bytes.extend_from_slice(&chunk[..count]);
     }

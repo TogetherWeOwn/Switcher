@@ -1,6 +1,7 @@
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use switcher_contract::relay::{verify_relay, RelayDifferences};
 use switcher_contract::ByteDifference;
@@ -99,4 +100,30 @@ fn detects_one_changed_response_byte() {
             }),
         }
     );
+}
+
+#[test]
+fn non_closing_relay_times_out_even_with_continuous_progress() {
+    let result = verify_relay(b"", b"", |_, mut upstream| {
+        let started = Instant::now();
+        // Stop on our own if the receive deadline regresses.
+        while started.elapsed() < Duration::from_secs(6) {
+            upstream.write_all(b"x")?;
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    });
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+}
+
+#[test]
+fn runaway_relay_hits_the_byte_limit() {
+    let result = verify_relay(b"", b"", |_, mut upstream| {
+        let chunk = [0; 64 * 1024];
+        for _ in 0..257 {
+            upstream.write_all(&chunk)?;
+        }
+        Ok(())
+    });
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
 }
