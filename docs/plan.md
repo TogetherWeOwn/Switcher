@@ -108,6 +108,16 @@ Apply relevant checks to each row. See the [provider assessment](providers.md) f
 | P10 | Distinguish the [Gemini consumer cutoff](providers.md#confirm-entitlement-before-testing-gemini) from other eligibility and local tests. Check project, account and quota groups. Verify independence from Antigravity. Track missing data. |
 | P11 | Exercise Copilot login import, device enrollment and account changes with concurrent sessions. Verify account-level meters independently of session spend. Check the billing source. |
 
+### P05 · Codex adapter
+
+Run `cargo test --locked -p switcher-harness-codex` for the [offline contract](../crates/switcher-harness-codex/tests/offline.rs). The fixture uses synthetic accounts and a mock executable. No live Codex or T3 Code run is recorded here.
+
+- [x] Apply a SQLite selection through `switcher-launch` in the fixture. Compare all four P01 process cases. Share native session files, history, config, skills and approval rules across isolated homes. Report conflicting caller homes explicitly.
+- [x] Keep the mock server on A with an approval pending while concurrent threads start after selection changes to B. Observe B on a fresh process and finish the approval on A.
+- [x] Observe identity, plan, usage, quota updates and missing versus empty reset details over stdio. Journal a confirmed credit and caller-supplied key before consumption. Retry a lost receipt with that key and read the windows independently.
+- [x] Exercise explicit config setup, reselect, legacy cleanup, rollback, external edits and file versus keyring hand-back eligibility. Setup writes the upstream loopback provider entry. The adapter does not implement its listener or transfer a login.
+- [ ] Integrate with the production shim and management actions. Verify the installed official CLI and real T3 Code, including authentication storage, enrollment, session discovery and resume, approvals, cancellation and writes that replace shared files. The explicit probe reads account and rate limits through the harness. A live model route, supported reset RPC version, provider idempotency and authorized redemption remain unverified.
+
 ## P12 to P19 · complete product workflows
 
 ### P12 · Web UI

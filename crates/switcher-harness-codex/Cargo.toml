@@ -1,0 +1,22 @@
+[package]
+name = "switcher-harness-codex"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json = "1"
+switcher-domain = { path = "../switcher-domain" }
+switcher-launch = { path = "../switcher-launch" }
+switcher-state = { path = "../switcher-state" }
+
+[dev-dependencies]
+switcher-contract = { path = "../switcher-contract" }
+
+[[bin]]
+name = "mock-codex"
+path = "tests/support/mock-codex.rs"
+test = false
