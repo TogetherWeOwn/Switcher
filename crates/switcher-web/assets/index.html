@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dashboard · Switcher</title>
+  <link rel="stylesheet" href="/assets/themes.css">
+  <link rel="stylesheet" href="/assets/app.css">
+  <script type="module" src="/assets/app.js"></script>
+</head>
+<body class="dashboard">
+<header>
+  <a class="brand" href="/">Switcher</a>
+  <span id="connection" role="status">Connecting</span>
+  <div class="actions">
+    <button id="refresh">↻ Refresh</button>
+    <a id="compact-link" class="button" href="/compact" target="_blank" rel="noopener">Compact ↗</a>
+    <button id="open-settings">Settings</button>
+  </div>
+</header>
+<main>
+  <nav role="tablist" aria-label="Dashboard">
+    <button role="tab" id="tab-accounts" aria-selected="true" aria-controls="accounts">Accounts</button>
+    <button role="tab" id="tab-usage" aria-selected="false" aria-controls="usage" tabindex="-1">Usage</button>
+    <button role="tab" id="tab-insights" aria-selected="false" aria-controls="insights" tabindex="-1">Insights</button>
+    <button role="tab" id="tab-load" aria-selected="false" aria-controls="load" tabindex="-1">Load</button>
+  </nav>
+  <div id="notifications"><p id="banner" role="status" hidden></p></div>
+  <section id="accounts" role="tabpanel" aria-labelledby="tab-accounts" tabindex="0">
+    <div class="heading">
+      <div><h1>Accounts</h1><p id="summary">Loading local accounts…</p></div>
+      <div class="actions"><button id="manage-providers">Providers</button><button id="add-account" class="primary">+ Add account</button></div>
+    </div>
+    <div id="groups"></div>
+  </section>
+  <section id="usage" role="tabpanel" aria-labelledby="tab-usage" tabindex="0" hidden>
+    <div class="heading">
+      <h1>Usage</h1>
+      <div class="actions">
+        <label>Range<select id="usage-range"><option value="today">Today</option><option selected>7d</option><option>30d</option><option>90d</option></select></label>
+        <label>Measure<select id="measure"><option value="cost">Cost</option><option value="tokens">Tokens</option></select></label>
+        <label>Group by<select id="breakdown"><option value="daily">Daily</option><option value="model">Model</option><option value="provider">Provider</option><option value="computer">Computer</option></select></label>
+      </div>
+    </div>
+    <div id="ledger" class="card"></div>
+  </section>
+  <section id="insights" role="tabpanel" aria-labelledby="tab-insights" tabindex="0" hidden>
+    <div class="heading">
+      <h1>Insights</h1>
+      <div class="actions">
+        <label>Range<select id="insight-range"><option>7d</option><option selected>30d</option><option>90d</option><option>365d</option><option value="all">All</option></select></label>
+        <label>Burn rate<select id="burn"><option>1d</option><option selected>7d</option><option>30d</option></select></label>
+        <label>Forecast<select id="forecast"><option>1d</option><option selected>7d</option><option>30d</option></select></label>
+      </div>
+    </div>
+    <div id="history" class="grid"></div>
+  </section>
+  <section id="load" role="tabpanel" aria-labelledby="tab-load" tabindex="0" hidden>
+    <div class="heading">
+      <h1>System load</h1>
+      <label>Layout<select id="layout"><option value="auto">Auto</option><option value="rings">Rings</option><option value="rows">Rows</option><option value="peak">Peak</option></select></label>
+    </div>
+    <div id="machines" class="grid"></div>
+    <details class="card" id="apps"><summary>Per-app load</summary><div id="programs"></div></details>
+  </section>
+</main>
+<dialog id="providers" aria-labelledby="providers-title">
+  <div class="heading"><h2 id="providers-title">Providers</h2><button data-close>Done</button></div>
+  <p>Drag or use the arrows to reorder. Hiding keeps the selection.</p>
+  <ol id="order"></ol>
+</dialog>
+<dialog id="policy" aria-labelledby="policy-title">
+  <form id="edit">
+    <h2 id="policy-title">Account settings</h2>
+    <p class="address"></p>
+    <div class="fields">
+      <label>Reserve<select id="reserve">
+        <option value="0">Off</option><option value="10">10%</option><option value="20">20%</option><option value="30">30%</option><option value="50">50%</option><option value="custom">Custom</option>
+      </select></label>
+      <label hidden>Custom %<input type="number" id="custom-reserve" min="1" max="95" required disabled></label>
+    </div>
+    <div class="fields">
+      <label>End date<input type="date" id="end-date"></label>
+      <button type="button" id="clear-date">Clear date</button>
+    </div>
+    <label>Auto-use reset<select id="override"><option value="null">Use global setting</option><option value="true">On</option><option value="false">Off</option></select></label>
+    <label><input id="fable" type="checkbox"> Auto-use Fable reset</label>
+    <div class="actions"><button type="button" data-close>Cancel</button><button class="primary">Save changes</button></div>
+  </form>
+</dialog>
+<dialog id="enroll" aria-labelledby="enroll-title">
+  <div class="heading"><h2 id="enroll-title">Add account</h2><button data-close>Close</button></div>
+  <!-- enrollment -->
+</dialog>
+<dialog id="settings" aria-labelledby="settings-title">
+  <div class="heading"><h2 id="settings-title">Settings</h2><button data-close>Done</button></div>
+  <section>
+    <h3>Accounts</h3>
+    <div id="preferences">
+      <label><input type="checkbox" name="merge_accounts"> Merge accounts</label>
+      <label><input type="checkbox" name="compact_accounts"> Compact cards</label>
+      <label><input type="checkbox" name="menu_usage_bars"> Usage bars in compact panel</label>
+      <label><input type="checkbox" name="antigravity_other_models"> Other Antigravity models</label>
+      <label><input type="checkbox" name="reset_notifications"> Reset notifications</label>
+      <label><input type="checkbox" name="auto_use_reset"> Auto-use banked resets</label>
+      <label><input type="checkbox" name="auto_switch_claude"> Auto-switch Claude</label>
+    </div>
+  </section>
+  <section id="appearance">
+    <h3>Appearance</h3>
+    <div class="fields">
+      <label>Mode<select id="mode"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
+      <label>Theme<select id="theme">
+        <option value="graphite">Graphite</option><option value="tide">Tide</option><option value="ember">Ember</option>
+        <optgroup label="Custom colors">
+          <option value="custom1">Custom 1</option><option value="custom2">Custom 2</option><option value="custom3">Custom 3</option><option value="custom4">Custom 4</option>
+          <option value="custom5">Custom 5</option><option value="custom6">Custom 6</option><option value="custom7">Custom 7</option><option value="custom8">Custom 8</option>
+        </optgroup>
+      </select></label>
+      <label hidden>Accent<input type="color" id="accent"></label>
+    </div>
+    <label><input type="checkbox" id="blur"> Blur addresses</label>
+    <div class="actions"><button id="cancel-theme">Cancel preview</button><button id="save-theme" class="primary">Save appearance</button></div>
+  </section>
+  <section>
+    <h3>Agent skill</h3>
+    <form id="skill">
+      <label>Install directory<input id="directory" placeholder="Default skill directory"></label>
+      <div class="actions"><button value="inspect">Inspect</button><button value="install">Install</button><button value="remove">Remove</button></div>
+      <output id="skill-status"></output>
+    </form>
+  </section>
+  <section>
+    <h3>Desktop</h3>
+    <label><input type="checkbox" id="awake" disabled> Keep awake</label>
+    <label><input type="checkbox" id="autostart" disabled> Start on login</label>
+    <p id="desktop-status">Power and startup controls unavailable</p>
+    <p id="update">Update status unavailable</p>
+    <div class="actions"><a href="/login">Login &amp; enrollment</a><button class="danger" id="quit">Quit Switcher</button></div>
+  </section>
+</dialog>
+<dialog id="confirm" aria-labelledby="question">
+  <h2 id="question"></h2>
+  <p id="consequence"></p>
+  <div class="actions"><button data-close autofocus>Cancel</button><button id="proceed" class="danger">Confirm</button></div>
+</dialog>
+</body>
+</html>

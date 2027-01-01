@@ -122,9 +122,12 @@ Run `cargo test --locked -p switcher-harness-codex` for the [offline contract](.
 
 ### P12 · Web UI
 
-- [ ] Rebuild the [four main tabs and compact panel](parity.md#interfaces-and-system-behavior). Include login, settings, appearance, agent tools, enrollment, switching, controls and pending or failed actions. Compare the management operations across interfaces.
-- [ ] Compare matched viewports with upstream. Test keyboard and touch, narrow widths, two windows, dark mode, custom themes, slow responses and repeated clicks. Check web key entry, import, cancellation and reauthentication against upstream permissions.
-- [ ] Measure time to visible selection. Compare background work when a tab is visible, hidden or disconnected. Preserve [upstream behavior for hidden tabs](https://github.com/00xmario/Switcher/blob/a72a92166502d4dd0cd61e33989cd86aa16ddb94/docs/details.md#L430-L439). Check for lost actions and stale replies.
+- [x] Embed the [four tabs, compact panel and login](../crates/switcher-web/assets/) in `switcher-web`. Run the [HTTP tests](../crates/switcher-web/tests/web.rs) against a loopback listener, the P04 service and a temporary database. These cover the pages, assets, response headers, origin and framing checks, synthetic enrollment, selection, account policies, provider preferences, settings, skill management and quit.
+- [x] Exercise keyboard tab changes, repeated clicks, a delayed selection reply, two-window appearance preview, cancel and save, login, compact selection display, failed reset feedback, reconnect and [hidden-tab polling](https://github.com/00xmario/Switcher/blob/a72a92166502d4dd0cd61e33989cd86aa16ddb94/docs/details.md#L430-L439) in headless Chrome. The [browser test](../crates/switcher-web/tests/browser/behavior.js) simulates visibility changes and disconnection. Run it separately with matching Chrome and ChromeDriver using `cargo test --locked -p switcher-web --test web -- --ignored`.
+- [ ] Compare live browser viewports with upstream, including narrow layouts, touch, keyboard focus, reduced motion and themes. Measure time to visible selection and background activity with real visibility and connectivity changes.
+- [ ] Integrate the web listener with CLI startup. Compare actual provider enrollment, import, reauthentication, refresh and banked resets against upstream permissions and receipts. Check populated Usage, Insights and Load views against P13 and P14. Password enforcement, power, autostart and update status still need the corresponding services.
+
+Run `cargo run --locked -p switcher-web --example dashboard -- /absolute/path/to/test.db` with a separate test database. Open the printed loopback address. Enrollment uses P04 synthetic identities. Use test inputs only. Refresh reads local state. Missing collectors show empty or unknown readings, and unavailable desktop actions and password support are identified in the UI.
 
 ### P13 · Usage and Insights
 
