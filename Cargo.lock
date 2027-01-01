@@ -286,6 +286,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "switcher-lifecycle"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde_json",
+ "sha2",
+ "switcher-domain",
+ "switcher-harness-codex",
+]
+
+[[package]]
 name = "switcher-linux"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Switcher Linux release artifact",
+  "description": "Sign the exact manifest bytes with the trusted release key. The detached signature is distributed alongside the manifest.",
+  "type": "object",
+  "required": ["schema", "os", "arch", "version", "sha256"],
+  "properties": {
+    "schema": { "const": 1 },
+    "os": { "const": "linux" },
+    "arch": { "enum": ["x86_64", "aarch64"] },
+    "version": { "type": "string", "pattern": "^[A-Za-z0-9.+-]{1,128}$" },
+    "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+  }
+}

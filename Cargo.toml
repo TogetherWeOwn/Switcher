@@ -11,6 +11,7 @@ members = [
     "crates/switcher-harness-codex",
     "crates/switcher-harness-providers",
     "crates/switcher-launch",
+    "crates/switcher-lifecycle",
     "crates/switcher-linux",
     "crates/switcher-remote",
     "crates/switcher-state",
