@@ -90,7 +90,7 @@ Apply this checklist separately to each row. See the [provider assessment](provi
 | P07 | T3 discovery, `agy usage --json` and ACP preserve caller flags and profile state. Missing windows stay unknown. A limit never causes an automatic account change. |
 | P08 | Test an authorized Grok Build plan through its native CLI. Verify period, credit usage, streaming, and interrupted sessions. No separate Switcher session transport. |
 | P09 | Confirm native enrollment selects an actual Go subscription. Show only reported session, weekly and monthly data. Test a different OpenCode product as the negative case. |
-| P10 | Check Gemini account, project and quota groups. A switch cannot change an active Antigravity profile. A missing group remains unknown. |
+| P10 | Check the [Gemini eligibility notice](providers.md#confirm-entitlement-before-testing-gemini) first. Record the consumer cutoff without attempting a sign-in. For eligible accounts, check project and quota groups. A switch cannot change an active Antigravity profile. A missing group remains unknown. |
 | P11 | Exercise Copilot's own account choices with concurrent sessions. Verify account-level meters independently of session spend. Do not silently use a different billing source. |
 
 ## P12 to P19 · complete product workflows

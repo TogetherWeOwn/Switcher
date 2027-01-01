@@ -10,6 +10,8 @@ Point an application's existing CLI path at a Switcher launcher, for example `~/
 
 A selection can affect the next process start. An already running server can serve many more chats without starting a process. The design keeps that distinction visible. Transparent changes inside a running session remain an open requirement.
 
+All seven upstream providers remain in scope. Known gaps include [Gemini consumer sign-in](docs/providers.md#confirm-entitlement-before-testing-gemini) and [the original mechanisms for Desktop routing and automatic retries](docs/parity.md#account-management-and-switching).
+
 ## Read the plan
 
 | Question | Document |
