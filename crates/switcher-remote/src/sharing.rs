@@ -1,5 +1,6 @@
 use super::*;
-use std::collections::HashMap;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,6 +35,52 @@ pub struct Device {
     pub revoked: bool,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PersistedDevice {
+    pub token_sha256_hex: String,
+    pub id: String,
+    pub name: String,
+    pub revoked: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SharingSnapshot {
+    pub enabled: bool,
+    pub tailnet: bool,
+    pub devices: Vec<PersistedDevice>,
+}
+
+impl SharingSnapshot {
+    pub fn to_json(&self) -> Value {
+        let devices: Vec<_> = self.devices.iter().map(|d| json!({
+            "token_sha256_hex":d.token_sha256_hex, "id":d.id, "name":d.name, "revoked":d.revoked,
+        })).collect();
+        json!({"enabled":self.enabled, "tailnet":self.tailnet, "devices":devices})
+    }
+
+    pub fn from_json(value: &Value) -> Result<Self> {
+        let invalid = AccessError::InvalidSnapshot;
+        let devices = value["devices"]
+            .as_array()
+            .ok_or(invalid)?
+            .iter()
+            .map(|d| {
+                Ok(PersistedDevice {
+                    token_sha256_hex: d["token_sha256_hex"].as_str().ok_or(invalid)?.into(),
+                    id: d["id"].as_str().ok_or(invalid)?.into(),
+                    name: d["name"].as_str().ok_or(invalid)?.into(),
+                    revoked: d["revoked"].as_bool().ok_or(invalid)?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            enabled: value["enabled"].as_bool().ok_or(invalid)?,
+            tailnet: value["tailnet"].as_bool().ok_or(invalid)?,
+            devices,
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct SharingManager {
     enabled: bool,
@@ -43,6 +90,57 @@ pub struct SharingManager {
 }
 
 impl SharingManager {
+    /// Invitations and their monotonic deadlines are process-local.
+    pub fn snapshot(&self) -> SharingSnapshot {
+        let mut devices: Vec<_> = self
+            .devices
+            .iter()
+            .map(|(digest, device)| PersistedDevice {
+                token_sha256_hex: hex(digest),
+                id: device.id.clone(),
+                name: device.name.clone(),
+                revoked: device.revoked,
+            })
+            .collect();
+        devices.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        SharingSnapshot {
+            enabled: self.enabled,
+            tailnet: self.tailnet,
+            devices,
+        }
+    }
+
+    pub fn restore(snapshot: SharingSnapshot) -> Result<Self> {
+        if snapshot.tailnet && !snapshot.enabled {
+            return Err(AccessError::InvalidSnapshot);
+        }
+        let mut devices = HashMap::new();
+        let mut ids = HashSet::new();
+        for device in snapshot.devices {
+            let digest = parse_digest(&device.token_sha256_hex)?;
+            if device.id.is_empty()
+                || !ids.insert(device.id.clone())
+                || devices.contains_key(&digest)
+            {
+                return Err(AccessError::InvalidSnapshot);
+            }
+            devices.insert(
+                digest,
+                Device {
+                    id: device.id,
+                    name: device.name,
+                    revoked: device.revoked,
+                },
+            );
+        }
+        Ok(Self {
+            enabled: snapshot.enabled,
+            tailnet: snapshot.tailnet,
+            devices,
+            pairing: None,
+        })
+    }
+
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         if !enabled {
