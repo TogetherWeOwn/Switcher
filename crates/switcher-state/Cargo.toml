@@ -1,0 +1,12 @@
+[package]
+name = "switcher-state"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+libsqlite3-sys = { version = "0.41", features = ["bundled"] }
+switcher-domain = { path = "../switcher-domain" }
