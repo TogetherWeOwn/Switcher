@@ -247,3 +247,43 @@ fn paired_enrollment_runs_in_the_host_service_and_revocation_blocks_completion()
     assert_eq!(view["accounts"][0]["id"], complete["account_id"]);
     assert!(!view.to_string().contains("local:login:"));
 }
+
+#[test]
+fn phone_snapshot_preserves_decisions_and_only_stores_digests() {
+    use SessionState::*;
+    let mut handler = PhoneHandler::default();
+    handler.set_tailnet_access(true);
+    let mut cases = Vec::new();
+    for (state, result) in [
+        (Pending, Err(AccessError::Pending)),
+        (Approved, Ok(())),
+        (Denied, Err(AccessError::Denied)),
+        (Revoked, Err(AccessError::Revoked)),
+    ] {
+        let (id, token) = handler.request_access().unwrap();
+        if state != Pending {
+            handler.decide(&id, state).unwrap();
+        }
+        cases.push((token, result));
+    }
+    let snapshot = handler.snapshot();
+    let encoded = snapshot.to_json().to_string();
+    let value = serde_json::from_str(&encoded).unwrap();
+    let mut decoded = PhoneSnapshot::from_json(&value).unwrap();
+    assert_eq!(decoded, snapshot);
+    let restored = PhoneHandler::restore(decoded.clone()).unwrap();
+    for (token, result) in cases {
+        assert!(!encoded.contains(token.as_str()));
+        assert_eq!(restored.check_device(&token), result);
+    }
+    for bad in ["00".repeat(31), "ø".repeat(32), "xx".repeat(32)] {
+        decoded.sessions[0].token_sha256_hex = bad;
+        assert!(matches!(
+            PhoneHandler::restore(decoded.clone()),
+            Err(AccessError::InvalidSnapshot)
+        ));
+    }
+    let mut bad_state = snapshot.to_json();
+    bad_state["sessions"][0]["state"] = json!("invalid");
+    assert!(PhoneSnapshot::from_json(&bad_state).is_err());
+}

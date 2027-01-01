@@ -1,8 +1,8 @@
 //! Restricted dispatcher for a trusted tailnet ingress. The local administrator
 //! alone calls request approval, denial and revocation methods.
 use super::*;
-use serde_json::Value;
-use std::collections::HashMap;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use switcher_domain::AccountId;
 
 pub trait LocalControl {
@@ -15,6 +15,71 @@ pub enum SessionState {
     Approved,
     Denied,
     Revoked,
+}
+
+impl SessionState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+            Self::Revoked => "revoked",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PersistedPhoneSession {
+    pub token_sha256_hex: String,
+    pub id: String,
+    pub state: SessionState,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PhoneSnapshot {
+    pub enabled: bool,
+    pub sessions: Vec<PersistedPhoneSession>,
+}
+
+impl PhoneSnapshot {
+    pub fn to_json(&self) -> Value {
+        let sessions: Vec<_> = self
+            .sessions
+            .iter()
+            .map(|s| {
+                json!({
+                    "token_sha256_hex":s.token_sha256_hex, "id":s.id, "state":s.state.as_str(),
+                })
+            })
+            .collect();
+        json!({"enabled":self.enabled, "sessions":sessions})
+    }
+
+    pub fn from_json(value: &Value) -> Result<Self> {
+        let invalid = AccessError::InvalidSnapshot;
+        let sessions = value["sessions"]
+            .as_array()
+            .ok_or(invalid)?
+            .iter()
+            .map(|s| {
+                Ok(PersistedPhoneSession {
+                    token_sha256_hex: s["token_sha256_hex"].as_str().ok_or(invalid)?.into(),
+                    id: s["id"].as_str().ok_or(invalid)?.into(),
+                    state: match s["state"].as_str() {
+                        Some("pending") => SessionState::Pending,
+                        Some("approved") => SessionState::Approved,
+                        Some("denied") => SessionState::Denied,
+                        Some("revoked") => SessionState::Revoked,
+                        _ => return Err(invalid),
+                    },
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            enabled: value["enabled"].as_bool().ok_or(invalid)?,
+            sessions,
+        })
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -94,6 +159,49 @@ pub struct PhoneHandler {
 }
 
 impl PhoneHandler {
+    pub fn snapshot(&self) -> PhoneSnapshot {
+        let mut sessions: Vec<_> = self
+            .sessions
+            .iter()
+            .map(|(digest, session)| PersistedPhoneSession {
+                token_sha256_hex: hex(digest),
+                id: session.id.clone(),
+                state: session.state,
+            })
+            .collect();
+        sessions.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        PhoneSnapshot {
+            enabled: self.enabled,
+            sessions,
+        }
+    }
+
+    pub fn restore(snapshot: PhoneSnapshot) -> Result<Self> {
+        let mut sessions = HashMap::new();
+        let mut ids = HashSet::new();
+        for session in snapshot.sessions {
+            let digest = parse_digest(&session.token_sha256_hex)?;
+            if session.id.is_empty()
+                || !ids.insert(session.id.clone())
+                || sessions.contains_key(&digest)
+                || (!snapshot.enabled && session.state != SessionState::Revoked)
+            {
+                return Err(AccessError::InvalidSnapshot);
+            }
+            sessions.insert(
+                digest,
+                Session {
+                    id: session.id,
+                    state: session.state,
+                },
+            );
+        }
+        Ok(Self {
+            enabled: snapshot.enabled,
+            sessions,
+        })
+    }
+
     pub fn enabled(&self) -> bool {
         self.enabled
     }
