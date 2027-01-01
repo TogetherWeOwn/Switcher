@@ -1,0 +1,176 @@
+kind	name	source	workflows
+command	accounts	internal/cli/cli.go:74	F01 F10
+command	add-key	internal/cli/cli.go:77	F02 F10
+command	antigravity	internal/cli/cli.go:101	F07 F10
+command	auto-reset	internal/cli/cli.go:82	F06 F10
+command	autostart	internal/cli/cli.go:105	F10 F19
+command	awake	internal/cli/cli.go:102	F10 F15
+command	away	internal/cli/cli.go:95	F10 F16
+command	connect	internal/cli/cli.go:90	F10 F16
+command	desktop	internal/cli/cli.go:97	F08 F10
+command	disconnect	internal/cli/cli.go:91	F10 F16
+command	discover	internal/cli/cli.go:94	F10 F16
+command	ends	internal/cli/cli.go:79	F03 F10
+command	fable-reset	internal/cli/cli.go:81	F06 F10
+command	forecast	internal/cli/cli.go:84	F10 F13
+command	hand-back	internal/cli/cli.go:99	F10 F20
+command	inactive	internal/cli/cli.go:80	F01 F10
+command	insights	internal/cli/cli.go:83	F10 F13
+command	install-cli	internal/cli/cli.go:110	F10
+command	limit	internal/cli/cli.go:78	F03 F10
+command	load	internal/cli/cli.go:85	F10 F14
+command	login	internal/cli/cli.go:76	F02 F10
+command	open	internal/cli/cli.go:108	F10 F11
+command	phone	internal/cli/cli.go:96	F10 F17
+command	providers	internal/cli/cli.go:100	F01 F10
+command	quit	internal/cli/cli.go:107	F10 F19
+command	refresh	internal/cli/cli.go:87	F05 F10
+command	remove	internal/cli/cli.go:86	F02 F10
+command	reset	internal/cli/cli.go:88	F06 F10
+command	settings	internal/cli/cli.go:103	F10 F11
+command	setup	internal/cli/cli.go:98	F10 F20
+command	share	internal/cli/cli.go:89	F10 F16
+command	skill	internal/cli/cli.go:109	F10
+command	start	internal/cli/cli.go:104	F10 F19
+command	status	internal/cli/cli.go:73	F01 F10
+command	update	internal/cli/cli.go:106	F10 F19
+command	update-host	internal/cli/cli.go:93	F10 F16
+command	use	internal/cli/cli.go:75	F03 F10
+command	use-host	internal/cli/cli.go:92	F10 F16
+desktop	DELETE /api/desktop-relay/scopes/{scope}	internal/server/desktop_relay.go:68	F08
+desktop	DELETE /api/desktop-relay/scopes/{scope}/conversations/{conversation}/account	internal/server/desktop_relay.go:72	F08
+desktop	DELETE /api/desktop-relay/scopes/{scope}/sessions/{session}/account	internal/server/desktop_relay.go:70	F08
+desktop	GET /api/desktop-relay	internal/server/desktop_relay.go:61	F08
+desktop	POST /api/desktop-relay/configure	internal/server/desktop_relay.go:64	F08
+desktop	POST /api/desktop-relay/restart-desktop	internal/server/desktop_relay.go:66	F08
+desktop	POST /api/desktop-relay/restore	internal/server/desktop_relay.go:65	F08
+desktop	POST /api/desktop-relay/scopes	internal/server/desktop_relay.go:67	F08
+desktop	POST /api/desktop-relay/scopes/{scope}/conversations/{conversation}/account	internal/server/desktop_relay.go:71	F08
+desktop	POST /api/desktop-relay/scopes/{scope}/sessions/{session}/account	internal/server/desktop_relay.go:69	F08
+desktop	POST /api/desktop-relay/start	internal/server/desktop_relay.go:62	F08
+desktop	POST /api/desktop-relay/stop	internal/server/desktop_relay.go:63	F08
+entry	antigravity-statusline	main.go:168	F07
+entry	install	main.go:127	F20
+entry	licenses	main.go:176	F19
+entry	serve	main.go:118	F19
+entry	tray	main.go:162	F11
+entry	uninstall	main.go:143	F20
+entry	version	main.go:174	F19
+phone	GET /api/insights/limits	internal/phone/handler.go:84	F13 F17
+phone	GET /api/state	internal/phone/handler.go:77	F01 F11 F17
+phone	GET /api/system/apps	internal/phone/handler.go:81	F14 F17
+phone	GET /api/system/fleet	internal/phone/handler.go:82	F14 F17
+phone	GET /api/system/fleet/apps	internal/phone/handler.go:83	F14 F17
+phone	GET /api/tokens	internal/phone/handler.go:79	F12 F17
+phone	PATCH /api/accounts/{id}	internal/phone/handler.go:85	F03 F17
+phone	POST /api/accounts/{id}/activate	internal/phone/handler.go:86	F03 F17
+phone	POST /api/accounts/{id}/inactive	internal/phone/handler.go:89	F01 F17
+phone	POST /api/accounts/{id}/refresh	internal/phone/handler.go:87	F05 F17
+phone	POST /api/accounts/{id}/use-reset	internal/phone/handler.go:88	F06 F17
+phone	POST /api/tokens/refresh	internal/phone/handler.go:80	F12 F17
+phone	POST /api/usage/refresh	internal/phone/handler.go:78	F05 F17
+provider	antigravity	internal/provider/antigravity/antigravity.go:84	F01 F02 F05 F07 F21
+provider	claude	internal/provider/claude/claude.go:91	F01 F02 F05 F06 F08 F21
+provider	codex	internal/provider/codex/codex.go:64	F01 F02 F05 F06 F21
+provider	copilot	internal/provider/copilot/copilot.go:88	F01 F02 F05 F21
+provider	gemini	internal/provider/gemini/gemini.go:75	F01 F02 F05 F21
+provider	grok	internal/provider/grok/grok.go:45	F01 F02 F05 F21
+provider	opencode	internal/provider/opencode/opencode.go:31	F01 F02 F05 F21
+route	DELETE /api/accounts/{id}	internal/server/server.go:206	F02
+route	DELETE /api/auth/sessions	internal/server/server.go:954	F18
+route	DELETE /api/phone/devices/{id}	internal/server/phone.go:18	F17
+route	DELETE /api/remote/host/devices/{id}	internal/server/remote.go:20	F16
+route	GET /api/agent-skill	internal/server/server.go:162	F10
+route	GET /api/antigravity/local	internal/server/antigravity_local.go:20	F07
+route	GET /api/auth/status	internal/server/server.go:951	F18
+route	GET /api/autostart	internal/server/autostart.go:12	F19
+route	GET /api/awake	internal/server/awake.go:13	F15
+route	GET /api/cli-setup	internal/server/server.go:168	F20
+route	GET /api/handback	internal/server/handback.go:14	F20
+route	GET /api/insights	internal/server/server.go:186	F13
+route	GET /api/insights/codex-days	internal/server/server.go:188	F13
+route	GET /api/insights/limits	internal/server/server.go:187	F13
+route	GET /api/login/{state}	internal/server/server.go:180	F02
+route	GET /api/phone	internal/server/phone.go:14	F17
+route	GET /api/remote	internal/server/remote.go:16	F16
+route	GET /api/remote/discover	internal/server/remote.go:21	F16
+route	GET /api/remote/host-update	internal/server/remote.go:25	F16
+route	GET /api/settings	internal/server/server.go:958	F11 F18
+route	GET /api/state	internal/server/server.go:155	F01 F11
+route	GET /api/state/changes	internal/server/server.go:156	F01 F11
+route	GET /api/system	internal/server/server.go:157	F14
+route	GET /api/system/apps	internal/server/server.go:158	F14
+route	GET /api/system/fleet	internal/server/server.go:159	F14
+route	GET /api/system/fleet/apps	internal/server/server.go:160	F14
+route	GET /api/tokens	internal/server/server.go:185	F12
+route	GET /api/tokens/ledgers	internal/server/server.go:191	F12
+route	GET /api/update	internal/server/server.go:196	F19
+route	GET /v0/management/auth-files	internal/mgmtapi/mgmtapi.go:53	F09
+route	PATCH /api/accounts/{id}	internal/server/server.go:194	F03
+route	PATCH /api/awake	internal/server/awake.go:15	F15
+route	PATCH /api/providers/order	internal/server/server.go:203	F01
+route	PATCH /api/settings	internal/server/server.go:959	F11 F18
+route	POST /api/accounts	internal/server/server.go:192	F02
+route	POST /api/accounts/{id}/activate	internal/server/server.go:181	F03
+route	POST /api/accounts/{id}/inactive	internal/server/server.go:195	F01
+route	POST /api/accounts/{id}/recheck	internal/server/server.go:183	F05
+route	POST /api/accounts/{id}/refresh	internal/server/server.go:182	F05
+route	POST /api/accounts/{id}/use-reset	internal/server/server.go:193	F06
+route	POST /api/agent-skill	internal/server/server.go:163	F10
+route	POST /api/antigravity/local/disable	internal/server/antigravity_local.go:22	F07
+route	POST /api/antigravity/local/dismiss	internal/server/antigravity_local.go:23	F07
+route	POST /api/antigravity/local/enable	internal/server/antigravity_local.go:21	F07
+route	POST /api/antigravity/local/mode	internal/server/antigravity_local.go:24	F07
+route	POST /api/antigravity/local/sync	internal/server/antigravity_local.go:25	F07
+route	POST /api/auth/disable	internal/server/server.go:956	F18
+route	POST /api/auth/login	internal/server/server.go:952	F18
+route	POST /api/auth/logout	internal/server/server.go:953	F18
+route	POST /api/auth/password	internal/server/server.go:955	F18
+route	POST /api/auth/rotate-device-token	internal/server/server.go:957	F18
+route	POST /api/autostart	internal/server/autostart.go:13	F19
+route	POST /api/awake	internal/server/awake.go:14	F15
+route	POST /api/claude/sync	internal/server/server.go:167	F08
+route	POST /api/cli-setup/codex/install	internal/server/server.go:169	F20
+route	POST /api/cli-setup/codex/remove-legacy	internal/server/server.go:172	F20
+route	POST /api/cli-setup/codex/reselect	internal/server/server.go:170	F20
+route	POST /api/cli-setup/codex/restore	internal/server/server.go:171	F20
+route	POST /api/cli-setup/codex/test	internal/server/server.go:173	F20
+route	POST /api/handback	internal/server/handback.go:15	F20
+route	POST /api/login	internal/server/server.go:174	F02
+route	POST /api/login/import	internal/server/server.go:179	F02
+route	POST /api/phone/access	internal/server/phone.go:15	F17
+route	POST /api/phone/approve	internal/server/phone.go:16	F17
+route	POST /api/phone/deny	internal/server/phone.go:17	F17
+route	POST /api/providers/{id}/hide	internal/server/server.go:204	F01
+route	POST /api/providers/{id}/show	internal/server/server.go:205	F01
+route	POST /api/quit	internal/server/server.go:202	F19
+route	POST /api/remote/connect	internal/server/remote.go:22	F16
+route	POST /api/remote/disconnect	internal/server/remote.go:23	F16
+route	POST /api/remote/host	internal/server/remote.go:17	F16
+route	POST /api/remote/host-update	internal/server/remote.go:26	F16
+route	POST /api/remote/host/pairing	internal/server/remote.go:18	F16
+route	POST /api/remote/host/tailnet	internal/server/remote.go:19	F16
+route	POST /api/remote/tailnet	internal/server/remote.go:27	F16
+route	POST /api/remote/tailnet/remove	internal/server/remote.go:28	F16
+route	POST /api/remote/use-host	internal/server/remote.go:24	F16
+route	POST /api/tokens/refresh	internal/server/server.go:189	F12
+route	POST /api/update	internal/server/server.go:197	F19
+route	POST /api/update/check	internal/server/server.go:198	F19
+route	POST /api/usage/refresh	internal/server/server.go:184	F05
+route	POST /remote/login/callback	internal/server/server.go:175	F02 F16
+route	POST /remote/login/discard	internal/server/server.go:176	F02 F16
+route	POST /v0/management/api-call	internal/mgmtapi/mgmtapi.go:54	F09
+route	POST /v0/management/reset-quota	internal/mgmtapi/mgmtapi.go:55	F09
+route	PUT /api/system/device	internal/server/server.go:161	F14
+route	PUT /api/tokens/device	internal/server/server.go:190	F12
+setting	antigravity_other_models	internal/cli/system.go:18	F07
+setting	auto_switch_claude	internal/cli/system.go:18	F04
+setting	auto_use_reset	internal/cli/system.go:18	F06
+setting	compact_accounts	internal/cli/system.go:18	F11
+setting	menu_usage_bars	internal/cli/system.go:18	F11
+setting	merge_accounts	internal/cli/system.go:18	F11
+setting	reset_notifications	internal/cli/system.go:18	F15
+tab	accounts	web/index.html:55	F01 F11
+tab	insights	web/index.html:57	F13
+tab	load	web/index.html:58	F14
+tab	usage	web/index.html:56	F12

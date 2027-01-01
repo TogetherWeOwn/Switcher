@@ -1,0 +1,49 @@
+# Official harness research
+
+[Upstream registers seven providers](https://github.com/00xmario/Switcher/blob/a72a92166502d4dd0cd61e33989cd86aa16ddb94/main.go#L342-L361). Claude Desktop is a separate Claude client. OpenCode Go is the subscription product. Antigravity and Gemini have separate account and quota semantics. Keep these distinctions in the web UI, the management CLI, and testing.
+
+**No provider has passed a live integration test.** This is a source review dated 2027-01-01. The [upstream readiness table](https://github.com/00xmario/Switcher/blob/a72a92166502d4dd0cd61e33989cd86aa16ddb94/docs/details.md#L471-L497) separates login, forwarding fixtures, and native setup. Those fixtures do not certify a replacement. Vendor pages below can change. Pin the binary version and package source when testing.
+
+## Capability map
+
+| Provider and executable candidate | Original behavior | Evidence for an official alternative | First result that would block parity |
+| --- | --- | --- | --- |
+| [Codex](https://github.com/00xmario/Switcher/blob/a72a92166502d4dd0cd61e33989cd86aa16ddb94/internal/provider/codex/codex.go#L203-L246) · `codex` | Login, setup and restore, paid and Free windows, credits, banked resets, failover | [CLI state directory](https://developers.openai.com/codex/config-advanced/) and [app server](https://developers.openai.com/codex/app-server/) | A selected home loses caller config, approvals, or resumed threads, or a running server cannot change identity. |
+| [Claude](https://github.com/00xmario/Switcher/blob/a72a92166502d4dd0cd61e33989cd86aa16ddb94/internal/provider/claude/claude.go#L384-L410) · `claude` | Native and proxy selection, account health, switching, special windows, extra usage, resets, Desktop | [Configuration directory](https://code.claude.com/docs/en/env-vars) and [status line](https://code.claude.com/docs/en/statusline) | A profile changes visible history, the SDK lacks the observed windows, or the required Desktop operation depends on replacing authentication. |
+| [Antigravity](https://github.com/00xmario/Switcher/blob/a72a92166502d4dd0cd61e33989cd86aa16ddb94/internal/provider/antigravity/local.go#L86-L143) · `agy` | Safe local quota, opt-in manual account switch for CLI and app. Never automatic. | [CLI reference](https://antigravity.google/docs/cli/reference/) documents `agy login --status` and `agy usage --json`. | A selector breaks the caller's ACP profile or affects another account. Quota reporting alone does not establish switching. |
+| [Grok Build](https://github.com/00xmario/Switcher/blob/a72a92166502d4dd0cd61e33989cd86aa16ddb94/internal/provider/grok/grok.go#L291-L355) · `grok` | Device sign-in, credit usage and period, session forwarding | [Grok CLI](https://docs.grok.com/build/overview) supports Linux, `grok login --device-auth` and in-session `/usage`. | Credit percentages or period end cannot be obtained without reading provider traffic, or a session needs a rewritten transport. |
+| [OpenCode Go](https://github.com/00xmario/Switcher/blob/a72a92166502d4dd0cd61e33989cd86aa16ddb94/internal/provider/opencode/opencode.go#L205-L235) · `opencode` | Key enrollment, Go session, weekly and monthly meters, forwarding | [Go enrollment](https://opencode.ai/docs/console/go/) uses the official TUI's `/connect`. | The CLI cannot target a distinct Go subscription per launch, or only an API key supplied to Switcher would work. |
+| [Gemini](https://github.com/00xmario/Switcher/blob/a72a92166502d4dd0cd61e33989cd86aa16ddb94/internal/provider/gemini/gemini.go#L320-L372) · `gemini` | Google login, account, model groups and quota | [Gemini CLI](https://geminicli.com/docs/get-started/) describes Google sign-in and `/stats model`. | The target plan cannot use the CLI, or its report cannot distinguish remaining quota, project, group, and reset time. |
+| [GitHub Copilot](https://github.com/00xmario/Switcher/blob/a72a92166502d4dd0cd61e33989cd86aa16ddb94/internal/provider/copilot/copilot.go#L456-L482) · `copilot` | GitHub sign-in or import, Chat, Completions, Premium Requests | [CLI authentication](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/authenticate-copilot-cli) describes `copilot login`, `/user list` and `/user switch`. [CLI reference](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference) describes `/usage`. | Switching changes a global last-used account, or session usage cannot establish the three subscription meters. |
+
+## Probes in priority order
+
+These are proposed tests. Run interactive commands only in an authorized official tool, never as injected input to an application's existing session. A background operation needs a documented noninteractive path. A browser step belongs to the provider's own login. Switcher must never receive the resulting credential.
+
+### Codex
+
+1. Hold the direct and shim launch environment constant. Test native default, a verified separate `CODEX_HOME`, and a conflicting caller-specified home. Compare configuration, skills, history, resume, and model availability. [Authentication storage](https://developers.openai.com/codex/auth/) can use a keyring. A directory name cannot prove which account signed in.
+2. In a dedicated official app-server session, evaluate `account/read`, `account/rateLimits/read`, changes via `account/rateLimits/updated`, and `account/usage/read`. Preserve missing buckets, partial data, plan changes, and unknown credit counts. Never request raw authentication material. Keep this connection separate from T3's streams.
+3. The [app-server contract](https://developers.openai.com/codex/app-server/) documents `account/rateLimitResetCredit/consume` and an idempotency key. Verify support for the exact installed version first. Exercise receipt loss offline. Live redemption requires specific permission. An uncertain result requires reconciliation, never an automatic second spend.
+4. Keep two threads on a single server with an outstanding approval. Change the selection and start another thread, then a fresh process. Record each identity only if the harness reports it. Do not restart the server to manufacture a switch.
+
+### Claude Code and Claude Desktop
+
+1. Test the documented `CLAUDE_CONFIG_DIR` against the normal installation. It also scopes settings, plugins, and session history. The [alternate selector in harness-switch](https://github.com/TogetherWeOwn/harness-switch/blob/2744952814d4df6f79cbc36258219c797c2e5660/crates/harness-switch/src/claude.rs#L114-L134) was absent from the environment variable table checked here. Do not depend on it.
+2. The status line can expose five-hour and seven-day windows after a response on eligible plans. Each can be absent. Preserve the user's existing status line. Check terminal, print, and SDK modes separately. This establishes no general solution for idle polling, Fable, extra usage, reset inventory, or redemption.
+3. Account selection for the CLI, the Desktop sign-in, Desktop's Code tab, and the conversation index are separate proofs. [The original relay](https://github.com/00xmario/Switcher/blob/a72a92166502d4dd0cd61e33989cd86aa16ddb94/docs/README.md#L20-L45) changes request credentials. Keep that implementation excluded. A valid replacement needs official client support for each affected operation.
+
+### Antigravity
+
+Compare the official JSON quota output with the [local status-line contract](https://github.com/00xmario/Switcher/blob/a72a92166502d4dd0cd61e33989cd86aa16ddb94/internal/provider/antigravity/local.go#L52-L102) using sanitized fixtures. Preserve grouped Gemini and Claude/GPT windows. Keep existing hooks and require opt-in. The [old direct login mode](https://github.com/00xmario/Switcher/blob/a72a92166502d4dd0cd61e33989cd86aa16ddb94/docs/details.md#L88-L116) is incompatible. The [comparison launcher](https://github.com/TogetherWeOwn/harness-switch/blob/2744952814d4df6f79cbc36258219c797c2e5660/crates/harness-switch/src/antigravity.rs#L236-L258) changes arguments and the session bus. Reject those changes. Test manual selection through supported native profiles only.
+
+### Grok Build, OpenCode Go, Gemini, and Copilot
+
+- **Grok Build.** Test the entitled subscription and official streaming session independently of device login. Verify that credit usage maps to the native billing period. Preserve an unknown reset time when absent.
+- **OpenCode Go.** Prove the selected product is Go. Check its three meters separately. The [adapter labels](https://github.com/00xmario/Switcher/blob/a72a92166502d4dd0cd61e33989cd86aa16ddb94/internal/provider/opencode/opencode.go#L219-L227) have a Go prefix, while [the reserve test](https://github.com/00xmario/Switcher/blob/a72a92166502d4dd0cd61e33989cd86aa16ddb94/internal/proxy/limits.go#L23-L27) matches exact window names. Trace any normalization before asserting that the reserve applies. Never accept a key in Switcher.
+- **Gemini.** Compare a grouped quota report with the actual CLI account and project. A session's token count cannot stand in for subscription quota. Keep Gemini distinct from Antigravity even if both use Google sign-in.
+- **Copilot.** Test two concurrent sign-ins and existing caller overrides without inspecting credential values. A successful interactive switch might affect both processes. Check the subscription separately from any bring-your-own-key route.
+
+## Required evidence per provider
+
+Record the official executable and version, Linux distribution and architecture, client mode, profile-selection mechanism, nonsecret observation source, and test result. Capture the reason for every unsupported operation. Compare independent account labels, session continuity, and actual service-reported identity where available. Owner-only private evidence stays outside the public repository. Publish only a sanitized verdict. Never infer identity, payment, or available balance from a successful process exit.
