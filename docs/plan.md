@@ -69,9 +69,15 @@ On Linux x86-64 with Rust 1.100.1, the documented process script reproduced the 
 
 ### P03 · Account choices and observations
 
-- [ ] Model [F01 to F07](parity.md#account-management-and-switching) with a controlled clock. Try one transaction for selection and revision. Test unusable active accounts against upstream fallback, separately from corrupt configuration.
-- [ ] Run concurrent readers while alternating profiles. Interrupt the writer around commit, repeat a manual pick and deliver an earlier refresh last. Check for mixed state, stale switches and duplicate effects.
-- [ ] Compare read time against a committed single-row read. Vary concurrency, account count and storage conditions.
+- [x] Test the local [selection cases](parity.md#selection-cases-that-must-stay-distinct) with explicit timestamps and local day boundaries in `switcher-domain`. Test fallback from an unusable selection separately from a corrupt database.
+- [x] Commit exhaustion, selection and revision atomically in `switcher-state`. Exercise rollback, restart, stale writes, duplicate manual picks and late observations after selection, removal and re-enrollment. Four readers checked 2,000 snapshots during 200 alternating picks.
+- [x] Compare read time against a committed single-row read. Vary concurrency, account count and storage conditions.
+- [ ] Verify the remaining [F01 to F07](parity.md#account-management-and-switching) workflows with the relevant adapters, including enrollment, actual account identity, refresh and reset receipts. The offline cases use synthetic data.
+- [x] Link SQLite hermetically via bundled `libsqlite3-sys` (`bundled` feature) so `switcher-state` builds and passes without system `libsqlite3-dev`.
+
+On Linux x86-64 with Rust 1.100.1 and SQLite 3.45.1, a separate SQLite process changed the selection inside an open transaction. The Rust reader saw the prior selection during the update and after SIGKILL in all four combinations of ext4 or tmpfs and 2 or 256 accounts. This covers an interrupted transaction before commit. Power loss during commit remains untested.
+
+A release-mode probe alternated a single-row identity and revision query with `SnapshotReader::read_selection` on warm connections. Across the same four configurations, median times for 2,000 reads per reader after 100 warmups were 6.0–6.1 µs for the query and 11.8–12.1 µs for the snapshot with one reader. With four readers the medians were 7.5–7.9 µs and 17.8–18.5 µs respectively. These measurements exclude connection setup and concurrent writes.
 
 ### P04 · One management path
 

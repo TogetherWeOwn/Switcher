@@ -1,5 +1,10 @@
 [workspace]
-members = ["crates/switcher-contract", "crates/switcher-launch"]
+members = [
+    "crates/switcher-contract",
+    "crates/switcher-domain",
+    "crates/switcher-launch",
+    "crates/switcher-state",
+]
 resolver = "2"
 
 [workspace.package]
