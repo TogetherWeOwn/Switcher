@@ -2,7 +2,7 @@
 
 Switcher is a planned Rust port of [00xmario/Switcher](https://github.com/00xmario/Switcher) for Linux. It will put every graphical control in a web UI. Switcher manages accounts and switching. Only the supported official harnesses use authentication to communicate with providers and originate provider requests.
 
-**Research stage.** This repository contains the design, source inventory, and verification plan. There is no installable Switcher release here.
+**Early development.** The Rust workspace contains an offline process probe and tests. The application and shim are still in development. There is no installable Switcher release here.
 
 ## What should work
 
@@ -11,6 +11,32 @@ Point an application's existing CLI path at a Switcher launcher, for example `~/
 A selection can affect the next process start. An already running server can serve many more chats without starting a process. The design keeps that distinction visible. Transparent changes inside a running session remain an open requirement.
 
 All seven upstream providers remain in scope. Known gaps include [Gemini consumer sign-in](docs/providers.md#confirm-entitlement-before-testing-gemini) and [the original mechanisms for Desktop routing and automatic retries](docs/parity.md#account-management-and-switching).
+
+## Run the first checks
+
+On Linux with a Rust toolchain supporting edition 2024, run these commands from the repository root.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --offline --workspace --all-targets -- -D warnings
+cargo test --locked --offline --workspace
+```
+
+The [process tests](tests/contract/tests/direct.rs) establish a direct-launch baseline for raw arguments, binary streams, early EOF, repeated launches, exit status and cancellation. The probe needs no provider login, external dependency or network access. A future shim can run the same comparison.
+
+### Preview a public gh-offload check
+
+Use [gh-offload](https://github.com/TogetherWeOwn/gh-offload) from a clean checkout of the published `main` revision. These commands inspect the source and preview the job without submitting it.
+
+```sh
+sha=$(git rev-parse HEAD)
+gh-offload source inspect --sha "$sha" --json
+gh-offload init --repo TogetherWeOwn/Switcher --dry-run
+gh-offload run --dry-run --public --repo TogetherWeOwn/Switcher \
+  --sha "$sha" -- cargo test --locked --offline --workspace
+```
+
+Live checks need the reviewed workflow on this repository's default branch and its authorized GitHub identity. Verify the source and setup before submission. Commands, output and selected files are public. Keep the request ID to retrieve the verified exit code with `gh-offload wait REQUEST_ID --timeout 600 --jsonl`. A successful preview does not establish a successful run.
 
 ## Read the plan
 
