@@ -1,0 +1,8 @@
+/target/
+/gh-offload-results/
+.audit
+*~
+*.swp
+*.swo
+.#*
+\#*\#
