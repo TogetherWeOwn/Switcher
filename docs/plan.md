@@ -61,8 +61,10 @@ On Linux x86-64 with Rust 1.100.1, the documented process script reproduced the 
 
 ### P02 · One executable path per CLI
 
-- [ ] Try name dispatch, an explicit absolute target, self-reference rejection and Unix process replacement. Compare with supervision for persistent clients. Exercise a shell, pipes, a PTY and T3 Code's process discovery in isolation.
-- [ ] Compare binary output, terminal resize, interrupts, working directory, child cleanup, missing binary and bad link. Verify an existing application can keep its configuration apart from the binary path.
+- [x] Verify name dispatch, explicit absolute targets, PATH discovery and Unix process replacement with the [offline launcher tests](../crates/switcher-launch/tests/launch.rs). Compare direct execution and each shim route (explicit target, symlink, hardlink) on binary pipes, early EOF, PTY EOF and SIGTERM.
+- [x] Check byte-preserving arguments and output, caller environment and working directory, explicit overrides, a shell script and repeated process and descriptor cleanup. Reject self-reference, missing files, dangling links and invalid targets.
+- [ ] Compare terminal resizing and interactive interrupts with direct execution.
+- [ ] Exercise T3 Code's live process discovery in isolation and verify that changing only the binary path preserves client behavior. Compare with supervision for persistent clients.
 - [ ] Measure launch-to-first-byte overhead and variation with an inert target. Investigate delays visible to callers.
 
 ### P03 · Account choices and observations
