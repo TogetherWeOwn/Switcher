@@ -32,6 +32,7 @@ impl Browser {
         let result = browser.post(
             "/session",
             json!({"capabilities":{"alwaysMatch":{
+                "goog:loggingPrefs":{"browser":"ALL"},
                 "goog:chromeOptions":{"args":[
                     "--headless", "--disable-background-networking", "--disable-sync",
                     "--disable-component-update", "--disable-dev-shm-usage",
@@ -72,6 +73,14 @@ impl Browser {
         assert!(headers.starts_with("HTTP/1.1 200"), "{json}");
         json["value"].take()
     }
+
+    fn exercise(&self, page: &str) {
+        let result = self.post(
+            "/execute/async",
+            json!({"script":include_str!("behavior.js"),"args":[]}),
+        );
+        assert_eq!(result, "ok", "{page}");
+    }
 }
 
 impl Drop for Browser {
@@ -99,6 +108,7 @@ fn browser_controls_and_stale_replies() {
         "/url",
         json!({"url":format!("http://{}/login",server.addr)}),
     );
+    browser.exercise("locked login");
     browser.post("/execute/sync",json!({"script":"document.getElementById('password').value=arguments[0];document.getElementById('unlock').requestSubmit();","args":[fs::read_to_string(server.dir.join("test.db.token")).unwrap()]}));
     for _ in 0..100 {
         if browser.post(
@@ -110,18 +120,37 @@ fn browser_controls_and_stale_replies() {
         }
         thread::sleep(Duration::from_millis(50));
     }
-    for path in ["/", "/compact", "/login"] {
+    for path in ["/", "/?pins", "/compact", "/login", "/phone"] {
+        if path == "/phone" {
+            browser.post("/window/rect", json!({"width":390,"height":800}));
+            // Start the phone exercise with a fresh console log.
+            browser.post("/se/log", json!({"type":"browser"}));
+        }
         browser.post(
             "/url",
             json!({"url":format!("http://{}{path}",server.addr)}),
         );
-        let result = browser.post(
-            "/execute/async",
-            json!({
-                "script":include_str!("behavior.js"),"args":[]
-            }),
-        );
-        assert_eq!(result, "ok", "{path}");
+        browser.exercise(path);
+        if path == "/phone" {
+            let phone = server.api("GET", "/api/phone", Value::Null, 200);
+            let request = phone["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|device| device["state"] == "pending")
+                .unwrap();
+            server.api(
+                "POST",
+                "/api/phone/approve",
+                json!({"id":request["id"]}),
+                200,
+            );
+            browser.exercise("approved phone");
+            let log = browser.post("/se/log", json!({"type":"browser"}));
+            for entry in log.as_array().unwrap() {
+                assert_ne!(entry["level"], "SEVERE", "phone console error: {entry}");
+            }
+        }
     }
     assert_eq!(server.state()["accounts"].as_array().unwrap().len(), 2);
 }
