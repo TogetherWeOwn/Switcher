@@ -179,21 +179,29 @@ Run `cargo run --locked -p switcher-web --example dashboard -- /absolute/path/to
 
 ### P15 · Live continuity and spending
 
-- [ ] Compare a native transition, coordinated resume and transparent supervision. Test a controlled refusal, unrelated throttle, incomplete stream, pending approval, background command, inactive account and no eligible account. Every new provider attempt must come from the official harness. A proxy must forward the original response unaltered even during recovery.
-- [ ] Demonstrate two simultaneous T3 chats and cancellation without duplicating effects. Compare intended and actual identities on the next turn. Evaluate a restart by whether the client preserves continuity, work and approvals. Check credit use after duplicate actions, lost receipts and delayed acknowledgments. Distinguish manual confirmation from configured auto-use.
-- [ ] Record duplicate tool calls, lost messages, incorrect final errors, unintended extra spending and differences from upstream refusal behavior. Test actual spending only within existing authorization.
+Run `cargo test --locked -p switcher-continuity`. The [relay tests](../crates/switcher-continuity/tests/relay.rs) use synthetic TCP streams. The [recovery tests](../crates/switcher-continuity/tests/recovery.rs) use SQLite and an in-process harness fixture.
+
+- [x] Compare exact bytes at both loopback endpoints with `verify_relay`, including a framed refusal, binary data, fragmented writes, empty streams and one-byte negative controls. Exercise reverse half-close order, slow reads and cancellation separately. The relay accepts connected sockets and has no retry path.
+- [x] Track T3-style threads, intended and observed identities, tool IDs and pending approvals. Commit a confirmed limit and selection together. Two refused turns can share that commit. Only the harness adapter receives a resume instruction. Check stale events, inactive alternatives, unrelated throttles, incomplete streams, prior effects and cancellation.
+- [x] Journal the displayed credit, attempt ID, key and revisions before dispatch. Check manual confirmation, opted-in automation, duplicate clicks, restart after a missing receipt and delayed acknowledgments. Require a receipt and independent window evidence before resuming after a reset.
+- [ ] Connect the coordinator to the running shim and supported official harnesses. Compare native transitions, coordinated resume and supervision in real T3 chats. Check message history, background work, approvals, final errors and observed identities after interruption. Thread state is in memory. Live transport, TLS observation, native credit validation and authorized redemption remain unverified.
 
 ### P16 · Sharing and phone
 
-- [ ] Compare paired enrollment, local-only import and removal, host-side account use, local fallback and hub operations with upstream. Preserve the phone allowlist and independent revocation. Verify local working-directory and tool behavior when using host accounts.
-- [ ] Exercise a host, client and paired phone privately. Disconnect during selection, reconnect twice, revoke the phone and issue a delayed command. Check host and client activity. Test each hub operation, including the equivalent of authenticated queries through the official harness.
-- [ ] Compare peer work before and after revocation. Check delayed commands against the original permissions and track unexpected provider activity.
+Run `cargo test --locked -p switcher-remote`. These [management tests](../crates/switcher-remote/tests/management.rs) call library handlers directly. Device registries are in memory.
+
+- [x] Exercise [pairing and fallback](../crates/switcher-remote/tests/sharing.rs) with single-use invitations, separate device tokens, independent revocation, tailnet opt-in and local-only import and removal. Preserve client directory, tools and settings. Reject delayed selection results, fall back after 30 seconds and return after two consecutive successful checks. Exercise paired enrollment with the synthetic P04 service.
+- [x] Match the 13 phone routes against the inventory, check all four session states and reauthorize queued work at execution. Dispatch local account actions through P04. Collectors and harness operations use a separate typed callback.
+- [x] Exercise all three hub routes. The host supplies the original binding reference to clear only local exhaustion. The quota fixture accepts an account ID and the operation `quota`. Arbitrary HTTP instructions and credentials are rejected.
+- [ ] Wire authenticated listeners, discovery, tailnet membership checks, host updates and the phone UI. Verify origin, CSRF, local-only controls and revocation on real devices. Compare actual working directories, tools and host-side harness activity. Check T3 wire compatibility, real quota observations and provider behavior before and after disconnect.
 
 ### P17 · Claude Desktop
 
-- [ ] Compare Linux options for connection, per-conversation selection, restart and index visibility. Preserve settings on cancellation. Investigate selecting the account before the harness generates a request. Substitution inside a proxied request violates byte identity.
-- [ ] Compare two conversations with different selections, verify each actual account and check the original session remains resumable. Test confirmation, backup, interruption and recovery for sync. Track platform and routing gaps separately.
-- [ ] Exercise disconnect and restart. Check for unrequested restarts, duplicated sessions and differences in client behavior. Apply the [provider requirements](../AGENTS.md#provider-access-throughout-development-and-operation) to any relay.
+Run `cargo test --locked -p switcher-desktop`. The [routing tests](../crates/switcher-desktop/tests/routing.rs) use an adapter fixture and also check explicit Linux errors.
+
+- [x] Model all 12 Desktop routes. Persist scoped session and conversation pins, give conversation pins precedence and verify the identity returned by the adapter before allowing the turn. Test cancellation, settings restoration, disconnect and separately confirmed restart. Refuse in-transit credential substitution.
+- [x] Exercise the [local sync tracker](../crates/switcher-desktop/tests/sync.rs) with confirmation, backup, interruption, reopen, duplicate discovery and rollback. The Switcher index holds local session references. Original sessions remain untouched.
+- [ ] Identify a supported Linux Desktop control interface for actual configuration, restart and selection before request generation. The default Linux adapter reports unavailable operations. Compare two real conversations and independently verify identities, resume, session discovery and native index visibility. The Mac sync path has no verified Linux equivalent.
 
 ### P18 · Installation and recovery
 

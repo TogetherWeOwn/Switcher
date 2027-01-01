@@ -1,0 +1,211 @@
+//! Restricted dispatcher for a trusted tailnet ingress. The local administrator
+//! alone calls request approval, denial and revocation methods.
+use super::*;
+use serde_json::Value;
+use std::collections::HashMap;
+use switcher_control::Service;
+use switcher_domain::AccountId;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionState {
+    Pending,
+    Approved,
+    Denied,
+    Revoked,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PhoneAction {
+    State,
+    RefreshUsage,
+    Tokens,
+    RefreshTokens,
+    Apps,
+    Fleet,
+    FleetApps,
+    Limits,
+    Edit(AccountId),
+    Activate(AccountId),
+    Refresh(AccountId),
+    UseReset(AccountId),
+    Inactive(AccountId),
+}
+
+impl PhoneAction {
+    pub fn parse(method: &str, path: &str) -> Result<Self> {
+        use PhoneAction::*;
+        let id = |s: &str| {
+            if matches!(s, "." | "..")
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.~".contains(&b))
+            {
+                return Err(AccessError::Forbidden);
+            }
+            AccountId::new(s).map_err(|_| AccessError::Forbidden)
+        };
+        Ok(match (method, path) {
+            ("GET", "/api/state") => State,
+            ("POST", "/api/usage/refresh") => RefreshUsage,
+            ("GET", "/api/tokens") => Tokens,
+            ("POST", "/api/tokens/refresh") => RefreshTokens,
+            ("GET", "/api/system/apps") => Apps,
+            ("GET", "/api/system/fleet") => Fleet,
+            ("GET", "/api/system/fleet/apps") => FleetApps,
+            ("GET", "/api/insights/limits") => Limits,
+            _ => {
+                let parts: Vec<_> = path
+                    .strip_prefix("/api/accounts/")
+                    .ok_or(AccessError::Forbidden)?
+                    .split('/')
+                    .collect();
+                match (method, parts.as_slice()) {
+                    ("PATCH", [s]) => Edit(id(s)?),
+                    ("POST", [s, "activate"]) => Activate(id(s)?),
+                    ("POST", [s, "refresh"]) => Refresh(id(s)?),
+                    ("POST", [s, "use-reset"]) => UseReset(id(s)?),
+                    ("POST", [s, "inactive"]) => Inactive(id(s)?),
+                    _ => return Err(AccessError::Forbidden),
+                }
+            }
+        })
+    }
+}
+
+/// A queued action cannot be retargeted or copied after authorization.
+pub struct Command {
+    device: [u8; 32],
+    action: PhoneAction,
+    body: Value,
+}
+
+struct Session {
+    id: String,
+    state: SessionState,
+}
+
+#[derive(Default)]
+pub struct PhoneHandler {
+    enabled: bool,
+    sessions: HashMap<[u8; 32], Session>,
+}
+
+impl PhoneHandler {
+    pub fn set_tailnet_access(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            for session in self.sessions.values_mut() {
+                session.state = SessionState::Revoked;
+            }
+        }
+    }
+
+    pub fn request_access(&mut self) -> Result<(String, DeviceToken)> {
+        if !self.enabled {
+            return Err(AccessError::Disabled);
+        }
+        let token = DeviceToken::generate()?;
+        let id = random::<16>()?;
+        self.sessions.insert(
+            token.digest(),
+            Session {
+                id: id.clone(),
+                state: SessionState::Pending,
+            },
+        );
+        Ok((id, token))
+    }
+
+    pub fn sessions(&self) -> impl Iterator<Item = (&str, SessionState)> {
+        self.sessions.values().map(|s| (s.id.as_str(), s.state))
+    }
+
+    pub fn decide(&mut self, id: &str, decision: SessionState) -> Result<()> {
+        use SessionState::*;
+        let session = self
+            .sessions
+            .values_mut()
+            .find(|s| s.id == id)
+            .ok_or(AccessError::UnknownDevice)?;
+        match (session.state, decision) {
+            (Pending, Approved | Denied) | (_, Revoked) => session.state = decision,
+            _ => return Err(AccessError::Forbidden),
+        }
+        Ok(())
+    }
+
+    fn authorize(&self, device: &[u8; 32]) -> Result<()> {
+        if !self.enabled {
+            return Err(AccessError::Disabled);
+        }
+        match self
+            .sessions
+            .get(device)
+            .ok_or(AccessError::UnknownDevice)?
+            .state
+        {
+            SessionState::Pending => Err(AccessError::Pending),
+            SessionState::Approved => Ok(()),
+            SessionState::Denied => Err(AccessError::Denied),
+            SessionState::Revoked => Err(AccessError::Revoked),
+        }
+    }
+
+    pub fn queue(
+        &self,
+        token: &DeviceToken,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> Result<Command> {
+        let device = token.digest();
+        self.authorize(&device)?;
+        Ok(Command {
+            device,
+            action: PhoneAction::parse(method, path)?,
+            body,
+        })
+    }
+
+    /// The extension receives only a typed action. Refresh and reset actions
+    /// must use host harness adapters with their own spending checks.
+    pub fn execute(
+        &self,
+        command: Command,
+        service: &mut Service,
+        extension: impl FnOnce(PhoneAction, Value) -> Result<Value>,
+    ) -> Result<Value> {
+        self.authorize(&command.device)?;
+        use PhoneAction::*;
+        let mut local = |method: &str, path: &str| {
+            service
+                .handle(method, path, &command.body)
+                .map_err(|_| AccessError::Forbidden)
+        };
+        // The local CLI accepts fuzzy selectors. A delayed phone command
+        // must never be redirected to a different account by prefix matching.
+        if let Edit(id) | Activate(id) | Inactive(id) | Refresh(id) | UseReset(id) = &command.action
+        {
+            let state = local("GET", "/api/state")?;
+            if !state["accounts"]
+                .as_array()
+                .is_some_and(|accounts| accounts.iter().any(|a| a["id"] == id.as_str()))
+            {
+                return Err(AccessError::Stale);
+            }
+        }
+        match command.action {
+            State => {
+                let mut value = local("GET", "/api/state")?;
+                if let Some(state) = value.as_object_mut() {
+                    state.remove("settings");
+                }
+                Ok(value)
+            }
+            Edit(id) => local("PATCH", &format!("/api/accounts/{}", id.as_str())),
+            Activate(id) => local("POST", &format!("/api/accounts/{}/activate", id.as_str())),
+            Inactive(id) => local("POST", &format!("/api/accounts/{}/inactive", id.as_str())),
+            action => extension(action, command.body),
+        }
+    }
+}

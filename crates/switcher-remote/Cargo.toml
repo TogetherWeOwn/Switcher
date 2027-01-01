@@ -1,0 +1,15 @@
+[package]
+name = "switcher-remote"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json = "1"
+sha2 = { version = "0.10", default-features = false }
+switcher-domain = { path = "../switcher-domain" }
+switcher-state = { path = "../switcher-state" }
+switcher-control = { path = "../switcher-control" }
