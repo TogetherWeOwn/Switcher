@@ -205,9 +205,10 @@ Run `cargo test --locked -p switcher-desktop`. The [routing tests](../crates/swi
 
 ### P18 · Installation and recovery
 
-- [ ] Compare Linux x86-64 and ARM64 packaging, autostart, skill ownership, signed updates and reversible setup with the reference. Determine distribution and signing arrangements for this project.
-- [ ] Install in a clean environment, edit a managed file externally, interrupt an update, restart and repeat hand-back. Exercise [existing and missing logins](parity.md#interfaces-and-system-behavior), eligible transfer to the official tool, changes while handed back, restoration, interrupted rollback and re-enabling. Check service and sharing state.
-- [ ] Compare filesystem and account state before installation, during hand-back and after undo. Check for lost edits, duplicate ownership, unexpected active services and leftover executables.
+- [x] Add an independent Linux lifecycle crate and installer for x86-64 and ARM64 bundles. Track the binary, eight shim links, update backup and systemd user files by SHA-256. Install and remove owned files through a recoverable local transaction.
+- [x] Add signed manifest verification through a caller-supplied verifier, check-only and install operations, binary rollback, and a keep-awake intent receipt. Add confirmed local hand-back that suspends the managed service and shims, restores Codex setup, and transfers an eligible selected file login when the native login is missing. Re-enabling retains the official login and uses the edited native config as the next hand-back baseline. Existing Codex keyring and auto storage stay with the harness.
+- [x] Add clean-home integration cases for ownership, headless autostart, signature and checksum rejection, duplicate requests, process interruption, preserved logins and edits, and re-enabling with the remote configuration untouched. The service tests use a filesystem fixture and the login tests use synthetic files.
+- [ ] Verify the locked workspace build and tests with cached registry dependencies. Compare behavior with the pinned upstream guide, exercise both architecture bundles with a running systemd user manager, and validate real harness logins and host sharing. Connect F19 and F20 to the management CLI and web UI, connect keep-awake restoration to the power service, and establish trusted release signing and distribution. The current service unit starts the existing local management entry point.
 
 ### P19 · Decide readiness
 

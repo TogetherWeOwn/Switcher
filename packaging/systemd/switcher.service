@@ -1,0 +1,12 @@
+[Unit]
+Description=Switcher local management service
+ConditionPathExists=!%h/.local/state/switcher/lifecycle/hand-back.json
+
+[Service]
+Type=exec
+ExecStart=:"%h/.local/bin/switcher" serve
+Restart=on-failure
+UMask=0077
+
+[Install]
+WantedBy=default.target

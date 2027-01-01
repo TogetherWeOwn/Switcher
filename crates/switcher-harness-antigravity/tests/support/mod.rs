@@ -1,14 +1,29 @@
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
 use std::{
     env, fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        OnceLock,
+    },
 };
 use switcher_contract::process::ProcessCase;
 
 pub const SHIM: &str = env!("CARGO_BIN_EXE_switcher-agy");
 pub struct Fixture(pub PathBuf);
+
+fn shared_mock_binary() -> &'static Path {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let dir = env::temp_dir().join(format!("switcher-agy-bin-{}", std::process::id()));
+        let _ = fs::DirBuilder::new().mode(0o700).create(&dir);
+        let executable = dir.join("agy");
+        fs::write(&executable, include_bytes!("agy")).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        executable
+    })
+}
 
 impl Fixture {
     pub fn new() -> Self {
@@ -19,9 +34,7 @@ impl Fixture {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        let executable = dir.join("agy");
-        fs::write(&executable, include_bytes!("agy")).unwrap();
-        fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(shared_mock_binary(), dir.join("agy")).unwrap();
         Self(dir)
     }
 
