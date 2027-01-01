@@ -216,6 +216,27 @@ name = "switcher-domain"
 version = "0.1.0"
 
 [[package]]
+name = "switcher-harness-antigravity"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "switcher-contract",
+ "switcher-domain",
+ "switcher-launch",
+]
+
+[[package]]
+name = "switcher-harness-claude"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "switcher-contract",
+ "switcher-domain",
+ "switcher-launch",
+ "switcher-state",
+]
+
+[[package]]
 name = "switcher-harness-codex"
 version = "0.1.0"
 dependencies = [

@@ -15,8 +15,8 @@ Use the unmodified client with the official executable as the comparison for the
 | P03 | P01 | `crates/domain`, `crates/state`, `tests/policy` | Account state, selection, fallback and switching policy |
 | P04 | P02, P03 | `crates/control`, `crates/switcher`, `skill` | Account workflows, user service, management CLI and agent skill |
 | P05 | P04 | `crates/harness/codex`, `tests/codex` | First full official CLI and T3 compatibility case |
-| P06 | P04 | `crates/harness/claude`, `tests/claude` | Claude Code terminal and SDK |
-| P07 | P04 | `crates/harness/antigravity`, `tests/antigravity` | Manual selection and quota |
+| P06 | P04 | [Claude adapter](../crates/switcher-harness-claude) | Terminal, print and SDK tested with a synthetic CLI |
+| P07 | P04 | [Antigravity adapter](../crates/switcher-harness-antigravity) | Local quota and manual profile selection tested with a synthetic CLI |
 | P08 | P04 | `crates/switcher-harness-providers/src/grok.rs` | Grok Build |
 | P09 | P04 | `crates/switcher-harness-providers/src/opencode.rs` | OpenCode Go |
 | P10 | P04 | `crates/switcher-harness-providers/src/gemini.rs` | Gemini |
@@ -101,8 +101,8 @@ Apply relevant checks to each row. See the [provider assessment](providers.md) f
 | Unit | Proposed compatibility case |
 | --- | --- |
 | P05 | T3 Code starts `codex app-server` through its custom path. A fresh process uses the selected profile. Existing chats, config, history, skills, approvals, and usage buckets remain correct. Verify a missing reset list independently from a known empty one. Test the explicit [route check](https://github.com/00xmario/Switcher/blob/a72a92166502d4dd0cd61e33989cd86aa16ddb94/docs/details.md#L460-L465) with the official harness originating the request. |
-| P06 | Test `claude` in terminal, print, and SDK modes. Verify selected identity, session list, resume, existing status line, and optional windows. Check import, native synchronization, relogin and the distinction between automatic exhaustion switching and reserve limits. |
-| P07 | T3 discovery, `agy usage --json` and ACP preserve caller flags and profile state. Missing windows stay unknown. Preserve upstream manual selection, safe local mode and opt-in multi-account use. |
+| P06 | [Offline Claude tests](../crates/switcher-harness-claude/tests/adapter.rs) cover A/B selection, terminal, print, SDK stream flags, history, resume, hooks, identity, native synchronization and quota policy. Live checks remain open below. |
+| P07 | [Offline Antigravity tests](../crates/switcher-harness-antigravity/tests/adapter.rs) cover T3-style discovery, ACP, grouped quota, hook preservation, local mode and opt-in manual switching. Live checks remain open below. |
 | P08 | Test an authorized Grok Build plan through its native CLI. Verify period, credit usage, streaming, and interrupted sessions. If a relay is needed, test exact forwarding in both directions. |
 | P09 | Test both CLI and web key enrollment with OpenCode Go. Verify the harness uses the intended subscription. Check session, weekly and monthly meters. Use a different OpenCode product as the negative case. |
 | P10 | Distinguish the [Gemini consumer cutoff](providers.md#confirm-entitlement-before-testing-gemini) from other eligibility and local tests. Check project, account and quota groups. Verify independence from Antigravity. Track missing data. |
@@ -117,6 +117,18 @@ Run `cargo test --locked -p switcher-harness-codex` for the [offline contract](.
 - [x] Observe identity, plan, usage, quota updates and missing versus empty reset details over stdio. Journal a confirmed credit and caller-supplied key before consumption. Retry a lost receipt with that key and read the windows independently.
 - [x] Exercise explicit config setup, reselect, legacy cleanup, rollback, external edits and file versus keyring hand-back eligibility. Setup writes the upstream loopback provider entry. The adapter does not implement its listener or transfer a login.
 - [ ] Integrate with the production shim and management actions. Verify the installed official CLI and real T3 Code, including authentication storage, enrollment, session discovery and resume, approvals, cancellation and writes that replace shared files. The explicit probe reads account and rate limits through the harness. A live model route, supported reset RPC version, provider idempotency and authorized redemption remain unverified.
+
+### P06 · Claude Code
+
+- [x] Compare the standalone `switcher-claude` launcher with a synthetic `claude` in all four P01 cases. Exercise `-p`, SDK stream arguments, `auth status --json`, history listing and resume. `SWITCHER_CLAUDE_PROFILE` selects a prepared isolated directory. A conflicting caller `CLAUDE_CONFIG_DIR` produces an error. Setup copies settings once and links shared resources including projects, history and plugins. The optional `switcher-claude-statusline` filter saves only window data and passes the original bytes to the user's command.
+- [x] Exercise local Linux file import, same-store A/B switching, refresh lock contention, private backup, failed commit rollback, and relogin while preserving settings and shared credentials. Each file replacement is atomic. The adapter holds locks across the pair and the local selection callback. Test missing and known windows, Fable exhaustion and the exact weekly reserve threshold with `auto_switch_claude` off.
+- [ ] Run the official CLI and SDK with authorized accounts. Confirm identity independently of directory choice, actual hook availability per mode, Fable field names, concurrent refresh, crash recovery between file replacements, and continuity of real sessions. Persistent management bindings, scheduled observations and live switching remain unverified. These tests use no provider access.
+
+### P07 · Antigravity
+
+- [x] Compare the standalone `switcher-agy` launcher with a synthetic `agy` in all four P01 cases. Check `agy` and `antigravity` discovery, an unrelated name, version and ACP help, and caller profile flags. Exercise `login --status`, the [T3 usage envelope](https://github.com/pingdotgg/t3code/blob/d7c5fdb3d61cf45af8ca3d2446e61d5d8a3a73a4/apps/server/src/provider/antigravityUsageLimits.ts#L39-L69), and the upstream quota map. The `antigravity-statusline` formatter distinguishes missing Gemini and Claude/GPT windows from zero. The settings helper preserves custom hooks and gates additional models on `antigravity_other_models`.
+- [x] Exercise offer, dismissal, enable, sync, disable and opt-in polling. The adapter never chooses another account on exhaustion, reserve or end date. Setting both `SWITCHER_AGY_ACCOUNT` and `SWITCHER_AGY_HOME` explicitly requests a manual launch in a separately signed-in home. The shim checks the observed login before selecting that home. Explicit caller ACP directories take precedence. Safe local launches leave the environment's profile and session bus alone.
+- [ ] Verify real T3 discovery, CLI versions, sign-in isolation, quota attribution, keyring behavior and app switching. The home selector is a hypothesis tested with mock binaries. Neither official CLI nor T3 ran in these tests. Both adapters are standalone and remain unwired to the management CLI and service.
 
 ### P08 · Grok Build adapter
 
