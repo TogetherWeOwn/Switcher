@@ -1,0 +1,15 @@
+<p>Local simulation only. Use test data. No provider will be contacted.</p>
+<form id="enrollment" method="post" autocomplete="off">
+  <label>Provider<select id="provider" required></select></label>
+  <label>Email (optional)<input class="address" id="email" type="email" placeholder="name@example.invalid"></label>
+  <label>Method<select id="method">
+    <option value="login">Sign in</option><option value="key">Add key</option><option value="import">Import local account</option>
+  </select></label>
+  <label hidden>Test key<input id="key" type="password" autocomplete="off" disabled required></label>
+  <button class="primary" id="begin">Start login</button>
+</form>
+<section id="pending" hidden>
+  <h3>Login pending</h3>
+  <p id="login-provider"></p>
+  <div class="actions"><button id="cancel-login">Cancel login</button><button id="finish" class="primary">Finish login</button></div>
+</section>

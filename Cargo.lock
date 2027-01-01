@@ -242,6 +242,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "switcher-web"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "switcher-control",
+ "switcher-state",
+]
+
+[[package]]
 name = "syn"
 version = "3.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
