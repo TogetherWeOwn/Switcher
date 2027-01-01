@@ -1,6 +1,6 @@
 const $ = selector => document.querySelector(selector);
 const all = selector => [...document.querySelectorAll(selector)];
-const providers = {
+export const providers = {
   claude: "Claude", codex: "Codex", antigravity: "Antigravity", grok: "Grok",
   opencode: "OpenCode Go", gemini: "Gemini", copilot: "GitHub Copilot"
 };
@@ -21,7 +21,7 @@ export function button(text, action, className) {
 
 function banner(message = "", error = false) {
   const node = $("#banner");
-  ($("#confirm[open]") || $("dialog[open]") || $("#notifications")).prepend(node);
+  ($("#confirm[open]") || $("#settings[open] > .heading") || $("dialog[open]") || $("#notifications")).prepend(node);
   node.hidden = !message;
   node.classList.toggle("error", error);
   node.textContent = message;
@@ -41,14 +41,19 @@ async function api(path, method = "GET", data, signal) {
   const response = await fetch("/api/" + path, {
     method, signal, mode: "same-origin", redirect: "error", cache: "no-store",
     headers,
-    body: JSON.stringify(path === "auth/login" ? {} : data)
+    body: JSON.stringify(path === "auth/login" && data.token != null ? {} : data)
   });
   const result = await response.json();
-  if (response.status === 401 && path !== "auth/login") {
+  if (!signal?.aborted && response.status === 401 && path !== "auth/login") {
     sessionStorage.removeItem("switcher.session");
     if (location.pathname !== "/login") location.replace("/login" + (location.pathname === "/compact" ? "?compact" : ""));
   }
-  if (!response.ok) throw new ApiError(response.status, result.error || "Request failed");
+  if (!response.ok) {
+    if (response.status === 404 && path.startsWith("auth/")) {
+      throw new ApiError(404, "This version of the local service does not support that security action.");
+    }
+    throw new ApiError(response.status, result.error || "Request failed");
+  }
   return result;
 }
 
@@ -160,7 +165,7 @@ function quit() {
     }, "Switcher stopped. You can close this window."));
 }
 
-function accountPath(account) {
+export function accountPath(account) {
   return "accounts/" + encodeURIComponent(account.id);
 }
 
@@ -185,13 +190,13 @@ export function inactive(account) {
     mutate(() => write(accountPath(account) + "/inactive", { inactive: !account.inactive })));
 }
 
-function localTime(seconds) {
+export function localTime(seconds) {
   return new Date(seconds * 1000).toLocaleString(undefined, {
     month: "short", day: "numeric", hour: "numeric", minute: "2-digit"
   });
 }
 
-function meter(label, percent, bars = true) {
+export function meter(label, percent, bars = true) {
   const row = el("div", null, "meter");
   const known = Number.isFinite(percent);
   row.append(el("span", label), el("strong", known ? percent + "%" : "Unknown"));
@@ -222,6 +227,7 @@ export function identity(account) {
   const head = el("div", null, "identity");
   head.append(el("strong", account.email || account.id, "address"));
   for (const [show, label] of [
+    [account.profile_ready === false, "Unverified local placeholder"],
     [account.hand_picked, "Hand-picked"], [account.inactive, "Inactive"],
     [account.needs_relogin, "Login needed"], [account.reserve, `${account.reserve}% reserve`],
     [account.end_date, "Ends " + account.end_date]
@@ -231,7 +237,23 @@ export function identity(account) {
   return head;
 }
 
+export function resetConfirmation(account) {
+  const credit = account.credit_id ? " Credit ID · " + account.credit_id : "";
+  const message = account.banked_reset_available || account.credit_id
+    ? "Spend one observed reset credit on this account?"
+    : "No available credit has been confirmed. Refresh usage first.";
+  return {
+    message: message + credit,
+    data: {
+      confirmed: true, quota_revision: account.quota_revision,
+      account_revision: account.account_revision,
+      ...(account.credit_id ? {credit_id: account.credit_id} : {})
+    }
+  };
+}
+
 function accountCard(account) {
+  const reset = resetConfirmation(account);
   const card = el("article", null, "card account");
   const head = el("div", null, "heading");
   const name = identity(account);
@@ -246,10 +268,10 @@ function accountCard(account) {
   actions.append(
     button("Reauthenticate", () => startLogin({provider: account.provider, account_id: account.id})),
     button("Use banked reset", () => confirmAction("Use a banked reset?",
-      account.banked_reset_available ? "Spend one observed reset credit on this account?" : "No available credit has been confirmed. Refresh usage first.", "Use reset", () =>
+      reset.message, "Use reset", () =>
         mutate(async () => {
           try {
-            await write(path + "/use-reset", {confirmed: true, quota_revision: account.quota_revision, account_revision: account.account_revision});
+            await write(path + "/use-reset", reset.data);
           } catch (error) {
             if (error.status === 404) throw new ApiError(404, "Banked resets are unavailable for this account.");
             throw error;
@@ -458,10 +480,17 @@ function initEnrollment() {
     };
   }
   if ($("#unlock")) {
+    $("#unlock-method").onchange = event => {
+      $("#password").value = "";
+      $("#password").autocomplete = event.target.value === "token" ? "off" : "current-password";
+      $("#unlock-label").textContent = event.target.selectedOptions[0].text;
+    };
     $("#unlock").onsubmit = event => {
       event.preventDefault();
       mutate(async () => {
-        const request = write("auth/login", {token: $("#password").value.trim()});
+        const value = $("#password").value;
+        const request = write("auth/login", $("#unlock-method").value === "token"
+          ? {token: value.trim()} : {password: value});
         $("#password").value = "";
         sessionStorage.setItem("switcher.session", (await request).session);
         location.assign(location.search === "?compact" ? "/compact" : "/");
@@ -488,17 +517,19 @@ function savedAppearance() {
   return defaults;
 }
 
+// Keep the variable in a stylesheet so custom themes never add style attributes.
+const customTheme = new CSSStyleSheet();
+document.adoptedStyleSheets.push(customTheme);
+
 function applyAppearance(value) {
   const root = document.documentElement;
   root.dataset.mode = value.mode;
   root.dataset.theme = value.theme;
   root.classList.toggle("private", !!value.blur);
   const slot = Number(value.theme.slice(6)) - 1;
-  if (value.theme.startsWith("custom") && value.colors[slot]) {
-    root.style.setProperty("--accent", value.colors[slot]);
-  } else {
-    root.style.removeProperty("--accent");
-  }
+  const accent = value.colors[slot];
+  customTheme.replaceSync(value.theme.startsWith("custom") && /^#[0-9a-f]{6}$/i.test(accent)
+    ? `:root { --accent: ${accent} }` : "");
 }
 
 let draft;
@@ -519,7 +550,7 @@ function cancelPreview() {
   displayAppearance(savedAppearance());
 }
 
-function initAppearance() {
+export function initAppearance() {
   displayAppearance(savedAppearance());
   window.addEventListener("storage", event => {
     if (event.key === storageKey && !draft) displayAppearance(savedAppearance());
@@ -559,6 +590,227 @@ function renderSettings() {
   }
 }
 
+let powerEdited = false;
+let deadline;
+
+function initPower() {
+  $("#power").oninput = () => { powerEdited = true; };
+  $("#power").onsubmit = event => {
+    event.preventDefault();
+    const duration = $("#awake-duration").value;
+    const seconds = {"30m":1800, "1h":3600, "2h":7200, "4h":14400}[duration];
+    const battery = $("#awake-battery").value;
+    const data = {
+      enabled: $("#awake").checked, battery: battery === "" ? null : Number(battery),
+      display_sleep: !$("#awake-display").checked, lid: $("#awake-lid").checked
+    };
+    if (seconds) data.seconds = seconds;
+    if (duration === "until") data.until = deadline;
+    mutate(async () => {
+      await write("awake", data);
+      powerEdited = false;
+    }, "Power settings applied");
+  };
+  $("#autostart").onchange = event =>
+    mutate(() => write("autostart", {enabled: event.target.checked}), "Startup preference saved");
+  $("#settings").addEventListener("close", () => { powerEdited = false; });
+}
+
+function renderPower(awake, autostart) {
+  const status = $("#desktop-status");
+  status.classList.toggle("running", !!awake?.enabled);
+  status.textContent = awake?.enabled
+    ? "Sleep inhibitor active · " + (awake.until ? "until " + localTime(awake.until) : "indefinite")
+    : "Sleep inhibitor inactive · " + (awake?.state || "status unavailable");
+  if (awake?.battery != null) status.textContent += " · Battery " + awake.battery + "%";
+  if (awake && !powerEdited) {
+    deadline = awake.until;
+    $("#awake").checked = awake.enabled;
+    $('#awake-duration option[value="until"]').hidden = !deadline;
+    $("#awake-duration").value = deadline ? "until" : "indefinite";
+    $("#awake-display").checked = !awake.display_sleep;
+    $("#awake-lid").checked = awake.lid;
+    $("#awake-battery").value = awake.battery_cutoff ?? "";
+  }
+  $("#autostart").checked = !!autostart?.enabled;
+  $("#startup-status").textContent = autostart?.status || "";
+}
+
+// Older services expose the same conversation pins inside the scope registry.
+let scopedPins = false;
+async function readPins(get) {
+  if (!scopedPins) {
+    const [status, result] = await Promise.all([get("desktop-relay/status"), get("desktop-relay/pins")]);
+    if (result) return {status, pins: result.pins ?? result};
+  }
+  const status = await get("desktop-relay");
+  const pins = (status?.scopes || []).flatMap(({scope, conversations}) =>
+    Object.entries(conversations).map(([conversation_id, account_id]) => ({scope, conversation_id, account_id})));
+  return {status, pins, scoped: true};
+}
+
+async function changePin(scope, conversation_id, account_id) {
+  if (!scopedPins) {
+    return write(account_id ? "desktop-relay/pin" : "desktop-relay/unpin", {scope, conversation_id, account_id});
+  }
+  if (![scope, conversation_id].every(id => /^[\w.~-]+$/.test(id) && id !== "." && id !== "..")) {
+    throw new ApiError(400, "Use letters, numbers, dots, underscores, hyphens or tildes for scope and conversation.");
+  }
+  if (account_id) await write("desktop-relay/scopes", {scope});
+  return write(`desktop-relay/scopes/${scope}/conversations/${conversation_id}/account`,
+    {account_id}, account_id ? "POST" : "DELETE");
+}
+
+function renderPins({status, pins, scoped}) {
+  scopedPins = !!scoped;
+  $("#relay-status").textContent = status
+    ? "Relay " + (status.running ? "running" : "stopped") + (status.configured ? " · Configured" : "")
+    : "Relay status unavailable";
+  $("#pin-accounts").replaceChildren(...snapshot.accounts.map(a =>
+    new Option((providers[a.provider] || a.provider) + " · " + a.id, a.id)));
+  $("#pins").replaceChildren(...pins.map(({scope, conversation_id, account_id}) => {
+    const row = el("div", null, "actions");
+    row.append(el("small", `${scope} / ${conversation_id} → ${account_id}`),
+      button("Unpin", () => mutate(() => changePin(scope, conversation_id), "Conversation unpinned")));
+    return row;
+  }));
+}
+
+function initPins() {
+  $("#pin").onsubmit = event => {
+    event.preventDefault();
+    const [scope, conversation, account] = all("#pin input").map(input => input.value.trim());
+    if (!scope || !conversation || !account) return banner("Enter a scope, conversation and account.", true);
+    mutate(() => changePin(scope, conversation, account), "Conversation pinned");
+  };
+  $("#claude-sync").onsubmit = event => {
+    event.preventDefault();
+    const id = $("#sync-session").value.trim();
+    const reference = $("#sync-reference").value.trim();
+    if (!!id !== !!reference) return banner("Provide both a session ID and its local reference.", true);
+    confirmAction("Sync Claude sessions?", "Merge session references into the local index.", "Sync",
+      () => mutate(async () => {
+        const data = {confirmed: true};
+        if (id) data.sessions = {[id]: reference};
+        const result = await write("claude/sync", data);
+        $("#sync-status").textContent = result.sessions == null ? "Sync complete" : "Indexed sessions · " + result.sessions;
+      }, "Sync complete"));
+  };
+}
+
+function renderDevices(list, devices, phone) {
+  list.replaceChildren();
+  if (!devices.length) list.append(el("p", phone ? "No phone sessions" : "No paired devices"));
+  for (const device of devices) {
+    const row = el("div", null, "actions");
+    const state = device.state || (device.revoked ? "revoked" : "paired");
+    row.append(el("small", (device.name ? device.name + " · " : "") + device.id + " · " + state));
+    if (phone && state === "pending") {
+      const decisions = $("#phone-decision").content.cloneNode(true);
+      for (const choice of decisions.querySelectorAll("button")) {
+        choice.onclick = () => mutate(() => write("phone/" + choice.dataset.action, {id:device.id}));
+      }
+      row.append(decisions);
+    } else if (phone ? state === "approved" : !device.revoked) {
+      const base = phone ? "phone" : "remote/host";
+      row.append(button("Revoke", () => confirmAction("Revoke access?", "Disconnect " + (device.name || device.id) + "?", "Revoke",
+        () => mutate(() => write(base + "/devices/" + encodeURIComponent(device.id), {}, "DELETE")))));
+    }
+    list.append(row);
+  }
+}
+
+let pairingTimer;
+function clearPairing() {
+  clearTimeout(pairingTimer);
+  $("#pairing-code").hidden = true;
+  $("#pairing-code").replaceChildren();
+}
+
+let hostMode;
+function renderAccess(remote, phone) {
+  $("#host-access").checked = remote.enabled;
+  $("#tailnet").checked = remote.tailnet;
+  $("#phone-access").checked = phone.enabled;
+  if (!remote.enabled) clearPairing();
+  if (hostMode !== remote.mode) $("#health-status").textContent = "";
+  hostMode = remote.mode;
+  $("#host-status").textContent = (hostMode ? "Mode · " + hostMode : "Disconnected") +
+    (remote.scope ? " · " + remote.scope : "");
+  $("#use-host").textContent = hostMode?.toLowerCase() === "local" ? "Use host" : "Work locally";
+  renderDevices($("#devices"), remote.devices, false);
+  renderDevices($("#phone-devices"), phone.devices, true);
+}
+
+function initAccess() {
+  for (const [id,path] of [["host-access","remote/host"], ["phone-access","phone/access"], ["tailnet","remote/host/tailnet"]]) {
+    $("#" + id).onchange = event => mutate(() => write(path, {enabled:event.target.checked}));
+  }
+  $("#pairing").onclick = () => mutate(async () => {
+    clearPairing();
+    const {code, expires_in} = await write("remote/host/pairing");
+    if (!$("#settings").open) return;
+    const output = $("#pairing-code");
+    const expiry = new Date(Date.now() + expires_in * 1000);
+    output.replaceChildren(el("strong", code), el("span", "Expires " + expiry.toLocaleTimeString()));
+    output.hidden = false;
+    pairingTimer = setTimeout(clearPairing, expires_in * 1000);
+  }, "Pairing code ready");
+  $("#connect").onsubmit = event => {
+    event.preventDefault();
+    const connect = () => mutate(async () => {
+      const data = {address: $("#host-address").value.trim(), code: $("#host-code").value.trim(),
+        name: $("#host-name").value.trim(), confirmed: !!hostMode};
+      $("#host-code").value = "";
+      await write("remote/connect", data);
+      clearPairing();
+    }, "Host connected");
+    if (hostMode) confirmAction("Replace host?", "Disconnect the current host and pair again.", "Connect", connect);
+    else connect();
+  };
+  $("#disconnect").onclick = () => mutate(() => write("remote/disconnect", {confirmed:true}), "Disconnected");
+  $("#use-host").onclick = () => mutate(() =>
+    write("remote/use-host", {enabled:hostMode?.toLowerCase() === "local"}));
+  $("#health-check").onclick = () => mutate(async () => {
+    const output = $("#health-status");
+    output.textContent = "";
+    let result;
+    try {
+      result = await write("remote/health-check");
+    } catch (error) {
+      if (error.status !== 404) throw error;
+      // The original GET also runs a health check and updates the client mode.
+      result = await api("remote", "GET", undefined, AbortSignal.timeout(10000));
+    }
+    output.textContent = result.status ?? result.mode ?? (result.healthy == null
+      ? "No connected host" : result.healthy ? "Healthy" : "Unreachable");
+  }, "Health check complete");
+
+  const passwordData = change => {
+    const current = $("#current-password").value;
+    const data = current ? {current_password: current} : {};
+    if (change) data.password = $("#new-password").value;
+    else data.confirmed = true;
+    $("#set-password").reset();
+    return data;
+  };
+  $("#set-password").onsubmit = event => {
+    event.preventDefault();
+    mutate(() => write("auth/password", passwordData(true)), "Password saved");
+  };
+  $("#disable-password").onclick = () => confirmAction("Disable password?",
+    "Unlocking will require the management token.", "Disable",
+    () => mutate(() => write("auth/disable", passwordData(false)), "Password disabled"));
+  $("#rotate-device-token").onclick = () => confirmAction("Rotate management token?",
+    "The old token will stop working. Use the new private token file for future unlocks.", "Rotate",
+    () => mutate(() => write("auth/rotate-device-token", {confirmed:true}), "Management token rotated"));
+  $("#settings").addEventListener("close", () => {
+    clearPairing();
+    $("#host-code").value = "";
+    $("#set-password").reset();
+  });
+}
+
 function initSettings() {
   renderSettings();
   $("#open-settings").onclick = () => {
@@ -582,9 +834,9 @@ function initSettings() {
     "Enable", () => mutate(() => write("antigravity/local/mode", {mode:"multi", confirmed:true})));
   $("#agy-sync").onclick = () => mutate(() => write("antigravity/local/sync"));
   $("#agy-off").onclick = () => mutate(() => write("antigravity/local/disable"));
-  for (const [id,path] of [["host-access","remote/host"],["phone-access","phone/access"]]) {
-    $("#" + id).onchange = e => mutate(() => write(path,{enabled:e.target.checked}));
-  }
+  initPower();
+  initPins();
+  initAccess();
   const lock = all => mutate(async () => {
     await write(all ? "auth/sessions" : "auth/logout", {}, all ? "DELETE" : "POST");
     sessionStorage.removeItem("switcher.session");
@@ -609,13 +861,9 @@ function initSettings() {
       $("#skill-status").textContent = status + " · " + result.dir;
     }, "Skill status updated");
   };
-  for (const name of ["awake", "autostart"]) {
-    const control = $("#" + name);
-    control.onchange = () => mutate(() => write(name, {enabled: control.checked}));
-  }
 }
 
-function table(rows, empty) {
+export function table(rows, empty) {
   if (!rows?.length) return el("p", empty);
   const list = el("dl");
   for (const [key, value] of rows) {
@@ -675,7 +923,7 @@ function machine(title, readings) {
   if ($("#layout").value === "peak") metrics.sort((a, b) => (b[1] ?? -1) - (a[1] ?? -1));
   for (const [label, value] of metrics) {
     const row = meter(label, value);
-    if (Number.isFinite(value)) row.style.setProperty("--percent", value + "%");
+    if (Number.isFinite(value)) row.dataset.percent = value;
     card.append(row);
   }
   return card;
@@ -712,41 +960,27 @@ async function readView(signal) {
     const status = await get("auth/status");
     return () => {
       $("#access").textContent = !status ? "Password protection unavailable on this local service." :
-        status.locked ? "Paste the contents of your private state.db.token file to unlock this tab." : "Unlocked";
+        status.locked ? "Use your private state.db.token file or the local password if configured." : "Unlocked";
       $("#unlock").hidden = !status?.locked;
       $("#add").hidden = !!status?.locked;
     };
   }
   if ($("#settings")?.open) {
-    const [awake, autostart, update, setup, handback, agy, remote, phone] = await Promise.all(
-      ["awake", "autostart", "update", "cli-setup", "handback", "antigravity/local", "remote", "phone"].map(get));
+    const [awake, autostart, update, setup, handback, agy, remote, phone, relay] = await Promise.all([
+      get("awake"), get("autostart"), get("update"), get("cli-setup"), get("handback"),
+      get("antigravity/local"), get("remote"), get("phone"), readPins(get)
+    ]);
     return () => {
-      for (const [id, value] of [["awake", awake], ["autostart", autostart]]) {
-        $("#" + id).disabled = !value;
-        $("#" + id).checked = !!value?.enabled;
-      }
-      $("#desktop-status").hidden = !!awake && !!autostart;
+      if (!$("#settings").open) return;
+      renderPower(awake, autostart);
+      renderPins(relay);
+      renderAccess(remote, phone);
       $("#setup-status").textContent = "Codex · " + setup.codex + (setup.managed_profiles ? " · Managed profiles" : " · Native launch");
       $("#handback").textContent = handback.handed_back ? "Re-enable management" : "Hand back";
       $("#handback").onclick = () => confirmAction($("#handback").textContent + "?",
         handback.handed_back ? "Restore managed launchers." : "Suspend launchers and restore native configuration. An eligible selected file login may be transferred if the native login is missing.",
         "Continue", () => mutate(() => write("handback", {enabled: !handback.handed_back, confirmed:true})));
       $("#agy-status").textContent = "Antigravity · " + agy.mode + (agy.usage ? " · " + agy.usage.status_line : "");
-      $("#host-access").checked = remote.enabled;
-      $("#phone-access").checked = phone.enabled;
-      $("#devices").replaceChildren();
-      for (const device of [...phone.devices, ...remote.devices]) {
-        const row = el("div", null, "actions");
-        row.append(el("small", (device.name || device.id) + " · " + (device.state || (device.revoked ? "revoked" : "paired"))));
-        if (device.state === "pending") {
-          for (const action of ["approve","deny"]) row.append(button(action, () => mutate(() => write("phone/" + action, {id:device.id}))));
-        } else if (device.state === "approved" || device.revoked === false) {
-          const base = device.state ? "phone" : "remote/host";
-          row.append(button("Revoke", () => confirmAction("Revoke access?", "Disconnect this device.", "Revoke",
-            () => mutate(() => write(base + "/devices/" + encodeURIComponent(device.id), {}, "DELETE")))));
-        }
-        $("#devices").append(row);
-      }
       $("#update").textContent = update?.status || "Update status unavailable";
     };
   }
@@ -768,18 +1002,17 @@ async function readView(signal) {
   }
 }
 
-function initDashboard() {
+export function initTabs(onSelect) {
   const tabs = all('[role="tab"]');
   tabs.forEach((node, index) => {
     node.onclick = () => {
-      tab = node.getAttribute("aria-controls");
       for (const item of tabs) {
         const selected = item === node;
         item.setAttribute("aria-selected", selected);
         item.tabIndex = selected ? 0 : -1;
         $("#" + item.getAttribute("aria-controls")).hidden = !selected;
       }
-      refresh();
+      onSelect(node.getAttribute("aria-controls"));
     };
     node.onkeydown = event => {
       const next = {
@@ -791,6 +1024,13 @@ function initDashboard() {
       target.focus();
       target.click();
     };
+  });
+}
+
+function initDashboard() {
+  initTabs(selected => {
+    tab = selected;
+    refresh();
   });
   for (const select of all("main select")) select.onchange = refresh;
   $("#apps").ontoggle = () => {
@@ -832,4 +1072,4 @@ export function start(card) {
   refresh();
 }
 
-if (!document.body.classList.contains("compact")) start();
+if (document.body.matches(".dashboard, .login")) start();

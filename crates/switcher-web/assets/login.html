@@ -19,7 +19,11 @@
     <h1>Local access</h1>
     <p id="access">Checking access…</p>
     <form id="unlock" method="post" hidden>
-      <label>Management token<input type="password" autocomplete="off" id="password" required></label>
+      <label>Unlock with<select id="unlock-method">
+        <option value="token">Management token</option>
+        <option value="password">Local password</option>
+      </select></label>
+      <label><span id="unlock-label">Management token</span><input type="password" autocomplete="off" id="password" required></label>
       <button class="primary">Unlock</button>
     </form>
   </section>

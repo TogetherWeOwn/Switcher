@@ -66,19 +66,14 @@ impl Server {
         assert_eq!(fields["X-Frame-Options"], "DENY");
         assert_eq!(fields["Referrer-Policy"], "no-referrer");
         assert_eq!(fields["Cache-Control"], "no-store");
-        let policy = fields["Content-Security-Policy"];
-        for directive in [
-            "default-src 'self'",
-            "script-src 'self'",
-            "frame-ancestors 'none'",
-            "base-uri 'none'",
-            "form-action 'self'",
-        ] {
-            assert!(policy.split("; ").any(|s| s == directive));
-        }
-        assert!(!policy.contains("unsafe"));
+        assert_eq!(
+            fields["Content-Security-Policy"],
+            "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+        );
         let mime = if status != 200 || path.starts_with("/api/") {
             "application/json"
+        } else if path == "/favicon.ico" {
+            "image/svg+xml"
         } else if path.ends_with(".css") {
             "text/css; charset=utf-8"
         } else if path.ends_with(".js") {
@@ -133,11 +128,14 @@ impl Drop for Server {
 #[test]
 fn embedded_pages_assets_and_controls() {
     let server = Server::new();
+    assert!(server.get("/favicon.ico", 200).starts_with("<svg"));
     let mut pages = HashMap::new();
     for path in [
         "/",
         "/login",
         "/compact",
+        "/phone",
+        "/assets/phone.js",
         "/assets/app.css",
         "/assets/themes.css",
         "/assets/app.js",
@@ -156,6 +154,76 @@ fn embedded_pages_assets_and_controls() {
             assert!(!body.contains(external), "{path} contains {external}");
         }
         pages.insert(path, body);
+    }
+    for path in ["/", "/compact", "/login", "/phone"] {
+        let html = pages[path].to_ascii_lowercase();
+        assert!(!html.contains("<style"));
+        for element in html.split('<').skip(1) {
+            let (tag, content) = element.split_once('>').unwrap();
+            if tag.starts_with("script") {
+                assert!(
+                    tag.contains(" src=\"/assets/") && content.trim().is_empty(),
+                    "{path} has inline script"
+                );
+            }
+            for (index, _) in tag.match_indices('=') {
+                let key = tag[..index].split_whitespace().next_back().unwrap();
+                assert!(
+                    key != "style" && !key.starts_with("on"),
+                    "{path} contains {key}"
+                );
+            }
+        }
+    }
+    let phone = &pages["/phone"];
+    for tab in ["accounts", "usage", "limits", "load"] {
+        assert!(phone.contains(&format!("id=\"{tab}\" role=\"tabpanel\"")));
+        assert!(phone.contains(&format!("role=\"tab\" id=\"tab-{tab}\"")));
+        assert!(phone.contains(&format!("aria-controls=\"{tab}\"")));
+    }
+    for required in [
+        "/assets/phone.js",
+        "device-token",
+        "request-access",
+        "reserve",
+        "end-date",
+        "confirm",
+    ] {
+        assert!(phone.contains(required));
+    }
+    for forbidden in [
+        "setup",
+        "enroll",
+        "sign in",
+        "login",
+        "security",
+        "settings",
+        "quit",
+        "sharing",
+        "remote",
+        "host-access",
+        "phone-access",
+        "add-account",
+        "auth/",
+        "admin",
+        "href=\"/\"",
+    ] {
+        assert!(
+            !phone.to_ascii_lowercase().contains(forbidden),
+            "{forbidden}"
+        );
+    }
+    for forbidden in [
+        "/api/auth",
+        "/api/remote",
+        "/api/phone/approve",
+        "/api/phone/deny",
+        "/api/settings",
+        "/api/quit",
+        "/api/login",
+        "/api/cli-setup",
+    ] {
+        assert!(!pages["/assets/phone.js"].contains(forbidden));
     }
     let dashboard = &pages["/"];
     assert!(dashboard.contains("role=\"tablist\""));
@@ -178,6 +246,15 @@ fn embedded_pages_assets_and_controls() {
             assert!(page.contains(&format!("id=\"{id}\"")));
         }
     }
+    for duration in ["indefinite", "30m", "1h", "2h", "4h"] {
+        assert!(dashboard.contains(&format!("value=\"{duration}\"")));
+    }
+    for action in ["approve", "deny"] {
+        assert!(dashboard.contains(&format!("data-action=\"{action}\"")));
+    }
+    assert!(dashboard.contains("href=\"/phone\""));
+    assert!(pages["/login"].contains("value=\"password\""));
+    assert!(pages["/login"].contains("value=\"token\""));
     assert!(pages["/compact"].contains("Full dashboard"));
     assert!(pages["/login"].contains("id=\"unlock\""));
     for page in [dashboard, &pages["/login"]] {
@@ -197,6 +274,32 @@ fn embedded_pages_assets_and_controls() {
         "skill",
         "autostart",
         "awake",
+        "awake-duration",
+        "awake-battery",
+        "awake-display",
+        "awake-lid",
+        "pin-scope",
+        "pin-account",
+        "pin-conversation",
+        "pins",
+        "claude-sync",
+        "pairing",
+        "pairing-code",
+        "tailnet",
+        "connect",
+        "host-address",
+        "host-code",
+        "host-name",
+        "disconnect",
+        "use-host",
+        "health-check",
+        "devices",
+        "phone-devices",
+        "phone-decision",
+        "security",
+        "set-password",
+        "disable-password",
+        "rotate-device-token",
         "update",
         "reserve",
         "end-date",

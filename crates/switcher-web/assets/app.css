@@ -148,7 +148,7 @@ dd { margin: 0; font-weight: 600 }
   content: "";
   width: 54px;
   aspect-ratio: 1;
-  background: conic-gradient(var(--accent) var(--percent, 0%), var(--line) 0);
+  background: conic-gradient(var(--accent) calc(attr(data-percent type(<number>), 0) * 1%), var(--line) 0);
   mask: radial-gradient(transparent 52%, black 54%);
   border-radius: 50%;
 }
@@ -163,11 +163,25 @@ dialog {
   box-shadow: 0 16px 72px #0003;
 }
 dialog::backdrop { background: #10152080; backdrop-filter: blur(4px) }
-#settings > .heading { position: sticky; top: 0; background: var(--surface); padding-bottom: 6px; z-index: 1 }
+#settings > .heading { position: sticky; top: 0; background: var(--surface); padding-block: 16px 8px; z-index: 1 }
+#settings .heading #banner { order: 1; flex-basis: 100%; margin: 0 }
 dialog > * + *, form > * + *, .login main > * + *, .login form, #pending, #settings .actions { margin-top: 16px }
 dialog .actions { justify-content: flex-end }
-#settings { width: min(94vw, 540px) }
+#settings { width: min(94vw, 540px); padding-top: 0 }
 #settings section { border-top: 1px solid var(--line); padding-top: 18px }
+#settings h4 { margin: 18px 0 6px }
+#settings details { margin-top: 14px; border-block: 1px solid var(--line) }
+#settings details[open] { padding-bottom: 16px }
+#settings form:not(#skill), #pairing { margin-top: 12px }
+#power label:has(input[type="checkbox"]) { margin-top: 0 }
+#power { background: var(--base); border-radius: 12px; padding: 8px 14px 14px }
+#power .fields { margin-block: 6px 12px }
+#desktop-status.running { color: var(--good); font-weight: 650 }
+#devices small, #phone-devices small, #pins small { flex: 1 1 160px }
+#pairing-code { background: var(--tint); padding: 12px; margin-top: 10px; border-radius: 10px }
+#pairing-code strong { display: block; font-size: 1.2rem; color: var(--strong); letter-spacing: .05em }
+#settings output:not(:empty) { margin-top: 8px }
+#settings :is(input, select, button) { scroll-margin-top: 66px }
 h3 { margin-bottom: 10px }
 .fields, .heading .actions { align-items: flex-end }
 .fields label { flex: 1 1 120px }
@@ -187,6 +201,28 @@ output { display: block }
 .compact .actions { justify-content: space-between }
 .compact #groups, .compact .grid { gap: 10px }
 .login main > a { display: inline-block }
+.phone { max-width: 760px; padding-bottom: max(32px, env(safe-area-inset-bottom)) }
+.phone header { gap: 10px; min-height: 76px }
+.phone #refresh { min-width: 46px; font-size: 1.3rem; padding: 4px }
+.phone #refresh::before { content: "↻" }
+.phone h1 { font-size: 1.5rem }
+.phone nav { position: sticky; top: 0; z-index: 1; background: var(--base); gap: 0 }
+.phone [role="tab"] { flex: auto; padding-inline: 5px }
+.phone button, .phone input, .phone summary { min-height: 46px }
+.phone .actions button { flex: 1 1 120px }
+.phone .account .actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) }
+.phone .account .actions button { padding-inline: 6px; height: 100% }
+.phone dd { text-align: right }
+.phone #forget { margin-top: 24px; width: 100% }
+#pair { max-width: 440px; margin: 5vh auto 0; padding: clamp(18px, 5vw, 28px) }
+#pair form, #pair > button, #waiting, #waiting button { margin-top: 18px }
+#pair button { width: 100% }
+#waiting { padding-top: 16px; border-top: 1px solid var(--line) }
+#device-id { color: var(--strong) }
+@media (max-width: 360px) {
+  .phone .brand { font-size: 1.1rem; gap: 7px }
+  .phone header { gap: 6px }
+}
 @media (max-width: 680px) {
   header { gap: 10px }
   .dashboard header .actions { flex-basis: 100% }
