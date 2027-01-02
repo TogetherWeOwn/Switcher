@@ -142,8 +142,10 @@ fn search(
         for dir in search_path(path) {
             let bytes = dir.as_os_str().as_bytes();
             let clean = dir.is_absolute()
-                && (bytes == b"/" || !bytes.ends_with(b"/"))
-                && !bytes.windows(2).any(|pair| matches!(pair, b"/." | b"//"));
+                && (bytes == b"/"
+                    || !bytes[1..]
+                        .split(|&b| b == b'/')
+                        .any(|part| matches!(part, b"" | b"." | b"..")));
             let mut candidate = dir.join(basename);
             if !clean {
                 let Ok(absolute) = path::absolute(candidate) else {
@@ -243,8 +245,11 @@ fn script_interpreter(
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return None,
         }
+        if len >= 2 && &buf[..2] != b"#!" {
+            return None;
+        }
     }
-    if len < 2 || &buf[..2] != b"#!" {
+    if len < 2 {
         return None;
     }
     let line = buf[2..len].split(|&b| b == b'\n').next()?;
