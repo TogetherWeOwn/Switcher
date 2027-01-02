@@ -1,7 +1,3 @@
-//! Resolve and replace the Linux CLI shim process.
-
-#![cfg(target_os = "linux")]
-
 mod target;
 
 pub use target::{FileIdentity, LaunchError, ResolvedTarget, TargetResolver};

@@ -15,8 +15,8 @@ use std::{
     process::Command,
     time::{Duration, Instant},
 };
-use switcher_launch::{EnvPatch, HarnessName, ResolvedTarget, TargetResolver};
-use switcher_state::SnapshotReader;
+use switcher_core::launch::{EnvPatch, HarnessName, ResolvedTarget, TargetResolver};
+use switcher_core::SnapshotReader;
 
 pub(super) fn profile_root(db: &Path) -> PathBuf {
     env::var_os("SWITCHER_PROFILE_ROOT")

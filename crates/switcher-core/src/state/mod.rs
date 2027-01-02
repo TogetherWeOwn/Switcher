@@ -1,14 +1,12 @@
-//! Single-writer SQLite state and independent, short-lived read transactions.
 mod accounts;
 mod management;
-pub mod sqlite;
-
-use sqlite::Connection;
+use crate::domain::*;
+use crate::policy::*;
+use crate::sqlite::{self, Connection};
 use std::collections::BTreeMap;
 use std::fs::{DirBuilder, File, OpenOptions, Permissions};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::{fmt, io, path::Path};
-use switcher_domain::*;
 
 pub type Result<T> = std::result::Result<T, StateError>;
 

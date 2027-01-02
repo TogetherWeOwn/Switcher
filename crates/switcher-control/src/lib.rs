@@ -22,8 +22,8 @@ use std::path::PathBuf;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use switcher_domain::*;
-use switcher_state::{StateError, StateStore, BOOLEAN_SETTINGS};
+use switcher_core::*;
+use switcher_core::{StateError, StateStore, BOOLEAN_SETTINGS};
 
 pub use http::{component, request, serve, LocalToken};
 

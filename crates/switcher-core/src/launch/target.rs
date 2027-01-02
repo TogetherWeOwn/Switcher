@@ -1,4 +1,4 @@
-use crate::HarnessName;
+use super::HarnessName;
 use std::env;
 use std::ffi::{c_char, c_int, CString, OsStr, OsString};
 use std::fmt;

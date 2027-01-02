@@ -1,9 +1,4 @@
-//! Selection policy. The caller supplies the clock and local calendar boundaries.
-#![forbid(unsafe_code)]
-
-mod policy;
-pub use policy::*;
-
+use crate::DISPLAY_STALE_SECS;
 use std::{collections::BTreeMap, fmt, str::FromStr};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]

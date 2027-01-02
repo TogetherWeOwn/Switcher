@@ -87,7 +87,7 @@ pub(super) fn start(addr: SocketAddr) -> Result<Value> {
 
 pub(super) fn statusline(other: bool) -> Result<Value> {
     use std::time::{SystemTime, UNIX_EPOCH};
-    use switcher_domain::Timestamp;
+    use switcher_core::Timestamp;
     let mut input = vec![];
     std::io::stdin()
         .take(1024 * 1024 + 1)

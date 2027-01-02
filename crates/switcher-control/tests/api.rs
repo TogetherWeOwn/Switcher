@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use switcher_control::{request, serve, LocalToken, Service};
-use switcher_domain::*;
-use switcher_state::{StateStore, BOOLEAN_SETTINGS};
+use switcher_core::*;
+use switcher_core::{StateStore, BOOLEAN_SETTINGS};
 
 struct Fixture(PathBuf);
 impl Fixture {

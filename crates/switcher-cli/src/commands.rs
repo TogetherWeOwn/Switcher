@@ -1,8 +1,8 @@
 use super::*;
 use std::io::{self, IsTerminal, Read};
 use switcher_control::{component, request};
-use switcher_domain::{EndDate, Provider, ReserveLimit};
-use switcher_state::BOOLEAN_SETTINGS;
+use switcher_core::BOOLEAN_SETTINGS;
+use switcher_core::{EndDate, Provider, ReserveLimit};
 
 const COMMANDS: &[(&str, &str)] = &[
     ("serve", "Start the local service (default)"),

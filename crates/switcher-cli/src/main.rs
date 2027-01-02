@@ -8,8 +8,10 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use switcher_control::{serve, LocalToken, Service};
-use switcher_launch::{replace_process, CallerOverrides, HarnessName, LaunchPlan, TargetResolver};
-use switcher_state::StateStore;
+use switcher_core::launch::{
+    replace_process, CallerOverrides, HarnessName, LaunchPlan, TargetResolver,
+};
+use switcher_core::StateStore;
 
 #[derive(Clone, Copy)]
 #[repr(u8)]

@@ -8,10 +8,10 @@ use std::fs::{self, DirBuilder, File};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use switcher_domain::{
+use switcher_core::launch::EnvPatch;
+use switcher_core::{
     AccountId, Observation, Percent, Provider, Timestamp, UsageWindow, WindowKind,
 };
-use switcher_launch::EnvPatch;
 
 const XDG_DIRS: [(&str, &str); 4] = [
     ("XDG_CONFIG_HOME", "config"),

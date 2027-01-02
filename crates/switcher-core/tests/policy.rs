@@ -1,4 +1,4 @@
-use switcher_domain::*;
+use switcher_core::*;
 use WindowKind::*;
 
 const NOW: Timestamp = Timestamp(10_000);

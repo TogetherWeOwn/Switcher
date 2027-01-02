@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use switcher_domain::{AccountId, Percent, PlanTier, Timestamp, UsageWindow, WindowKind};
-use switcher_launch::EnvPatch;
+use switcher_core::launch::EnvPatch;
+use switcher_core::{AccountId, Percent, PlanTier, Timestamp, UsageWindow, WindowKind};
 
 const MAX_FRAME: u64 = 1024 * 1024;
 const RESET_JOURNAL: &str = ".switcher-resets.json";

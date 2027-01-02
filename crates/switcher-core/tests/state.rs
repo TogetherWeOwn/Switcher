@@ -6,8 +6,8 @@ use std::sync::{
     Barrier,
 };
 use std::thread;
-use switcher_domain::*;
-use switcher_state::{SnapshotReader, StateError, StateStore, BOOLEAN_SETTINGS};
+use switcher_core::*;
+use switcher_core::{SnapshotReader, StateError, StateStore, BOOLEAN_SETTINGS};
 
 const P: Provider = Provider::Claude;
 const NOW: Timestamp = Timestamp(1000);

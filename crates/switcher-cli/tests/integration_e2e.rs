@@ -7,8 +7,8 @@ use std::net::TcpStream;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::process::Command;
 use std::time::Duration;
-use switcher_domain::{AccountId, AccountRecord, Provider, Timestamp};
-use switcher_state::StateStore;
+use switcher_core::StateStore;
+use switcher_core::{AccountId, AccountRecord, Provider, Timestamp};
 
 impl Instance {
     fn token(&self) -> String {

@@ -1,6 +1,6 @@
 use std::net::TcpListener;
 use switcher_control::Service;
-use switcher_state::StateStore;
+use switcher_core::StateStore;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args_os()

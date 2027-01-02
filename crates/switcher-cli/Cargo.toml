@@ -14,11 +14,8 @@ workspace = true
 [dependencies]
 serde_json = "1"
 switcher-control = { path = "../switcher-control" }
-switcher-domain = { path = "../switcher-domain" }
-switcher-launch = { path = "../switcher-launch" }
-switcher-state = { path = "../switcher-state" }
+switcher-core = { path = "../switcher-core" }
 
 [dev-dependencies]
-switcher-contract = { path = "../switcher-contract" }
 ed25519-dalek = { version = "2", default-features = false }
 sha2 = "0.10"
