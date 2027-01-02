@@ -419,3 +419,98 @@ fn successful_observation_clears_health_and_pending_reset_and_invalidates_old_po
         }
     );
 }
+
+#[test]
+fn launch_snapshot_relogin_gate_registry_reconcile_and_fs_primitives() {
+    let f = Fixture::new();
+    let mut w = f.open();
+    let mut relogin = account("relogin");
+    relogin.health.needs_relogin = true;
+    w.upsert_account(P, &relogin, Some("profile:/tmp/relogin"))
+        .unwrap();
+    let rev = w.load_provider_state(P).unwrap().revision;
+    assert!(w
+        .commit_selection(P, rev, &id("relogin"), true, None)
+        .is_err());
+
+    add(&mut w, "ready");
+    let rev = w.load_provider_state(P).unwrap().revision;
+    w.commit_selection(P, rev, &id("ready"), true, None)
+        .unwrap();
+    let mut reader = f.reader();
+    let snap = reader.read_launch_snapshot(P).unwrap();
+    assert!(!snap.handed_back);
+    assert!(snap.codex_managed);
+    assert_eq!(snap.agy_mode, AntigravityMode::Unprompted);
+    assert!(!snap.agy_mode.allows_multi_switch());
+    assert_eq!(snap.selection.active, Some(id("ready")));
+
+    w.set_settings(&[
+        ("handed_back", "true".into()),
+        ("codex.managed", "false".into()),
+        ("agy.mode", "multi".into()),
+    ])
+    .unwrap();
+    let snap = reader.read_launch_snapshot(P).unwrap();
+    assert!(snap.handed_back);
+    assert!(!snap.codex_managed);
+    assert_eq!(snap.agy_mode, AntigravityMode::Multi);
+    assert!(snap.agy_mode.allows_multi_switch());
+    drop(reader);
+    drop(w);
+
+    // Simulate an older v1 database missing one provider and one public setting.
+    {
+        let db = switcher_core::sqlite::Connection::open(&f.path(), false).unwrap();
+        db.execute("DELETE FROM providers WHERE provider='copilot'", &[])
+            .unwrap();
+        db.execute("DELETE FROM settings WHERE key='reset_notifications'", &[])
+            .unwrap();
+    }
+    let w = f.open();
+    assert_eq!(w.providers().unwrap().len(), Provider::ALL.len());
+    assert_eq!(
+        w.get_settings()
+            .unwrap()
+            .get("reset_notifications")
+            .map(String::as_str),
+        Some("false")
+    );
+    drop(w);
+
+    // FileLock unlocks cleanly on Drop and StagedFile applies explicit mode.
+    let lock_path = f.0.join("guard.lock");
+    {
+        let _guard = FileLock::try_lock_exclusive_file(&lock_path).unwrap();
+        assert!(FileLock::try_lock_exclusive_file(&lock_path).is_err());
+    }
+    let _reacquired = FileLock::try_lock_exclusive_file(&lock_path).unwrap();
+    let dst = f.0.join("exec.bin");
+    StagedFile::write(&f.0, b"#!/bin/sh\n", 0o755)
+        .unwrap()
+        .replace(&dst)
+        .unwrap();
+    assert_eq!(
+        fs::metadata(&dst).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+
+    // ProviderSpec round-trips every provider and shim alias.
+    for p in Provider::ALL {
+        let spec = p.spec();
+        assert_eq!(spec.provider, p);
+        assert_eq!(spec.id.parse::<Provider>().unwrap(), p);
+        for shim in spec.shim_names {
+            assert_eq!(Provider::from_argv0(std::ffi::OsStr::new(shim)), Some(p));
+        }
+    }
+    assert!(AccountBinding::parse("profile:/tmp/a")
+        .unwrap()
+        .is_launchable());
+    assert!(AccountBinding::parse("harness:codex:acc1")
+        .unwrap()
+        .is_launchable());
+    assert!(AccountBinding::parse("local:key:abc")
+        .unwrap()
+        .is_simulated());
+}

@@ -1,8 +1,8 @@
 use super::*;
-use local_file::StagedFile;
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
+use switcher_core::fs_util::{FileLock, StagedFile};
 
 const SKILL: &[u8] = include_bytes!("../../../skill/SKILL.md");
 
@@ -24,14 +24,13 @@ pub(super) fn manage(action: &str, dir: Option<&str>) -> Result<Value> {
     if action == "install" {
         fs::create_dir_all(&dir)?;
     }
-    let lock = match File::open(&dir) {
+    let _lock = match FileLock::lock_exclusive_dir(&dir) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound && action != "install" => {
             return Ok(json!({"dir": dir, "installed": false, "modified": false}));
         }
         Err(e) => return Err(e.into()),
     };
-    lock.lock()?;
     let (file, marker) = (dir.join("SKILL.md"), dir.join(".switcher.sha256"));
     let meta = |p: &Path| match p.symlink_metadata() {
         Ok(m) => Ok(Some(m)),

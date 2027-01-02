@@ -1,7 +1,7 @@
 //! Official Codex app-server JSON-RPC client, profile env patch, and config.toml helpers.
-use crate::{local_file, Error, Result};
+use crate::{Error, Result};
 use serde_json::{json, Value};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::ops::Range;
 use std::os::unix::fs::MetadataExt;
@@ -10,8 +10,9 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use switcher_core::fs_util::{FileLock, StagedFile};
 use switcher_core::launch::EnvPatch;
-use switcher_core::{AccountId, Percent, PlanTier, Timestamp, UsageWindow, WindowKind};
+use switcher_core::{AccountId, Percent, PlanTier, Provider, Timestamp, UsageWindow, WindowKind};
 
 const MAX_FRAME: u64 = 1024 * 1024;
 const SELECT: &str = "model_provider = \"switcher\"\n";
@@ -63,6 +64,9 @@ pub(crate) fn env_patch(
     }
     let mut env = EnvPatch::default();
     env.set("CODEX_HOME", home);
+    for key in Provider::Codex.spec().auth_env_overrides {
+        env.unset(*key);
+    }
     Ok(env)
 }
 
@@ -100,13 +104,16 @@ impl AppServer {
         if !executable.is_absolute() || !home.is_absolute() {
             return Err(CodexError::UnsafePath);
         }
-        let mut child = Command::new(executable)
-            .arg("app-server")
+        let mut cmd = Command::new(executable);
+        cmd.arg("app-server")
             .env("CODEX_HOME", &home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
+            .stderr(Stdio::null());
+        for key in Provider::Codex.spec().auth_env_overrides {
+            cmd.env_remove(key);
+        }
+        let mut child = cmd.spawn()?;
         let stdin = child.stdin.take().unwrap();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let (tx, messages) = sync_channel(8);
@@ -402,7 +409,7 @@ fn replace_file(
     }
     let dir = path.parent().ok_or(CodexError::UnsafePath)?;
     if let Some(data) = new {
-        let staged = local_file::StagedFile::write(dir, data.as_bytes(), 0o600)?;
+        let staged = StagedFile::write(dir, data.as_bytes(), 0o600)?;
         if read_regular(path)?.as_deref() != old {
             return Err(CodexError::ConfigConflict);
         }
@@ -412,7 +419,7 @@ fn replace_file(
             return Err(CodexError::ConfigConflict);
         }
         fs::remove_file(path)?;
-        File::open(dir)?.sync_all()?;
+        fs::File::open(dir)?.sync_all()?;
     }
     Ok(())
 }
@@ -464,8 +471,7 @@ pub(crate) fn inspect_config(home: &Path) -> Result<ConfigStatus> {
 }
 
 pub(crate) fn install_config(home: &Path) -> Result<()> {
-    let lock = File::open(home)?;
-    lock.lock()?;
+    let _lock = FileLock::lock_exclusive_dir(home)?;
     let path = home.join("config.toml");
     let old = read_regular(&path)?;
     let mut text = old.clone().unwrap_or_default();
@@ -748,8 +754,7 @@ fn remove_config(home: &Path, legacy: bool) -> std::result::Result<(), CodexErro
     if !home.try_exists()? {
         return Ok(());
     }
-    let lock = File::open(home)?;
-    lock.lock()?;
+    let _lock = FileLock::lock_exclusive_dir(home)?;
     let path = home.join("config.toml");
     let Some(old) = read_regular(&path)? else {
         return Ok(());
@@ -808,7 +813,7 @@ mod tests {
     fn multiline_toml_preserves_keyring_and_rejects_modified_provider() {
         let dir = std::env::temp_dir().join(format!(
             "switcher-codex-reg-{}",
-            local_file::random_hex::<8>().unwrap()
+            switcher_core::fs_util::random_hex::<8>().unwrap()
         ));
         fs::create_dir(&dir).unwrap();
         let cfg = "note = \"\"\"\n[model_providers.switcher]\n\"\"\"\ncli_auth_credentials_store = \"keyring\"\n";

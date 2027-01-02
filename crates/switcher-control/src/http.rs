@@ -3,7 +3,6 @@ use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
 };
-use local_file::{random_bytes, random_hex, StagedFile};
 use sha2::{Digest, Sha256};
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -17,6 +16,7 @@ use std::sync::{
 };
 use std::thread;
 use std::time::{Duration, Instant};
+use switcher_core::fs_util::{random_bytes, random_hex, StagedFile};
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_HEADERS: u64 = 16 * 1024;

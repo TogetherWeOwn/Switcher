@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 mod commands;
 
 use serde_json::{json, Value};

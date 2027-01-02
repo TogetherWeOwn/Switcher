@@ -12,6 +12,11 @@ const DONE: c_int = ffi::SQLITE_DONE;
 pub struct Connection(*mut ffi::sqlite3);
 struct Statement(*mut ffi::sqlite3_stmt);
 
+// SAFETY: Connection uniquely owns a bundled, serialized-mode SQLite handle and never lets a
+// prepared Statement escape its synchronous call. Transferring unique ownership across threads
+// is safe; concurrent shared access is prevented because Connection is not Sync.
+unsafe impl Send for Connection {}
+
 impl Drop for Connection {
     fn drop(&mut self) {
         // SAFETY: All statements are local to query and have already been finalized.
