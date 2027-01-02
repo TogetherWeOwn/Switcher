@@ -400,6 +400,14 @@ function editPolicy(account) {
 
 let login;
 
+function renderPendingOutput(output) {
+  const box = $("#login-output");
+  if (!box) return;
+  const text = typeof output === "string" ? output.trim() : "";
+  box.textContent = text;
+  box.hidden = !text;
+}
+
 function showPending(value) {
   login = value;
   $("#enrollment").hidden = !!login;
@@ -409,8 +417,11 @@ function showPending(value) {
     $("#login-provider").textContent = providers[login.provider] + (harness
       ? " · Complete sign-in in the official harness or cancel below."
       : " · Finish or cancel this simulated sign-in.");
+    renderPendingOutput(login.output);
     $("#finish").hidden = harness;
-    (harness ? $("#cancel") : $("#finish")).focus();
+    (harness ? $("#cancel-login") : $("#finish"))?.focus();
+  } else {
+    renderPendingOutput("");
   }
 }
 
@@ -959,7 +970,11 @@ async function readView(signal) {
   if (login) {
     const result = await get("login/" + encodeURIComponent(login.state));
     return () => {
-      if (result?.status === "pending") return;
+      if (result?.status === "pending") {
+        login = result;
+        renderPendingOutput(result.output);
+        return;
+      }
       closeLogin();
       banner(result ? "Login " + result.status : "Login expired. Start again.", !result);
     };
