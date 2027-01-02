@@ -131,7 +131,19 @@ function readCmdline(pid) {
   }
 }
 
-function pidMatches(pid, expectedSubstring) {
+function readProcStartTime(pid) {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    const closeParen = stat.lastIndexOf(")");
+    if (closeParen === -1) return null;
+    const fields = stat.slice(closeParen + 2).trim().split(/\s+/);
+    return fields[19] || null;
+  } catch {
+    return null;
+  }
+}
+
+function pidMatches(pid, expectedSubstring, expectedStartTime = null) {
   if (!pid || !Number.isInteger(pid) || pid <= 1) return false;
   try {
     process.kill(pid, 0);
@@ -139,12 +151,13 @@ function pidMatches(pid, expectedSubstring) {
     return false;
   }
   const cmdline = readCmdline(pid);
-  if (cmdline === null) return false;
-  return cmdline.includes(expectedSubstring);
+  if (cmdline === null || !cmdline.includes(expectedSubstring)) return false;
+  if (expectedStartTime && readProcStartTime(pid) !== expectedStartTime) return false;
+  return true;
 }
 
-async function stopPid(pid, expectedSubstring, timeoutMs = 4000) {
-  if (!pidMatches(pid, expectedSubstring)) return false;
+async function stopPid(pid, expectedSubstring, expectedStartTime = null, timeoutMs = 4000) {
+  if (!pidMatches(pid, expectedSubstring, expectedStartTime)) return false;
   try {
     process.kill(pid, "SIGTERM");
   } catch {
@@ -152,10 +165,10 @@ async function stopPid(pid, expectedSubstring, timeoutMs = 4000) {
   }
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (!pidMatches(pid, expectedSubstring)) return true;
+    if (!pidMatches(pid, expectedSubstring, expectedStartTime)) return true;
     await sleep(50);
   }
-  if (pidMatches(pid, expectedSubstring)) {
+  if (pidMatches(pid, expectedSubstring, expectedStartTime)) {
     try {
       process.kill(pid, "SIGKILL");
     } catch {
@@ -184,11 +197,43 @@ function loadRun(runId) {
   return JSON.parse(fs.readFileSync(stateFile, "utf8"));
 }
 
+function assertOwnedDirNoSymlink(dirPath, label) {
+  const st = fs.lstatSync(dirPath);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    die(`${label} must be a real directory, not a symlink: ${dirPath}`);
+  }
+  if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+    die(`${label} is not owned by the current user: ${dirPath}`);
+  }
+}
+
 function redactToken(run, text) {
   if (!text || !run?.tokenPath || !fs.existsSync(run.tokenPath)) return text;
   const token = fs.readFileSync(run.tokenPath, "utf8").trim();
   if (!token) return text;
   return text.split(token).join("[REDACTED_TOKEN]");
+}
+
+function redactArgs(run, args) {
+  const out = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = String(args[i]);
+    if (arg === "--key" || arg === "--token" || arg === "--password") {
+      out.push(arg);
+      if (i + 1 < args.length) {
+        out.push("[REDACTED]");
+        i++;
+      }
+      continue;
+    }
+    const secretEq = arg.match(/^(--(?:key|token|password)=).*/);
+    if (secretEq) {
+      out.push(`${secretEq[1]}[REDACTED]`);
+      continue;
+    }
+    out.push(redactToken(run, arg));
+  }
+  return out;
 }
 
 function resolveEvidencePath(run, relPath) {
@@ -200,7 +245,7 @@ function resolveEvidencePath(run, relPath) {
   if (full !== base && !full.startsWith(`${base}${path.sep}`)) {
     die(`evidence path escapes evidenceDir: ${relPath}`, 2);
   }
-  fs.mkdirSync(path.dirname(full), { recursive: true });
+  fs.mkdirSync(path.dirname(full), { recursive: true, mode: 0o700 });
   return full;
 }
 
@@ -211,9 +256,15 @@ function findChromeBinary() {
     }
     return process.env.SWITCHER_VERIFY_CHROME;
   }
+  const pathDirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
   for (const name of ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable"]) {
-    const res = spawnSync("which", [name], { encoding: "utf8" });
-    if (res.status === 0 && res.stdout.trim()) return res.stdout.trim();
+    for (const dir of pathDirs) {
+      const candidate = path.join(dir, name);
+      try {
+        fs.accessSync(candidate, fs.constants.X_OK);
+        if (fs.statSync(candidate).isFile()) return candidate;
+      } catch {}
+    }
   }
   const cacheRoots = [
     process.env.PLAYWRIGHT_BROWSERS_PATH,
@@ -271,46 +322,53 @@ async function spawnService(run, requestedAddr) {
     detached: true,
     stdio: ["ignore", "pipe", errFd],
   });
+  run.servicePid = child.pid;
+  run.serviceStartTime = readProcStartTime(child.pid);
   let stdoutBuf = "";
-  const boundAddr = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(new Error(`timed out waiting for switcher serve (${stdoutBuf.trim()})`));
-    }, 10000);
-    child.on("exit", (code, sig) => {
-      clearTimeout(timer);
-      const log = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : "";
-      reject(new Error(`switcher serve exited early (code=${code}, sig=${sig}): ${log.trim()}`));
-    });
-    child.stdout.on("data", (chunk) => {
-      stdoutBuf += chunk.toString();
-      const idx = stdoutBuf.indexOf("\n");
-      if (idx !== -1) {
+  let boundAddr;
+  try {
+    boundAddr = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error(`timed out waiting for switcher serve (${stdoutBuf.trim()})`));
+      }, 10000);
+      child.on("exit", (code, sig) => {
         clearTimeout(timer);
-        try {
-          const parsed = JSON.parse(stdoutBuf.slice(0, idx));
-          if (parsed.event === "listening" && parsed.addr) {
-            resolve(parsed.addr);
-          } else {
-            reject(new Error(`unexpected startup line: ${stdoutBuf.slice(0, idx)}`));
+        const log = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : "";
+        reject(new Error(`switcher serve exited early (code=${code}, sig=${sig}): ${log.trim()}`));
+      });
+      child.stdout.on("data", (chunk) => {
+        stdoutBuf += chunk.toString();
+        const idx = stdoutBuf.indexOf("\n");
+        if (idx !== -1) {
+          clearTimeout(timer);
+          try {
+            const parsed = JSON.parse(stdoutBuf.slice(0, idx));
+            if (parsed.event === "listening" && parsed.addr) {
+              resolve(parsed.addr);
+            } else {
+              reject(new Error(`unexpected startup line: ${stdoutBuf.slice(0, idx)}`));
+            }
+          } catch (err) {
+            reject(new Error(`invalid startup JSON: ${err.message}`));
           }
-        } catch (err) {
-          reject(new Error(`invalid startup JSON: ${err.message}`));
         }
-      }
+      });
     });
-  });
-  child.stdout.destroy();
-  child.unref();
-  fs.closeSync(errFd);
+  } finally {
+    child.stdout.destroy();
+    child.unref();
+    fs.closeSync(errFd);
+  }
 
   run.addr = boundAddr;
-  run.servicePid = child.pid;
 
   const deadline = Date.now() + 8000;
   while (Date.now() < deadline) {
     if (fs.existsSync(run.tokenPath)) {
       try {
-        const res = await fetch(`http://${run.addr}/api/auth/status`);
+        const res = await fetch(`http://${run.addr}/api/auth/status`, {
+          signal: AbortSignal.timeout(2000),
+        });
         if (res.ok) {
           const cliRes = runSwitcherCli(run, ["status", "--json"]);
           if (cliRes.status === 0) return;
@@ -319,7 +377,7 @@ async function spawnService(run, requestedAddr) {
     }
     await sleep(50);
   }
-  die(`switcher serve listening on ${run.addr} but failed readiness probe`);
+  throw new Error(`switcher serve listening on ${run.addr} but failed readiness probe`);
 }
 
 async function spawnChrome(run) {
@@ -342,6 +400,8 @@ async function spawnChrome(run) {
       "--disable-gpu",
       "--window-size=1280,900",
       "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost",
+      "--proxy-server=http://127.0.0.1:1",
+      "--proxy-bypass-list=127.0.0.1;localhost;[::1]",
       "about:blank",
     ];
     if (noSandbox) args.unshift("--no-sandbox");
@@ -349,6 +409,7 @@ async function spawnChrome(run) {
       detached: true,
       stdio: ["ignore", "ignore", "pipe"],
     });
+    const startTime = readProcStartTime(child.pid);
     let stderrBuf = "";
     try {
       const wsUrl = await new Promise((resolve, reject) => {
@@ -370,7 +431,13 @@ async function spawnChrome(run) {
       });
       child.stderr.destroy();
       child.unref();
-      return { pid: child.pid, cdpPort: Number(new URL(wsUrl).port), chromeBin, sandboxDisabled: noSandbox };
+      return {
+        pid: child.pid,
+        startTime,
+        cdpPort: Number(new URL(wsUrl).port),
+        chromeBin,
+        sandboxDisabled: noSandbox,
+      };
     } catch (err) {
       try {
         process.kill(child.pid, "SIGKILL");
@@ -379,10 +446,13 @@ async function spawnChrome(run) {
     }
   };
 
+  if (typeof process.getuid === "function" && process.getuid() === 0) {
+    return await tryStart(true);
+  }
   try {
     return await tryStart(false);
   } catch (err) {
-    if (String(err.message).includes("No usable sandbox")) {
+    if (/No usable sandbox|Running as root without --no-sandbox/i.test(String(err.message))) {
       return await tryStart(true);
     }
     throw err;
@@ -409,7 +479,9 @@ class CdpSession {
   }
 
   static async connect(run, tabIndex = 0) {
-    const res = await fetch(`http://127.0.0.1:${run.cdpPort}/json/list`);
+    const res = await fetch(`http://127.0.0.1:${run.cdpPort}/json/list`, {
+      signal: AbortSignal.timeout(3000),
+    });
     if (!res.ok) die(`CDP endpoint unreachable on port ${run.cdpPort}`);
     const targets = (await res.json()).filter((t) => t.type === "page");
     const target = targets[tabIndex];
@@ -675,33 +747,144 @@ async function formatAriaTree(cdp) {
   return lines.join("\n");
 }
 
+function readRecordedConsoleErrors(run) {
+  if (!run.consoleLogPath || !fs.existsSync(run.consoleLogPath)) return [];
+  const lines = fs.readFileSync(run.consoleLogPath, "utf8").split("\n").filter(Boolean);
+  const items = [];
+  for (const line of lines) {
+    try {
+      items.push(JSON.parse(line));
+    } catch {}
+  }
+  return items;
+}
+
+function mergeConsoleErrors(run, liveErrors) {
+  const combined = [...readRecordedConsoleErrors(run), ...liveErrors];
+  const seen = new Set();
+  const deduped = [];
+  for (const err of combined) {
+    const clean = {
+      source: err.source,
+      text: redactToken(run, String(err.text || "")),
+      ...(err.url ? { url: redactToken(run, String(err.url)) } : {}),
+    };
+    const key = `${clean.source}|${clean.text}|${clean.url || ""}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      deduped.push(clean);
+    }
+  }
+  return deduped;
+}
+
+function persistConsoleErrors(run, liveErrors) {
+  if (!run.consoleLogPath || !liveErrors.length) return;
+  const existing = readRecordedConsoleErrors(run);
+  const seen = new Set(existing.map((e) => `${e.source}|${e.text}|${e.url || ""}`));
+  const toAppend = [];
+  for (const err of liveErrors) {
+    const clean = {
+      source: err.source,
+      text: redactToken(run, String(err.text || "")),
+      ...(err.url ? { url: redactToken(run, String(err.url)) } : {}),
+    };
+    const key = `${clean.source}|${clean.text}|${clean.url || ""}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      toAppend.push(JSON.stringify(clean));
+    }
+  }
+  if (toAppend.length) {
+    fs.appendFileSync(run.consoleLogPath, `${toAppend.join("\n")}\n`, { mode: 0o600 });
+  }
+}
+
+function reserveRunDir(paths, runId) {
+  const tryCreate = () => {
+    try {
+      fs.mkdirSync(paths.runDir, { mode: 0o700 });
+      return true;
+    } catch (err) {
+      if (err && err.code === "EEXIST") return false;
+      throw err;
+    }
+  };
+
+  if (!tryCreate()) {
+    assertOwnedDirNoSymlink(paths.runDir, "run directory");
+    const lockPath = path.join(paths.runDir, ".launch.lock");
+    if (fs.existsSync(lockPath)) {
+      const holder = Number(fs.readFileSync(lockPath, "utf8").trim());
+      if (pidMatches(holder, "control-switcher")) {
+        die(`run "${runId}" is already launching (pid=${holder}). Pass a distinct --run ID.`);
+      }
+    }
+    if (fs.existsSync(paths.stateFile)) {
+      const existing = JSON.parse(fs.readFileSync(paths.stateFile, "utf8"));
+      if (
+        pidMatches(existing.servicePid, "switcher", existing.serviceStartTime) ||
+        pidMatches(existing.chromePid, existing.runDir, existing.chromeStartTime)
+      ) {
+        die(`run "${runId}" is already active (addr=${existing.addr}). Run cleanup first or pass a new --run ID.`);
+      }
+    }
+    fs.rmSync(paths.runDir, { recursive: true, force: true });
+    if (!tryCreate()) {
+      die(`run "${runId}" was claimed concurrently by another launch. Pass a distinct --run ID.`);
+    }
+  }
+
+  const realRunDir = fs.realpathSync(paths.runDir);
+  assertOwnedDirNoSymlink(realRunDir, "run directory");
+  const lockPath = path.join(realRunDir, ".launch.lock");
+  let lockFd;
+  try {
+    lockFd = fs.openSync(lockPath, "wx", 0o600);
+    fs.writeSync(lockFd, `${process.pid}\n`);
+  } catch {
+    die(`run "${runId}" is already being initialized by another process.`);
+  } finally {
+    if (lockFd !== undefined) fs.closeSync(lockFd);
+  }
+  return { realRunDir, lockPath };
+}
+
 async function cmdLaunch(flags) {
   const runId = validateRunId(flags.run);
   const paths = runPaths(runId);
-  const evidenceDir = flags["evidence-dir"] ? path.resolve(String(flags["evidence-dir"])) : paths.evidenceDir;
+  const requestedEvidenceDir = flags["evidence-dir"]
+    ? path.resolve(String(flags["evidence-dir"]))
+    : paths.evidenceDir;
 
-  if (fs.existsSync(paths.stateFile)) {
-    const existing = JSON.parse(fs.readFileSync(paths.stateFile, "utf8"));
-    if (pidMatches(existing.servicePid, "switcher") || pidMatches(existing.chromePid, existing.runDir)) {
-      die(`run "${runId}" is already active (addr=${existing.addr}). Run cleanup first or pass a new --run ID.`);
-    }
-    fs.rmSync(paths.runDir, { recursive: true, force: true });
+  const normalizedRun = path.resolve(paths.runDir);
+  if (
+    requestedEvidenceDir === normalizedRun ||
+    requestedEvidenceDir.startsWith(`${normalizedRun}${path.sep}`) ||
+    normalizedRun.startsWith(`${requestedEvidenceDir}${path.sep}`)
+  ) {
+    die(`--evidence-dir (${requestedEvidenceDir}) must not overlap run directory (${normalizedRun})`, 2);
   }
+
+  const { realRunDir, lockPath } = reserveRunDir(paths, runId);
 
   const binary = flags.bin
     ? path.resolve(String(flags.bin))
     : path.join(REPO_ROOT, "target", "debug", "switcher");
-  if (!fs.existsSync(binary)) {
-    if (flags["no-build"]) die(`binary not found: ${binary}`);
+  if (!flags.bin && !flags["no-build"]) {
     const build = spawnSync("cargo", ["build", "--locked", "-p", "switcher-cli"], {
       cwd: REPO_ROOT,
       stdio: "inherit",
     });
-    if (build.status !== 0) die("cargo build failed");
+    if (build.status !== 0) {
+      fs.rmSync(realRunDir, { recursive: true, force: true });
+      die("cargo build failed");
+    }
+  } else if (!fs.existsSync(binary)) {
+    fs.rmSync(realRunDir, { recursive: true, force: true });
+    die(`binary not found: ${binary}`);
   }
 
-  fs.mkdirSync(paths.runDir, { recursive: true, mode: 0o700 });
-  const realRunDir = fs.realpathSync(paths.runDir);
   const homeDir = path.join(realRunDir, "home");
   const profilesDir = path.join(realRunDir, "profiles");
   const binDir = path.join(realRunDir, "bin");
@@ -715,7 +898,21 @@ async function cmdLaunch(flags) {
   ]) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
-  fs.mkdirSync(evidenceDir, { recursive: true });
+  if (fs.existsSync(requestedEvidenceDir)) {
+    assertOwnedDirNoSymlink(requestedEvidenceDir, "evidence directory");
+  } else {
+    fs.mkdirSync(requestedEvidenceDir, { recursive: true, mode: 0o700 });
+  }
+  fs.chmodSync(requestedEvidenceDir, 0o700);
+  const realEvidenceDir = fs.realpathSync(requestedEvidenceDir);
+  if (
+    realEvidenceDir === realRunDir ||
+    realEvidenceDir.startsWith(`${realRunDir}${path.sep}`) ||
+    realRunDir.startsWith(`${realEvidenceDir}${path.sep}`)
+  ) {
+    fs.rmSync(realRunDir, { recursive: true, force: true });
+    die(`--evidence-dir (${realEvidenceDir}) must not overlap run directory (${realRunDir})`, 2);
+  }
 
   const versionOut = spawnSync(binary, ["version", "--json"], { encoding: "utf8" });
   const version = versionOut.status === 0 ? JSON.parse(versionOut.stdout).version : "unknown";
@@ -724,7 +921,8 @@ async function cmdLaunch(flags) {
   const run = {
     runId,
     runDir: realRunDir,
-    evidenceDir: fs.realpathSync(evidenceDir),
+    evidenceDir: realEvidenceDir,
+    consoleLogPath: path.join(realRunDir, "console-errors.jsonl"),
     repoRoot: REPO_ROOT,
     binary: fs.realpathSync(binary),
     binarySha256: sha256File(binary),
@@ -736,7 +934,9 @@ async function cmdLaunch(flags) {
     profilesDir,
     binDir,
     servicePid: null,
+    serviceStartTime: null,
     chromePid: null,
+    chromeStartTime: null,
     chromeBin: null,
     cdpPort: null,
     sandboxDisabled: false,
@@ -756,6 +956,7 @@ async function cmdLaunch(flags) {
         fs.mkdirSync(prof, { recursive: true, mode: 0o700 });
         const res = await fetch(`http://${run.addr}/api/login/import`, {
           method: "POST",
+          signal: AbortSignal.timeout(5000),
           headers: {
             Authorization: `Bearer ${token}`,
             "Content-Type": "application/json",
@@ -770,7 +971,7 @@ async function cmdLaunch(flags) {
           }),
         });
         if (!res.ok) {
-          die(`failed seeding ${name}: HTTP ${res.status} ${await res.text()}`);
+          throw new Error(`failed seeding ${name}: HTTP ${res.status} ${await res.text()}`);
         }
         const acct = await res.json();
         run.seeded[name] = {
@@ -782,23 +983,27 @@ async function cmdLaunch(flags) {
       }
       const useAlpha = runSwitcherCli(run, ["use", "alpha@example.invalid", "--json"]);
       if (useAlpha.status !== 0) {
-        die(`failed activating seeded account: ${useAlpha.stdout} ${useAlpha.stderr}`);
+        throw new Error(`failed activating seeded account: ${useAlpha.stdout} ${useAlpha.stderr}`);
       }
     }
 
     if (!flags["no-browser"]) {
       const chrome = await spawnChrome(run);
       run.chromePid = chrome.pid;
+      run.chromeStartTime = chrome.startTime;
       run.chromeBin = chrome.chromeBin;
       run.cdpPort = chrome.cdpPort;
       run.sandboxDisabled = chrome.sandboxDisabled;
     }
 
     writeJsonAtomic(path.join(realRunDir, "run.json"), run, 0o600);
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {}
     process.stdout.write(`${JSON.stringify(run, null, 2)}\n`);
   } catch (err) {
-    await stopPid(run.servicePid, "switcher");
-    await stopPid(run.chromePid, realRunDir);
+    await stopPid(run.servicePid, "switcher", run.serviceStartTime);
+    await stopPid(run.chromePid, realRunDir, run.chromeStartTime);
     fs.rmSync(realRunDir, { recursive: true, force: true });
     die(err.message);
   }
@@ -808,18 +1013,21 @@ async function cmdDoctor(flags) {
   const runId = validateRunId(flags.run);
   const run = loadRun(runId);
   const checks = {
-    service_alive: pidMatches(run.servicePid, "switcher"),
+    service_alive: pidMatches(run.servicePid, "switcher", run.serviceStartTime),
     binary_matches: fs.existsSync(run.binary) && sha256File(run.binary) === run.binarySha256,
     http_ready: false,
     cli_auth_ok: false,
-    browser_alive: run.chromePid === null ? true : pidMatches(run.chromePid, run.runDir),
+    browser_alive:
+      run.chromePid === null ? true : pidMatches(run.chromePid, run.runDir, run.chromeStartTime),
     cdp_ready: run.cdpPort === null ? true : false,
     evidence_dir_writable: false,
   };
 
   let authStatus = null;
   try {
-    const res = await fetch(`http://${run.addr}/api/auth/status`);
+    const res = await fetch(`http://${run.addr}/api/auth/status`, {
+      signal: AbortSignal.timeout(2000),
+    });
     if (res.ok) {
       authStatus = await res.json();
       checks.http_ready = typeof authStatus.locked === "boolean";
@@ -842,7 +1050,9 @@ async function cmdDoctor(flags) {
 
   if (run.cdpPort !== null) {
     try {
-      const res = await fetch(`http://127.0.0.1:${run.cdpPort}/json/list`);
+      const res = await fetch(`http://127.0.0.1:${run.cdpPort}/json/list`, {
+        signal: AbortSignal.timeout(2000),
+      });
       if (res.ok) {
         const targets = await res.json();
         checks.cdp_ready = targets.some((t) => t.type === "page");
@@ -883,7 +1093,13 @@ async function cmdCli(flags, afterDash) {
   const stdinText = flags.stdin !== undefined ? String(flags.stdin) : "";
   const res = runSwitcherCli(run, afterDash, stdinText);
   const stdout = redactToken(run, res.stdout || "");
-  const stderr = redactToken(run, res.stderr || "");
+  let stderr = redactToken(run, res.stderr || "");
+  const spawnError = res.error ? res.error.message : null;
+  const signal = res.signal || null;
+  if (spawnError || signal) {
+    const detail = `control-switcher: cli execution failed (${spawnError || `signal ${signal}`})\n`;
+    stderr += detail;
+  }
   const exitCode = res.status ?? 1;
 
   if (flags.evidence) {
@@ -894,14 +1110,17 @@ async function cmdCli(flags, afterDash) {
         {
           kind: "cli",
           runId: run.runId,
-          command: ["switcher", ...afterDash],
+          command: ["switcher", ...redactArgs(run, afterDash)],
           exitCode,
+          signal,
+          error: spawnError,
           stdout,
           stderr,
         },
         null,
         2,
       )}\n`,
+      { mode: 0o600 },
     );
   }
   if (stdout) process.stdout.write(stdout);
@@ -967,7 +1186,13 @@ process.stdout.write(JSON.stringify({
     timeout: 15000,
   });
   const stdout = redactToken(run, res.stdout || "");
-  const stderr = redactToken(run, res.stderr || "");
+  let stderr = redactToken(run, res.stderr || "");
+  const spawnError = res.error ? res.error.message : null;
+  const signal = res.signal || null;
+  if (spawnError || signal) {
+    const detail = `control-switcher: shim execution failed (${spawnError || `signal ${signal}`})\n`;
+    stderr += detail;
+  }
   const exitCode = res.status ?? 1;
 
   if (flags.evidence) {
@@ -980,14 +1205,17 @@ process.stdout.write(JSON.stringify({
           runId: run.runId,
           harness,
           target,
-          args: afterDash,
+          args: redactArgs(run, afterDash),
           exitCode,
+          signal,
+          error: spawnError,
           stdout,
           stderr,
         },
         null,
         2,
       )}\n`,
+      { mode: 0o600 },
     );
   }
   if (stdout) process.stdout.write(stdout);
@@ -999,8 +1227,9 @@ async function cmdStopService(flags) {
   const runId = validateRunId(flags.run);
   const run = loadRun(runId);
   runSwitcherCli(run, ["quit", "--yes", "--json"]);
-  await stopPid(run.servicePid, "switcher", 3000);
+  await stopPid(run.servicePid, "switcher", run.serviceStartTime, 3000);
   run.servicePid = null;
+  run.serviceStartTime = null;
   writeJsonAtomic(path.join(run.runDir, "run.json"), run, 0o600);
   process.stdout.write(`${JSON.stringify({ stopped: true, addr: run.addr })}\n`);
 }
@@ -1008,7 +1237,7 @@ async function cmdStopService(flags) {
 async function cmdStartService(flags) {
   const runId = validateRunId(flags.run);
   const run = loadRun(runId);
-  if (pidMatches(run.servicePid, "switcher")) {
+  if (pidMatches(run.servicePid, "switcher", run.serviceStartTime)) {
     process.stdout.write(`${JSON.stringify({ running: true, addr: run.addr, servicePid: run.servicePid })}\n`);
     return;
   }
@@ -1031,24 +1260,27 @@ async function cmdBrowser(flags, positionals) {
     const url = `http://${run.addr}${targetPath}`;
     const res = await fetch(`http://127.0.0.1:${run.cdpPort}/json/new?${encodeURIComponent(url)}`, {
       method: "PUT",
+      signal: AbortSignal.timeout(3000),
     });
     if (!res.ok) die(`failed opening new tab: HTTP ${res.status}`);
     const tab = await res.json();
-    const list = (await (await fetch(`http://127.0.0.1:${run.cdpPort}/json/list`)).json()).filter(
-      (t) => t.type === "page",
-    );
+    const list = (
+      await (await fetch(`http://127.0.0.1:${run.cdpPort}/json/list`, { signal: AbortSignal.timeout(3000) })).json()
+    ).filter((t) => t.type === "page");
     const idx = list.findIndex((t) => t.id === tab.id);
     process.stdout.write(`${JSON.stringify({ tabIndex: idx, url: tab.url })}\n`);
     return;
   }
 
   if (action === "close-tab") {
-    const list = (await (await fetch(`http://127.0.0.1:${run.cdpPort}/json/list`)).json()).filter(
-      (t) => t.type === "page",
-    );
+    const list = (
+      await (await fetch(`http://127.0.0.1:${run.cdpPort}/json/list`, { signal: AbortSignal.timeout(3000) })).json()
+    ).filter((t) => t.type === "page");
     const target = list[tabIndex];
     if (!target) die(`tab index ${tabIndex} not found`);
-    await fetch(`http://127.0.0.1:${run.cdpPort}/json/close/${target.id}`);
+    await fetch(`http://127.0.0.1:${run.cdpPort}/json/close/${target.id}`, {
+      signal: AbortSignal.timeout(3000),
+    });
     process.stdout.write(`${JSON.stringify({ closed: tabIndex })}\n`);
     return;
   }
@@ -1287,7 +1519,7 @@ async function cmdBrowser(flags, positionals) {
         scrollOverflowX: document.documentElement.scrollWidth > innerWidth
       })`);
       const tree = await formatAriaTree(cdp);
-      const errors = cdp.consoleErrors();
+      const errors = mergeConsoleErrors(run, cdp.consoleErrors());
       const header = [
         `URL: ${meta.url}`,
         `Title: ${meta.title}`,
@@ -1301,7 +1533,7 @@ async function cmdBrowser(flags, positionals) {
       const output = redactToken(run, `${header}\n${tree}\n`);
       if (flags.out) {
         const outPath = resolveEvidencePath(run, String(flags.out));
-        fs.writeFileSync(outPath, output);
+        fs.writeFileSync(outPath, output, { mode: 0o600 });
       }
       process.stdout.write(output);
       return;
@@ -1315,16 +1547,16 @@ async function cmdBrowser(flags, positionals) {
         captureBeyondViewport: Boolean(flags["full-page"]),
       });
       const bytes = Buffer.from(shot.data, "base64");
-      fs.writeFileSync(outPath, bytes);
+      fs.writeFileSync(outPath, bytes, { mode: 0o600 });
       process.stdout.write(`${JSON.stringify({ path: outPath, bytes: bytes.length })}\n`);
       return;
     }
 
     if (action === "console") {
-      const errors = cdp.consoleErrors();
-      const payload = `${JSON.stringify({ count: errors.length, errors }, null, 2)}\n`;
+      const errors = mergeConsoleErrors(run, cdp.consoleErrors());
+      const payload = redactToken(run, `${JSON.stringify({ count: errors.length, errors }, null, 2)}\n`);
       if (flags.out) {
-        fs.writeFileSync(resolveEvidencePath(run, String(flags.out)), payload);
+        fs.writeFileSync(resolveEvidencePath(run, String(flags.out)), payload, { mode: 0o600 });
       }
       process.stdout.write(payload);
       return;
@@ -1332,6 +1564,7 @@ async function cmdBrowser(flags, positionals) {
 
     die(`unknown browser action "${action}"`, 2);
   } finally {
+    persistConsoleErrors(run, cdp.consoleErrors());
     cdp.close();
   }
 }
@@ -1357,14 +1590,16 @@ async function cmdCleanup(flags) {
     );
     return;
   }
+  assertOwnedDirNoSymlink(paths.runDir, "run directory");
   const run = JSON.parse(fs.readFileSync(paths.stateFile, "utf8"));
-  if (pidMatches(run.servicePid, "switcher")) {
+  if (pidMatches(run.servicePid, "switcher", run.serviceStartTime)) {
     runSwitcherCli(run, ["quit", "--yes", "--json"]);
-    await stopPid(run.servicePid, "switcher", 3000);
+    await stopPid(run.servicePid, "switcher", run.serviceStartTime, 3000);
   }
-  if (pidMatches(run.chromePid, run.runDir)) {
-    await stopPid(run.chromePid, run.runDir, 3000);
+  if (pidMatches(run.chromePid, run.runDir, run.chromeStartTime)) {
+    await stopPid(run.chromePid, run.runDir, run.chromeStartTime, 3000);
   }
+  assertOwnedDirNoSymlink(run.runDir, "run directory");
   fs.rmSync(run.runDir, { recursive: true, force: true });
   const surviving = listFilesRecursive(run.evidenceDir);
   process.stdout.write(

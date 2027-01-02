@@ -26,14 +26,14 @@ export SWITCHER_VERIFY_RUN="verify-$(date +%s)"
 
 The command performs these steps.
 
-1. Builds `target/debug/switcher` with `cargo build --locked -p switcher-cli` when the binary is absent. Pass `--bin <path>` to verify a release build or `--no-build` to skip compilation.
-2. Creates a private disposable run directory at `/tmp/switcher-verify-$SWITCHER_VERIFY_RUN` (`0700`) and a separate evidence directory at `/tmp/switcher-verify-evidence-$SWITCHER_VERIFY_RUN`. Pass `--evidence-dir <dir>` to choose another evidence destination.
+1. Builds `target/debug/switcher` with `cargo build --locked -p switcher-cli` before launch so edits never run against a stale binary. Pass `--no-build` to reuse the existing binary or `--bin <path>` to verify a release build.
+2. Atomically reserves a private disposable run directory at `/tmp/switcher-verify-$SWITCHER_VERIFY_RUN` (`0700`, rejecting symlinks and foreign-owned directories) and a separate private evidence directory at `/tmp/switcher-verify-evidence-$SWITCHER_VERIFY_RUN` (`0700`). Pass `--evidence-dir <dir>` to choose another non-overlapping evidence destination.
 3. Starts `switcher serve --addr 127.0.0.1:0 --json` with isolated `HOME`, `XDG_*_HOME`, `SWITCHER_STATE_DB`, and `SWITCHER_PROFILE_ROOT`.
 4. Waits for the `{"event":"listening","addr":"127.0.0.1:<port>"}` log line, the `0600` token file `<db>.token`, a `200` response from `GET /api/auth/status`, and exit code `0` from `switcher status --json`.
 5. When `--seed` is set, creates private `0o700` profile directories for `alpha@example.invalid` and `beta@example.invalid`, imports both through `POST /api/login/import`, and selects `alpha@example.invalid` through `switcher use`.
-6. Starts headless Chromium with a disposable `--user-data-dir`, `--remote-debugging-port=0`, and `--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost`. Pass `--no-browser` for CLI-only or shim-only runs.
+6. Starts headless Chromium with a disposable `--user-data-dir`, `--remote-debugging-port=0`, `--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost`, and `--proxy-server=http://127.0.0.1:1 --proxy-bypass-list=127.0.0.1;localhost;[::1]` so both external hostnames and literal public IPs fail locally. Pass `--no-browser` for CLI-only or shim-only runs.
 
-Ready means all four startup checks pass and `control-switcher launch` prints the JSON run manifest containing `addr`, `dbPath`, `evidenceDir`, `servicePid`, and `chromePid`. Two runs with different `SWITCHER_VERIFY_RUN` values can run side by side without sharing ports, databases, or browser profiles. Reusing an active run ID fails instead of double-driving the same instance.
+Ready means all four startup checks pass and `control-switcher launch` prints the JSON run manifest containing `addr`, `dbPath`, `evidenceDir`, `servicePid`, and `chromePid`. Two runs with different `SWITCHER_VERIFY_RUN` values can run side by side without sharing ports, databases, or browser profiles. Reusing an active or concurrently launching run ID fails instead of double-driving the same instance. Both Switcher and Chromium listen on loopback (`127.0.0.1`) for local single-user synthetic verification; do not run verification with real credentials on a shared untrusted host.
 
 ## Doctor
 
@@ -103,10 +103,10 @@ Every proof must meet these standards.
 
 - Exercise the real user path. Do not write SQLite directly or invoke test-only shortcuts to fake user actions.
 - Capture both the action and the resulting state. For mutations, verify the change from a second read-only view such as `switcher status --json`, `/compact`, or a full page reload.
-- For browser journeys, save an ARIA snapshot (`browser snapshot --aria --out ...`), a PNG screenshot (`browser screenshot --out ...`), and console output (`browser console --out ...`).
-- For CLI and shim journeys, save the transcript JSON (`--evidence ...`) containing the exact command, stdout, stderr, and exit code.
-- Never write the contents of `state.db.token` or any real credential into evidence files. `control-switcher` redacts the run's management token automatically and `--from-token-file` avoids passing it on the command line.
-- Confirm offline boundaries. Chromium blocks all non-loopback DNS resolution, and `shim` runs against a local offline probe script (`local-probe`) unless you pass an explicit local `--target`.
+- For browser journeys, save an ARIA snapshot (`browser snapshot --aria --out ...`), a PNG screenshot (`browser screenshot --out ...`), and accumulated console output (`browser console --out ...`).
+- For CLI and shim journeys, save the transcript JSON (`--evidence ...`) containing the redacted command, stdout, stderr, exit code, and any timeout or signal error.
+- Never write the contents of `state.db.token` or any real credential into evidence files. `control-switcher` writes evidence files with mode `0600`, redacts `--key`/`--token`/`--password` flags and the run's management token across CLI, shim, snapshot, and console outputs, and `--from-token-file` avoids passing the token on the command line.
+- Confirm offline boundaries. Chromium blocks both external hostnames and literal public IPs via `--host-resolver-rules` and a dead loopback `--proxy-server` with loopback bypass, and `shim` runs against a local offline probe script (`local-probe`) unless you pass an explicit local `--target`.
 
 ## Cleanup
 
@@ -116,7 +116,7 @@ Tear down every run when finished, including after failed runs, so ports and Chr
 .agents/skills/verify-switcher/scripts/control-switcher cleanup
 ```
 
-`cleanup` stops only the tracked `servicePid` (first via `switcher quit --yes`, then by verified PID if needed) and the tracked `chromePid` (verifying `/proc/<pid>/cmdline` matches `runDir`), then deletes `/tmp/switcher-verify-$SWITCHER_VERIFY_RUN`. It never kills processes by name and never deletes `evidenceDir`. After `cleanup`, verify that the printed `evidenceFiles` list contains your saved screenshots, ARIA snapshots, and transcripts on disk.
+`cleanup` stops only the tracked `servicePid` (first via `switcher quit --yes`, then by verified PID, cmdline, and `/proc/<pid>/stat` start time if needed) and the tracked `chromePid` (verifying PID, cmdline, and start time), verifies `runDir` is a current-user-owned non-symlink directory, and deletes `/tmp/switcher-verify-$SWITCHER_VERIFY_RUN`. It never kills processes by name and never deletes `evidenceDir`. After `cleanup`, verify that the printed `evidenceFiles` list contains your saved screenshots, ARIA snapshots, and transcripts on disk.
 
 ## Helpers
 
