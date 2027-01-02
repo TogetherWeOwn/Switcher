@@ -266,7 +266,11 @@ function accountCard(account) {
   const actions = el("div", null, "actions");
   const path = accountPath(account);
   actions.append(
-    button("Reauthenticate", () => startLogin({provider: account.provider, account_id: account.id})),
+    button("Reauthenticate", () => startLogin({
+      provider: account.provider,
+      account_id: account.id,
+      ...(account.profile_ready ? {harness: true} : {})
+    })),
     button("Use banked reset", () => confirmAction("Use a banked reset?",
       reset.message, "Use reset", () =>
         mutate(async () => {
@@ -401,8 +405,12 @@ function showPending(value) {
   $("#enrollment").hidden = !!login;
   $("#pending").hidden = !login;
   if (login) {
-    $("#login-provider").textContent = providers[login.provider] + " · Finish or cancel this simulated sign-in.";
-    $("#finish").focus();
+    const harness = !!login.harness;
+    $("#login-provider").textContent = providers[login.provider] + (harness
+      ? " · Complete sign-in in the official harness or cancel below."
+      : " · Finish or cancel this simulated sign-in.");
+    $("#finish").hidden = harness;
+    (harness ? $("#cancel") : $("#finish")).focus();
   }
 }
 

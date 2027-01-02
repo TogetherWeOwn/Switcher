@@ -78,16 +78,41 @@ fn boolean(value: &Value) -> Result<bool> {
 }
 
 // Both the embedded API and HTTP use the same validated routes, including
-// phone authorization. HTTP takes the job before releasing the dispatch lock.
-type Job = Box<dyn FnOnce(Access<'_>) -> Result<Value> + Send>;
+// phone authorization. Dispatch returns either an immediate JSON payload or a
+// deferred job that the HTTP listener runs after dropping the service lock.
+pub(crate) type Job = Box<dyn FnOnce(Access<'_>) -> Result<Value> + Send>;
 
-enum Access<'a> {
+pub(crate) enum DispatchOutcome {
+    Immediate(Value),
+    Deferred(Job),
+}
+
+impl std::fmt::Debug for DispatchOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Immediate(v) => f.debug_tuple("Immediate").field(v).finish(),
+            Self::Deferred(_) => f.write_str("Deferred(<job>)"),
+        }
+    }
+}
+
+impl DispatchOutcome {
+    #[cfg(test)]
+    pub(crate) fn into_immediate(self) -> Value {
+        match self {
+            Self::Immediate(v) => v,
+            Self::Deferred(_) => panic!("expected immediate dispatch outcome"),
+        }
+    }
+}
+
+pub(crate) enum Access<'a> {
     Inline(&'a mut Service),
     Shared(&'a std::sync::Mutex<Service>),
 }
 
 impl Access<'_> {
-    fn with<T>(&mut self, f: impl FnOnce(&mut Service) -> Result<T>) -> Result<T> {
+    pub(crate) fn with<T>(&mut self, f: impl FnOnce(&mut Service) -> Result<T>) -> Result<T> {
         match self {
             Self::Inline(s) => f(s),
             Self::Shared(m) => f(&mut m.lock().unwrap()),
@@ -96,8 +121,6 @@ impl Access<'_> {
 }
 
 pub struct Service {
-    http: bool,
-    job: Option<Job>,
     store: StateStore,
     logins: HashMap<String, enrollment::Login>,
     closed_logins: VecDeque<String>,
@@ -116,17 +139,11 @@ const _: fn() = || {
 };
 
 impl Service {
-    fn submit(
+    pub(crate) fn submit(
         &mut self,
         job: impl FnOnce(Access<'_>) -> Result<Value> + Send + 'static,
-    ) -> Result<Value> {
-        if self.http {
-            debug_assert!(self.job.is_none());
-            self.job = Some(Box::new(job));
-            Ok(Value::Null)
-        } else {
-            job(Access::Inline(self))
-        }
+    ) -> Result<DispatchOutcome> {
+        Ok(DispatchOutcome::Deferred(Box::new(job)))
     }
 
     fn ensure_running(&self) -> Result<()> {
@@ -145,8 +162,6 @@ impl Service {
     pub fn new(store: StateStore) -> Self {
         Self {
             store,
-            http: false,
-            job: None,
             logins: HashMap::new(),
             closed_logins: VecDeque::new(),
             quitting: false,
@@ -187,6 +202,18 @@ impl Service {
     }
 
     pub fn handle(&mut self, method: &str, target: &str, body: &Value) -> Result<Value> {
+        match self.dispatch(method, target, body)? {
+            DispatchOutcome::Immediate(value) => Ok(value),
+            DispatchOutcome::Deferred(job) => job(Access::Inline(self)),
+        }
+    }
+
+    pub(crate) fn dispatch(
+        &mut self,
+        method: &str,
+        target: &str,
+        body: &Value,
+    ) -> Result<DispatchOutcome> {
         if method != "GET" && !matches!(target, "/api/handback" | "/api/quit") {
             self.ensure_running()?;
         }
@@ -203,20 +230,28 @@ impl Service {
             .split('/')
             .collect();
         match (method, parts.as_slice()) {
-            (_, ["tokens" | "insights", ..]) => self.usage(method, &parts, query, body),
-            (_, ["awake" | "system", ..]) => self.linux(method, &parts, body),
-            (_, ["remote" | "phone", ..]) => self.sharing(method, &parts, body),
-            (_, ["desktop-relay", ..]) | ("POST", ["claude", "sync"]) => {
-                self.desktop(method, path, body)
-            }
+            (_, ["tokens" | "insights", ..]) => self
+                .usage(method, &parts, query, body)
+                .map(DispatchOutcome::Immediate),
+            (_, ["awake" | "system", ..]) => self
+                .linux(method, &parts, body)
+                .map(DispatchOutcome::Immediate),
+            (_, ["remote" | "phone", ..]) => self
+                .sharing(method, &parts, body)
+                .map(DispatchOutcome::Immediate),
+            (_, ["desktop-relay", ..]) | ("POST", ["claude", "sync"]) => self
+                .desktop(method, path, body)
+                .map(DispatchOutcome::Immediate),
             (_, ["antigravity", "local", rest @ ..]) => self.antigravity(method, rest, body),
             (_, ["autostart" | "cli-setup" | "update" | "handback", ..]) => {
                 self.lifecycle(method, &parts, body)
             }
             ("POST", ["usage", "refresh"]) => self.refresh_all(),
-            ("GET", ["state"]) => self.state(),
-            ("GET", ["state", "changes"]) => Ok(json!({"revision":self.store.revision()?.0})),
-            ("GET", ["settings"]) => self.settings(),
+            ("GET", ["state"]) => self.state().map(DispatchOutcome::Immediate),
+            ("GET", ["state", "changes"]) => Ok(DispatchOutcome::Immediate(
+                json!({"revision":self.store.revision()?.0}),
+            )),
+            ("GET", ["settings"]) => self.settings().map(DispatchOutcome::Immediate),
             ("PATCH", ["settings"]) => {
                 let mut values = Vec::new();
                 for (key, value) in body.as_object().ok_or("expected settings object")? {
@@ -229,7 +264,7 @@ impl Service {
                     return Err("empty settings patch".into());
                 }
                 self.store.set_settings(&values)?;
-                self.settings()
+                self.settings().map(DispatchOutcome::Immediate)
             }
             ("PATCH", ["providers", "order"]) => {
                 let order = body
@@ -242,30 +277,31 @@ impl Service {
                     .map(|v| Ok(string(v)?.parse()?))
                     .collect::<Result<Vec<_>>>()?;
                 self.store.order_providers(&providers)?;
-                self.providers()
+                self.providers().map(DispatchOutcome::Immediate)
             }
             ("POST", ["providers", p, action @ ("hide" | "show")]) => {
                 self.store.set_hidden(p.parse()?, *action == "hide")?;
-                self.providers()
+                self.providers().map(DispatchOutcome::Immediate)
             }
-            ("POST", ["accounts"]) => self.add_key(body),
+            ("POST", ["accounts"]) => self.add_key(body).map(DispatchOutcome::Immediate),
             (_, ["accounts", selector, action @ ..]) => {
                 self.account(method, &http::decode(selector)?, action, body)
             }
             (_, ["login", rest @ ..]) => self.login(method, rest, body),
             ("GET", ["agent-skill"]) => {
                 let dir = query.strip_prefix("dir=").map(http::decode).transpose()?;
-                skill::manage("inspect", dir.as_deref())
+                skill::manage("inspect", dir.as_deref()).map(DispatchOutcome::Immediate)
             }
             ("POST", ["agent-skill"]) => skill::manage(
                 string(&body["action"])?,
                 body.get("dir").map(string).transpose()?,
-            ),
+            )
+            .map(DispatchOutcome::Immediate),
             ("POST", ["quit"]) => {
                 self.logins.clear();
                 self.closed_logins.clear();
                 self.quitting = true;
-                Ok(json!({"status":"stopping"}))
+                Ok(DispatchOutcome::Immediate(json!({"status":"stopping"})))
             }
             _ => Err(Error::new(404, "unknown management route")),
         }
