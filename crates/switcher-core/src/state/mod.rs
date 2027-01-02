@@ -384,6 +384,10 @@ fn snapshot(db: &Connection, p: Provider) -> Result<SelectionSnapshot> {
         WHERE p.provider=?",
         &[val(p.as_str())],
     )?;
+    selection_from_row(&row, p)
+}
+
+fn selection_from_row(row: &sqlite::Row, p: Provider) -> Result<SelectionSnapshot> {
     if row.text(0).is_some() && row.text(3).is_none() {
         return Err(StateError::Invalid("missing selection binding"));
     }
@@ -398,7 +402,7 @@ fn snapshot(db: &Connection, p: Provider) -> Result<SelectionSnapshot> {
     })
 }
 
-/// Consistent single-transaction launch view for the transparent shim.
+/// Consistent launch view for the transparent shim.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaunchSnapshot {
     pub handed_back: bool,
@@ -430,17 +434,24 @@ impl SnapshotReader {
         self.0.transaction(false, |db| snapshot(db, p))
     }
 
-    /// Read routing flags and the committed provider selection in one SQLite snapshot transaction.
+    /// One SQLite statement keeps routing flags and the selection in the same snapshot.
     pub fn read_launch_snapshot(&mut self, p: Provider) -> Result<LaunchSnapshot> {
-        self.0.transaction(false, |db| {
-            let flags = settings(db)?;
-            let selection = snapshot(db, p)?;
-            Ok(LaunchSnapshot {
-                handed_back: flags.get("handed_back").is_some_and(|s| s == "true"),
-                codex_managed: flags.get("codex.managed").map(String::as_str) != Some("false"),
-                agy_mode: AntigravityMode::from_setting(flags.get("agy.mode").map(String::as_str)),
-                selection,
-            })
+        let row = self.0.one(
+            "SELECT p.active_account_id,p.hand_picked_account_id,p.revision,
+            a.binding_ref,a.native_account_id,a.manual_hold_until,
+            (SELECT value FROM settings WHERE key='handed_back'),
+            (SELECT value FROM settings WHERE key='codex.managed'),
+            (SELECT value FROM settings WHERE key='agy.mode')
+            FROM providers p LEFT JOIN accounts a
+            ON p.provider=a.provider AND p.active_account_id=a.account_id
+            WHERE p.provider=?",
+            &[val(p.as_str())],
+        )?;
+        Ok(LaunchSnapshot {
+            handed_back: row.text(6) == Some("true"),
+            codex_managed: row.text(7) != Some("false"),
+            agy_mode: AntigravityMode::from_setting(row.text(8)),
+            selection: selection_from_row(&row, p)?,
         })
     }
 }
