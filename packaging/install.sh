@@ -3,6 +3,7 @@ set -eu
 
 usage() {
     echo 'Usage: install.sh install|uninstall BUNDLE_DIR [--files-only]' >&2
+    echo 'BUNDLE_DIR must contain switcher-linux-<x86_64|aarch64> and its .sha256 sidecar.' >&2
     echo 'Set SWITCHER_PREFIX to override the default ~/.local prefix.' >&2
     exit 2
 }

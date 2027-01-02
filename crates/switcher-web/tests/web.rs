@@ -567,6 +567,17 @@ fn skill_install_inspect_preserve_edits_and_remove() {
         )
     };
     let file = dir.join("SKILL.md");
+    let (_, index) = switcher_web::get("/").unwrap();
+    for tab in include_str!("../../../docs/inventory.tsv")
+        .lines()
+        .filter_map(|line| line.strip_prefix("tab\t"))
+        .map(|line| line.split('\t').next().unwrap())
+    {
+        assert!(
+            index.contains(&format!("aria-controls=\"{tab}\"")),
+            "missing dashboard tab {tab}"
+        );
+    }
     assert_eq!(manage("install", 200)["installed"], true);
     assert_eq!(
         fs::read_to_string(&file).unwrap(),

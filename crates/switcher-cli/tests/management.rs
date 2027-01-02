@@ -8,8 +8,7 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 mod common;
 use common::{Instance, BIN};
-use switcher_core::Provider;
-use switcher_core::SnapshotReader;
+use switcher_core::{Provider, SnapshotReader, BOOLEAN_SETTINGS};
 
 #[test]
 fn cli_to_sqlite_to_stopped_service_shim() {
@@ -235,6 +234,48 @@ fn registry_and_management_exit_codes() {
         count += 1;
     }
     assert_eq!(count, 38);
+    let inventory = include_str!("../../../docs/inventory.tsv");
+    let inv = |kind: &str| -> Vec<&str> {
+        let mut items: Vec<&str> = inventory
+            .lines()
+            .filter_map(|line| line.strip_prefix(&format!("{kind}\t")))
+            .map(|line| line.split('\t').next().unwrap())
+            .collect();
+        items.sort_unstable();
+        items
+    };
+    let mut providers: Vec<&str> = Provider::ALL.iter().map(|p| p.as_str()).collect();
+    providers.sort_unstable();
+    assert_eq!(providers, inv("provider"));
+    let mut settings: Vec<&str> = BOOLEAN_SETTINGS.to_vec();
+    settings.sort_unstable();
+    assert_eq!(settings, inv("setting"));
+    for entry in inv("entry") {
+        assert!(
+            help.lines()
+                .any(|line| line.split_whitespace().next() == Some(entry)),
+            "missing entry {entry}"
+        );
+    }
+    let bundled_skill = include_str!("../../../skill/SKILL.md");
+    assert!(bundled_skill.starts_with("---\nname: switcher\n"));
+    let mut skill_cmds = 0;
+    for chunk in bundled_skill.split('`').skip(1).step_by(2) {
+        let Some(rest) = chunk.strip_prefix("switcher ") else {
+            continue;
+        };
+        let sub = rest.split_whitespace().next().unwrap();
+        assert!(
+            help.lines()
+                .any(|line| line.split_whitespace().next() == Some(sub)),
+            "skill/SKILL.md references unknown command `{sub}` in `{chunk}`"
+        );
+        skill_cmds += 1;
+    }
+    assert!(
+        skill_cmds >= 10,
+        "expected bundled skill command references"
+    );
     for (line, code) in [
         ("version", 0),
         ("licenses", 0),

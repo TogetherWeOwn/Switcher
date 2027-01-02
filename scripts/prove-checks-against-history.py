@@ -199,6 +199,16 @@ def main() -> int:
         )
         all_ok &= prove_mutation(
             tmp,
+            "R05-unsafe-boundary",
+            "crates/switcher-core/src/policy.rs:1:",
+            "introducing unsafe block in pure domain policy.rs",
+            lambda d: (d / "crates/switcher-core/src/policy.rs").write_text(
+                "fn bad_ffi() { unsafe {} }\n"
+                + (d / "crates/switcher-core/src/policy.rs").read_text()
+            ),
+        )
+        all_ok &= prove_mutation(
+            tmp,
             "R06-disallowed-allow-scope",
             "crates/switcher-control/src/adapters.rs:1:",
             "adding unscoped #[allow(clippy::disallowed_methods)] in adapters.rs",
@@ -237,6 +247,16 @@ def main() -> int:
             lambda d: (d / "crates/switcher-control/src/adapters.rs").write_text(
                 "// arch-allow: reason=temp expires=2020-01-01 approved-by=ops\n"
                 + (d / "crates/switcher-control/src/adapters.rs").read_text()
+            ),
+        )
+        all_ok &= prove_mutation(
+            tmp,
+            "R14-no-provider-endpoints",
+            "crates/switcher-control/tests/api.rs:1:",
+            "hardcoding api.openai.com in switcher-control test",
+            lambda d: (d / "crates/switcher-control/tests/api.rs").write_text(
+                'const BAD_URL: &str = "https://api.openai.com/v1/responses";\n'
+                + (d / "crates/switcher-control/tests/api.rs").read_text()
             ),
         )
 
@@ -296,7 +316,7 @@ def main() -> int:
         print("\nONE OR MORE CHECK PROOFS FAILED", file=sys.stderr)
         return 1
     print(
-        "\nALL 13 ARCH RULES + CLIPPY DISALLOWED-METHODS PROVED: every check failed with exit 1/101 and expected diagnostic on its broken fixture and passed on HEAD."
+        "\nALL 14 ARCH RULES + CLIPPY DISALLOWED-METHODS PROVED: every check failed with exit 1/101 and expected diagnostic on its broken fixture and passed on HEAD."
     )
     return 0
 
