@@ -21,6 +21,12 @@ pub struct SessionSync {
     _lock: File,
 }
 
+impl Drop for SessionSync {
+    fn drop(&mut self) {
+        let _ = self._lock.unlock();
+    }
+}
+
 const INDEX: &str = "session-index.json";
 
 fn invalid() -> io::Error {
