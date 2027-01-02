@@ -111,31 +111,31 @@ static bool switcher_path(char *out, bool adjacent) {
 
 // The original argument and environment vectors are never modified, even
 // when execve fails after the complete replacement environment was built.
-static char **argv, **orig_envp;
+struct identity { uint64_t dev, ino; };
+struct ctx {
+    char **argv, **orig_envp;
+    struct identity self, control;
+};
 
-static _Noreturn void fallback_switcher(char **args, char **envp) {
+static _Noreturn void fallback(const struct ctx *ctx) {
     char path[PATH_MAX];
-    if (switcher_path(path, false)) execute(path, args, envp);
-    if (switcher_path(path, true)) execute(path, args, envp);
+    if (switcher_path(path, false)) execute(path, ctx->argv, ctx->orig_envp);
+    if (switcher_path(path, true)) execute(path, ctx->argv, ctx->orig_envp);
     static const char error[] = "switcher: cannot exec fallback\n";
     call(SYS_write, 2, (long)error, sizeof(error) - 1, 0, 0);
     call(SYS_exit_group, 126, 0, 0, 0, 0);
     __builtin_unreachable();
 }
 
-static _Noreturn void fallback(void) {
-    fallback_switcher(argv, orig_envp);
-}
-
-static size_t append(char *out, size_t n, const char *s) {
+static size_t append(const struct ctx *ctx, char *out, size_t n, const char *s) {
     size_t len = length(s);
-    if (n + len >= PATH_MAX) fallback();
+    if (n + len >= PATH_MAX) fallback(ctx);
     return n + copy(out + n, s, len);
 }
 
-static size_t join(char *out, size_t n, const char *s) {
-    if (n && out[n-1] != '/') n = append(out, n, "/");
-    return append(out, n, s);
+static size_t join(const struct ctx *ctx, char *out, size_t n, const char *s) {
+    if (n && out[n-1] != '/') n = append(ctx, out, n, "/");
+    return append(ctx, out, n, s);
 }
 
 // Match an exact key, also used for --option and --option=value.
@@ -144,8 +144,8 @@ static const char *after_key(const char *s, const char *key) {
     return !*key && (*s == '=' || !*s) ? s : NULL;
 }
 
-static const char *env(const char *key) {
-    for (char **p = orig_envp; *p; ++p) {
+static const char *env(const struct ctx *ctx, const char *key) {
+    for (char **p = ctx->orig_envp; *p; ++p) {
         const char *end = after_key(*p, key);
         if (end && *end == '=') return end + 1;
     }
@@ -155,20 +155,22 @@ static const char *env(const char *key) {
 // Order, provider IDs and auth overrides mirror switcher-core/domain.rs.
 enum provider { CLAUDE, CODEX, AGY, GROK, OPENCODE, GEMINI, COPILOT, COUNT };
 static const struct {
-    const char *id, *home_key, *strip[7];
+    const char *const id, *const home_key;
+    // NUL-separated keys terminated by an empty key, without per-key pointers.
+    const char *const strip;
 } providers[COUNT] = {
     [CLAUDE]   = {"claude", "CLAUDE_CONFIG_DIR",
-                  {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
-                   "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"}},
-    [CODEX]    = {"codex", "CODEX_HOME", {"OPENAI_API_KEY", "CODEX_API_KEY"}},
-    [AGY]      = {"antigravity", "HOME", {NULL}},
-    [GROK]     = {"grok", "GROK_HOME", {"GROK_API_KEY", "XAI_API_KEY"}},
+                  "ANTHROPIC_API_KEY\0ANTHROPIC_AUTH_TOKEN\0CLAUDE_CODE_OAUTH_TOKEN\0"
+                  "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR\0"},
+    [CODEX]    = {"codex", "CODEX_HOME", "OPENAI_API_KEY\0CODEX_API_KEY\0"},
+    [AGY]      = {"antigravity", "HOME", ""},
+    [GROK]     = {"grok", "GROK_HOME", "GROK_API_KEY\0XAI_API_KEY\0"},
     [OPENCODE] = {"opencode", NULL,
-                  {"OPENCODE_AUTH_CONTENT", "OPENCODE_GO_API_KEY", "OPENCODE_CONFIG",
-                   "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT", "OPENCODE_TEST_HOME"}},
+                  "OPENCODE_AUTH_CONTENT\0OPENCODE_GO_API_KEY\0OPENCODE_CONFIG\0"
+                  "OPENCODE_CONFIG_DIR\0OPENCODE_CONFIG_CONTENT\0OPENCODE_TEST_HOME\0"},
     [GEMINI]   = {"gemini", "GEMINI_CLI_HOME",
-                  {"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"}},
-    [COPILOT]  = {"copilot", "COPILOT_HOME", {"COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"}},
+                  "GEMINI_API_KEY\0GOOGLE_API_KEY\0GOOGLE_APPLICATION_CREDENTIALS\0"},
+    [COPILOT]  = {"copilot", "COPILOT_HOME", "COPILOT_GITHUB_TOKEN\0GH_TOKEN\0GITHUB_TOKEN\0"},
 };
 
 static uint64_t device(const struct statx *st) {
@@ -177,58 +179,55 @@ static uint64_t device(const struct statx *st) {
          | ((uint64_t)(min & 0xffffff00u) << 12) | (min & 0xffu);
 }
 
-struct identity { uint64_t dev, ino; };
-static struct identity self, control;
-
 static struct identity identity(const struct statx *st) {
     return (struct identity){device(st), st->stx_ino};
 }
 
-static bool launcher(const struct statx *st) {
+static bool launcher(const struct ctx *ctx, const struct statx *st) {
     struct identity file = identity(st);
-    return (file.dev == self.dev && file.ino == self.ino)
-        || (file.dev == control.dev && file.ino == control.ino);
+    return (file.dev == ctx->self.dev && file.ino == ctx->self.ino)
+        || (file.dev == ctx->control.dev && file.ino == ctx->control.ino);
 }
 
 // A target search skips the shim. An env interpreter search must stop at
 // the first executable, even if it is the shim, to detect the loop.
-static bool executable(const char *path, struct statx *st, bool interpreter) {
+static bool executable(const struct ctx *ctx, const char *path, struct statx *st, bool interpreter) {
     long rc = metadata(AT_FDCWD, path, 0, st);
     if (rc == -ENOENT) return false;
-    if (rc) fallback();
-    if ((!interpreter && launcher(st)) || !S_ISREG(st->stx_mode)) return false;
+    if (rc) fallback(ctx);
+    if ((!interpreter && launcher(ctx, st)) || !S_ISREG(st->stx_mode)) return false;
     rc = call(SYS_faccessat2, AT_FDCWD, (long)path, X_OK, AT_EACCESS, 0);
-    if (rc == -ENOSYS) fallback();
+    if (rc == -ENOSYS) fallback(ctx);
     return rc == 0;
 }
 
 // Leave path::absolute normalization and unusual PATH entries to Rust.
-static const char *search_path(void) {
-    const char *path = env("PATH");
+static const char *search_path(const struct ctx *ctx) {
+    const char *path = env(ctx, "PATH");
     if (!path) return "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
     for (const char *p = path;; ++p) {
-        if (*p != '/') fallback();
+        if (*p != '/') fallback(ctx);
         const char *start = p;
         while (*p && *p != ':') {
             if (*p == '/') {
-                if (p[1] == '/') fallback();
+                if (p[1] == '/') fallback(ctx);
                 if (p[1] == '.'
                     && (!p[2] || p[2] == ':' || p[2] == '/'
                         || (p[2] == '.' && (!p[3] || p[3] == ':' || p[3] == '/'))))
-                    fallback();
+                    fallback(ctx);
             }
             ++p;
         }
-        if (p - start > 1 && p[-1] == '/') fallback();
+        if (p - start > 1 && p[-1] == '/') fallback(ctx);
         if (!*p) return path;
     }
 }
 
-static const char *candidate(char *out, const char *dir, const char *name) {
+static const char *candidate(const struct ctx *ctx, char *out, const char *dir, const char *name) {
     size_t n = 0;
     while (dir[n] && dir[n] != ':') ++n;
-    if (n >= PATH_MAX) fallback();
-    join(out, copy(out, dir, n), name);
+    if (n >= PATH_MAX) fallback(ctx);
+    join(ctx, out, copy(out, dir, n), name);
     return dir[n] ? dir + n + 1 : NULL;
 }
 
@@ -238,14 +237,14 @@ static bool space(char c) {
 
 // As in launch.rs, env resolves its single command to the first executable,
 // including a shim. Do not recursively interpret another script.
-static bool script_loops(const char *path) {
+static bool script_loops(const struct ctx *ctx, const char *path) {
     char buf[257];
     int fd = open_read(path, O_NONBLOCK);
-    if (fd < 0) fallback();
+    if (fd < 0) fallback(ctx);
     size_t n = 0;
     while (n < 256) {
         long got = call(SYS_read, fd, (long)(buf + n), 256 - n, 0, 0);
-        if (got < 0) fallback();
+        if (got < 0) fallback(ctx);
         if (!got) break;
         n += got;
     }
@@ -253,10 +252,10 @@ static bool script_loops(const char *path) {
     if (n < 2 || buf[0] != '#' || buf[1] != '!') return false;
     size_t end = 2;
     while (end < n && buf[end] != '\n') {
-        if (!buf[end]) fallback();
+        if (!buf[end]) fallback(ctx);
         ++end;
     }
-    if (end == 256) fallback();
+    if (end == 256) fallback(ctx);
     while (end > 2 && space(buf[end-1])) --end;
     buf[end] = 0;
     char *interp = buf + 2;
@@ -265,49 +264,50 @@ static bool script_loops(const char *path) {
     while (*arg && !space(*arg)) ++arg;
     if (*arg) *arg++ = 0;
     struct statx st;
-    if (!*interp || metadata(AT_FDCWD, interp, 0, &st)) fallback();
-    if (launcher(&st)) return true;
+    if (!*interp || metadata(AT_FDCWD, interp, 0, &st)) fallback(ctx);
+    if (launcher(ctx, &st)) return true;
     if (!equal(interp, "/usr/bin/env") && !equal(interp, "/bin/env")) return false;
     while (space(*arg)) ++arg;
-    if (!*arg || *arg == '-') fallback();
+    if (!*arg || *arg == '-') fallback(ctx);
     bool slash = false;
     for (char *p = arg; *p; ++p) {
-        if (space(*p) || *p == '=') fallback();
+        if (space(*p) || *p == '=') fallback(ctx);
         if (*p == '/') slash = true;
     }
     if (slash) {
-        if (!executable(arg, &st, true)) fallback();
-        return launcher(&st);
+        if (!executable(ctx, arg, &st, true)) fallback(ctx);
+        return launcher(ctx, &st);
     }
     char file[PATH_MAX];
-    for (const char *dir = search_path(); dir;) {
-        dir = candidate(file, dir, arg);
-        if (executable(file, &st, true)) return launcher(&st);
+    for (const char *dir = search_path(ctx); dir;) {
+        dir = candidate(ctx, file, dir, arg);
+        if (executable(ctx, file, &st, true)) return launcher(ctx, &st);
     }
-    fallback();
+    fallback(ctx);
 }
 
-static const char *resolve_target(const char *name, const char *alias,
+static const char *resolve_target(struct ctx *ctx, const char *name, const char *alias,
                                   const char *configured, char *out) {
     struct statx st;
-    if (metadata(AT_FDCWD, "/proc/self/exe", 0, &st)) fallback();
-    self = identity(&st);
+    if (metadata(AT_FDCWD, "/proc/self/exe", 0, &st)) fallback(ctx);
+    ctx->self = identity(&st);
     // Also exclude the old entry point, e.g. a user-created link to switcher.
     if (switcher_path(out, false) && !metadata(AT_FDCWD, out, 0, &st))
-        control = identity(&st);
+        ctx->control = identity(&st);
     if (configured) {
-        if (*configured != '/' || !executable(configured, &st, false) || script_loops(configured))
-            fallback();
+        if (*configured != '/' || !executable(ctx, configured, &st, false)
+            || script_loops(ctx, configured))
+            fallback(ctx);
         return configured;
     }
-    const char *path = search_path();
+    const char *path = search_path(ctx);
     for (; name; name = alias, alias = NULL) {
         for (const char *dir = path; dir;) {
-            dir = candidate(out, dir, name);
-            if (executable(out, &st, false) && !script_loops(out)) return out;
+            dir = candidate(ctx, out, dir, name);
+            if (executable(ctx, out, &st, false) && !script_loops(ctx, out)) return out;
         }
     }
-    fallback();
+    fallback(ctx);
 }
 
 // Launch cache v1 (switcher-core/launch_cache.rs). The fixed-width loads
@@ -317,54 +317,65 @@ enum { FLAGS = 176, SLOTS = 180, POOL = SLOTS + COUNT * 8, LIMIT = 4096 };
 _Static_assert(POOL == 236, "unexpected v1 provider count");
 _Static_assert(LIMIT <= PATH_MAX, "v1 profile paths must fit the home buffer");
 
+// Both supported targets are little endian. Fixed-size copies permit
+// unaligned loads without violating C alignment or aliasing rules.
+_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "little-endian shim required");
+
 static uint16_t le16(const byte *p) {
-    return p[0] | (uint16_t)p[1] << 8;
+    uint16_t value;
+    __builtin_memcpy(&value, p, sizeof(value));
+    return value;
 }
 
 static uint32_t le32(const byte *p) {
-    return le16(p) | (uint32_t)le16(p + 2) << 16;
+    uint32_t value;
+    __builtin_memcpy(&value, p, sizeof(value));
+    return value;
 }
 
 static uint64_t le64(const byte *p) {
-    return le32(p) | (uint64_t)le32(p + 4) << 32;
+    uint64_t value;
+    __builtin_memcpy(&value, p, sizeof(value));
+    return value;
 }
 
-static int open_file(const char *path, struct statx *st, size_t minimum) {
+static int open_file(const struct ctx *ctx, const char *path, struct statx *st, size_t minimum) {
     int fd = open_read(path, O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0 || metadata(fd, "", AT_EMPTY_PATH, st)
-        || !S_ISREG(st->stx_mode) || st->stx_size < minimum) fallback();
+        || !S_ISREG(st->stx_mode) || st->stx_size < minimum) fallback(ctx);
     return fd;
 }
 
-static void read_exact(int fd, byte *bytes, size_t size) {
+static void read_exact(const struct ctx *ctx, int fd, byte *bytes, size_t size) {
     while (size) {
         long n = call(SYS_read, fd, (long)bytes, size, 0, 0);
-        if (n <= 0) fallback();
+        if (n <= 0) fallback(ctx);
         bytes += n;
         size -= n;
     }
     close_fd(fd);
 }
 
-static size_t read_cache(const char *path, uint32_t owner, byte *cache) {
+static size_t read_cache(const struct ctx *ctx, const char *path, uint32_t owner, byte *cache) {
     struct statx st;
-    int fd = open_file(path, &st, POOL);
+    int fd = open_file(ctx, path, &st, POOL);
     size_t size = st.stx_size;
-    if (st.stx_uid != owner || (st.stx_mode & 0022) || size > LIMIT) fallback();
-    read_exact(fd, cache, size);
+    if (st.stx_uid != owner || (st.stx_mode & 0022) || size > LIMIT) fallback(ctx);
+    read_exact(ctx, fd, cache, size);
     uint32_t hash = 0x811c9dc5;
     for (size_t i = 16; i < size; ++i) hash = (hash ^ cache[i]) * 0x01000193u;
     if (!same_bytes(cache, "SWLNCH01", 8) || le32(cache + 8) != size
         || le32(cache + 12) != hash || cache[FLAGS] > 1 || cache[177] > 1
-        || cache[178] > 1 || cache[179]) fallback();
+        || cache[178] > 1 || cache[179]) fallback(ctx);
     return size;
 }
 
-static void check_stamp(char *db, size_t len, uint32_t owner, const byte *cache) {
+static void check_stamp(const struct ctx *ctx, char *db, size_t len,
+                        uint32_t owner, const byte *cache) {
     struct statx st;
     byte hdr[100];
-    int fd = open_file(db, &st, sizeof(hdr));
-    read_exact(fd, hdr, sizeof(hdr));
+    int fd = open_file(ctx, db, &st, sizeof(hdr));
+    read_exact(ctx, fd, hdr, sizeof(hdr));
     if (st.stx_uid != owner || device(&st) != le64(cache + 16)
         || st.stx_ino != le64(cache + 24) || st.stx_size != le64(cache + 32)
         || (uint64_t)st.stx_mtime.tv_sec != le64(cache + 40)
@@ -374,105 +385,105 @@ static void check_stamp(char *db, size_t len, uint32_t owner, const byte *cache)
         || !same_bytes(hdr, "SQLite format 3", 16) || !same_bytes(hdr + 60, "\0\0\0\1", 4)
         || !same_bytes(cache + 72, hdr + 24, 8) || !same_bytes(cache + 80, hdr + 40, 4)
         || !same_bytes(cache + 84, hdr + 60, 4) || !same_bytes(cache + 88, hdr + 92, 4)
-        || le64(cache + 92)) fallback();
+        || le64(cache + 92)) fallback(ctx);
 
     uint32_t mode = le32(cache + 100);
-    append(db, len, "-shm");
+    append(ctx, db, len, "-shm");
     if (mode == 0) {
         for (size_t i = 104; i < FLAGS; ++i)
-            if (cache[i]) fallback();
-        if (metadata(AT_FDCWD, db, AT_SYMLINK_NOFOLLOW, &st) != -ENOENT) fallback();
-        append(db, len, "-wal");
+            if (cache[i]) fallback(ctx);
+        if (metadata(AT_FDCWD, db, AT_SYMLINK_NOFOLLOW, &st) != -ENOENT) fallback(ctx);
+        append(ctx, db, len, "-wal");
         long rc = metadata(AT_FDCWD, db, AT_SYMLINK_NOFOLLOW, &st);
-        if (rc != -ENOENT && (rc || !S_ISREG(st.stx_mode) || st.stx_size)) fallback();
+        if (rc != -ENOENT && (rc || !S_ISREG(st.stx_mode) || st.stx_size)) fallback(ctx);
     } else if (mode == 1) {
         byte shm[96];
-        fd = open_file(db, &st, sizeof(shm));
-        if (st.stx_ino != le64(cache + 120)) fallback();
-        append(db, len, "-wal");
+        fd = open_file(ctx, db, &st, sizeof(shm));
+        if (st.stx_ino != le64(cache + 120)) fallback(ctx);
+        append(ctx, db, len, "-wal");
         if (metadata(AT_FDCWD, db, AT_SYMLINK_NOFOLLOW, &st) || !S_ISREG(st.stx_mode)
-            || st.stx_ino != le64(cache + 104) || st.stx_size != le64(cache + 112)) fallback();
-        read_exact(fd, shm, sizeof(shm));
-        if (!same_bytes(shm, shm + 48, 48) || !same_bytes(shm, cache + 128, 48)) fallback();
+            || st.stx_ino != le64(cache + 104) || st.stx_size != le64(cache + 112)) fallback(ctx);
+        read_exact(ctx, fd, shm, sizeof(shm));
+        if (!same_bytes(shm, shm + 48, 48) || !same_bytes(shm, cache + 128, 48)) fallback(ctx);
     } else {
-        fallback();
+        fallback(ctx);
     }
     db[len] = 0;
 }
 
 // Rust requires UTF-8, no embedded NUL, and a non-blank single component for
 // managed IDs. Defer IDs needing Unicode whitespace classification to Rust.
-static void check_value(const byte *p, size_t len, bool managed) {
+static void check_value(const struct ctx *ctx, const byte *p, size_t len, bool managed) {
     bool visible = false;
     for (size_t i = 0; i < len; ++i) {
         byte b = p[i];
-        if (!b || (managed && b == '/')) fallback();
+        if (!b || (managed && b == '/')) fallback(ctx);
         if (b < 128) {
             if (b != ' ' && (b < 9 || b > 13)) visible = true;
             continue;
         }
-        if (b < 0xc2 || b > 0xf4) fallback();
+        if (b < 0xc2 || b > 0xf4) fallback(ctx);
         size_t extra = b < 0xe0 ? 1 : b < 0xf0 ? 2 : 3;
-        if (i + extra >= len) fallback();
+        if (i + extra >= len) fallback(ctx);
         byte next = p[i+1];
         if ((b == 0xe0 && next < 0xa0) || (b == 0xed && next >= 0xa0)
-            || (b == 0xf0 && next < 0x90) || (b == 0xf4 && next >= 0x90)) fallback();
+            || (b == 0xf0 && next < 0x90) || (b == 0xf4 && next >= 0x90)) fallback(ctx);
         while (extra--)
-            if ((p[++i] & 0xc0) != 0x80) fallback();
+            if ((p[++i] & 0xc0) != 0x80) fallback(ctx);
     }
     if (managed && (!visible || equal((const char *)p, ".") || equal((const char *)p, "..")))
-        fallback();
+        fallback(ctx);
 }
 
-static bool profile(enum provider provider, char *home) {
+static bool profile(const struct ctx *ctx, enum provider provider, char *home) {
     char db[PATH_MAX];
-    const char *path = env("SWITCHER_STATE_DB");
+    const char *path = env(ctx, "SWITCHER_STATE_DB");
     size_t len;
     if (path) {
-        len = append(db, 0, path);
+        len = append(ctx, db, 0, path);
     } else {
-        const char *state = env("XDG_STATE_HOME");
+        const char *state = env(ctx, "XDG_STATE_HOME");
         if (state) {
-            len = append(db, 0, state);
+            len = append(ctx, db, 0, state);
         } else {
-            const char *base = env("HOME");
+            const char *base = env(ctx, "HOME");
             if (!base) return false;
-            len = join(db, append(db, 0, base), ".local/state");
+            len = join(ctx, db, append(ctx, db, 0, base), ".local/state");
         }
-        len = join(db, len, "switcher/state.db");
+        len = join(ctx, db, len, "switcher/state.db");
     }
     struct statx st;
     long rc = metadata(AT_FDCWD, db, AT_SYMLINK_NOFOLLOW, &st);
     if (rc == -ENOENT) return false;
-    if (rc || !S_ISREG(st.stx_mode)) fallback();
+    if (rc || !S_ISREG(st.stx_mode)) fallback(ctx);
 
     byte cache[LIMIT];
-    append(db, len, ".launch");
-    size_t size = read_cache(db, st.stx_uid, cache);
+    append(ctx, db, len, ".launch");
+    size_t size = read_cache(ctx, db, st.stx_uid, cache);
     db[len] = 0;
-    check_stamp(db, len, st.stx_uid, cache);
+    check_stamp(ctx, db, len, st.stx_uid, cache);
     if (cache[176] || (provider == CODEX && !cache[177]) || (provider == AGY && !cache[178]))
         return false;
 
     const byte *slot = cache + SLOTS + 8 * provider;
     size_t off = le16(slot + 2), n = le16(slot + 4);
-    if (slot[1] || le16(slot + 6)) fallback();
+    if (slot[1] || le16(slot + 6)) fallback(ctx);
     if (!slot[0] && !off && !n) return false;
-    if (off < POOL || !n || off + n >= size || cache[off+n]) fallback();
-    check_value(cache + off, n, slot[0] == 2);
+    if (off < POOL || !n || off + n >= size || cache[off+n]) fallback(ctx);
+    check_value(ctx, cache + off, n, slot[0] == 2);
     const char *value = (const char *)cache + off;
     if (slot[0] == 1) {
         copy(home, value, n);
     } else if (slot[0] == 2) {
-        const char *root = env("SWITCHER_PROFILE_ROOT");
-        size_t pos = root ? append(home, 0, root)
-                          : join(home, copy(home, db, parent(db, len)), "profiles");
-        pos = join(home, pos, providers[provider].id);
-        join(home, pos, value);
+        const char *root = env(ctx, "SWITCHER_PROFILE_ROOT");
+        size_t pos = root ? append(ctx, home, 0, root)
+                          : join(ctx, home, copy(home, db, parent(db, len)), "profiles");
+        pos = join(ctx, home, pos, providers[provider].id);
+        join(ctx, home, pos, value);
     } else {
-        fallback();
+        fallback(ctx);
     }
-    if (*home != '/') fallback();
+    if (*home != '/') fallback(ctx);
     return true;
 }
 
@@ -483,11 +494,11 @@ static uint32_t effective_uid(char **env_end) {
     return call(SYS_geteuid, 0, 0, 0, 0, 0);
 }
 
-static void check_home(const char *home, uint32_t uid) {
+static void check_home(const struct ctx *ctx, const char *home, uint32_t uid) {
     int fd = open_read(home, O_DIRECTORY | O_NOFOLLOW);
     struct statx st;
     if (fd < 0 || metadata(fd, "", AT_EMPTY_PATH, &st) || !S_ISDIR(st.stx_mode)
-        || (st.stx_mode & 0522) != 0500 || st.stx_uid != uid) fallback();
+        || (st.stx_mode & 0522) != 0500 || st.stx_uid != uid) fallback(ctx);
 
     char proc[32], canon[PATH_MAX];
     size_t n = copy(proc, "/proc/self/fd/", sizeof("/proc/self/fd/") - 1);
@@ -498,7 +509,7 @@ static void check_home(const char *home, uint32_t uid) {
         divisor /= 10;
     } while (divisor);
     proc[n] = 0;
-    if (read_link(proc, canon) < 0 || !equal(canon, home)) fallback();
+    if (read_link(proc, canon) < 0 || !equal(canon, home)) fallback(ctx);
     close_fd(fd);
 }
 
@@ -508,18 +519,18 @@ static const struct setting xdg[] = {
     {"XDG_STATE_HOME", "state"}, {"XDG_CACHE_HOME", "cache"},
 };
 
-static size_t settings(enum provider p, const char *home, struct setting *set) {
+static size_t settings(const struct ctx *ctx, enum provider p, const char *home, struct setting *set) {
     const char *key = providers[p].home_key;
     if (p == CODEX || p == CLAUDE) {
-        const char *caller = env(key);
-        if (caller && !equal(caller, home)) fallback();
+        const char *caller = env(ctx, key);
+        if (caller && !equal(caller, home)) fallback(ctx);
         if (p == CLAUDE) {
-            const char *secure = env("CLAUDE_SECURESTORAGE_CONFIG_DIR");
-            if (secure && !equal(secure, home)) fallback();
+            const char *secure = env(ctx, "CLAUDE_SECURESTORAGE_CONFIG_DIR");
+            if (secure && !equal(secure, home)) fallback(ctx);
         }
     }
     if (p == AGY) {
-        for (char **arg = argv + 1; *arg && !equal(*arg, "--"); ++arg)
+        for (char **arg = ctx->argv + 1; *arg && !equal(*arg, "--"); ++arg)
             if (after_key(*arg, "--gemini-dir") || after_key(*arg, "--app-data-dir"))
                 return 0;
     }
@@ -531,34 +542,36 @@ static size_t settings(enum provider p, const char *home, struct setting *set) {
     return n;
 }
 
-static size_t format_setting(char *out, enum provider p, const char *home, struct setting set) {
+static size_t format_setting(const struct ctx *ctx, char *out, enum provider p,
+                             const char *home, struct setting set) {
     static const char native[] = "/.local/share/opencode";
-    size_t pos = append(out, append(out, 0, set.key), "=");
+    size_t pos = append(ctx, out, append(ctx, out, 0, set.key), "=");
     size_t n = length(home);
     if (p == OPENCODE && equal(set.key, "XDG_DATA_HOME") && n >= sizeof(native) - 1
         && equal(home + n - (sizeof(native) - 1), native)) {
         size_t dir = parent(home, n) - 1;
-        if (pos + dir >= PATH_MAX) fallback();
+        if (pos + dir >= PATH_MAX) fallback(ctx);
         return pos + copy(out + pos, home, dir);
     }
-    pos = append(out, pos, home);
-    return set.child ? join(out, pos, set.child) : pos;
+    pos = append(ctx, out, pos, home);
+    return set.child ? join(ctx, out, pos, set.child) : pos;
 }
 
 static bool remove_entry(const char *entry, enum provider p, const struct setting *set, size_t count) {
     if (after_key(entry, "SWITCHER_SHIM_TARGET")) return true;
     if (!count) return false;
-    for (const char *const *key = providers[p].strip; *key; ++key)
-        if (after_key(entry, *key)) return true;
+    for (const char *key = providers[p].strip; *key; key += length(key) + 1)
+        if (after_key(entry, key)) return true;
     for (size_t i = 0; i < count; ++i)
         if (after_key(entry, set[i].key)) return true;
     return false;
 }
 
 _Noreturn void shim_start(uintptr_t *stack) {
-    argv = (char **)(stack + 1);
-    orig_envp = argv + stack[0] + 1;
-    if (!argv[0]) fallback();
+    char **argv = (char **)(stack + 1);
+    char **orig_envp = argv + stack[0] + 1;
+    struct ctx ctx = {.argv = argv, .orig_envp = orig_envp};
+    if (!argv[0]) fallback(&ctx);
     const char *name = argv[0] + parent(argv[0], length(argv[0]));
     enum provider p = CLAUDE;
     const char *alias = NULL;
@@ -567,27 +580,27 @@ _Noreturn void shim_start(uintptr_t *stack) {
         alias = providers[AGY].id;
     } else {
         while (p < COUNT && !equal(name, providers[p].id)) ++p;
-        if (p == COUNT) fallback();
+        if (p == COUNT) fallback(&ctx);
         if (p == AGY) alias = "agy";
     }
 
     char file[PATH_MAX], home[PATH_MAX];
-    const char *configured = env("SWITCHER_SHIM_TARGET");
-    const char *target = resolve_target(name, alias, configured, file);
-    bool managed = profile(p, home);
+    const char *configured = env(&ctx, "SWITCHER_SHIM_TARGET");
+    const char *target = resolve_target(&ctx, name, alias, configured, file);
+    bool managed = profile(&ctx, p, home);
     if (!managed && !configured) {
         execute(target, argv, orig_envp);
-        fallback();
+        fallback(&ctx);
     }
 
     size_t envc = 0;
     while (orig_envp[envc])
-        if (++envc > 4096) fallback(); // Bound stack use for unusual environments.
+        if (++envc > 4096) fallback(&ctx); // Bound stack use for unusual environments.
     struct setting set[5];
     size_t count = 0;
     if (managed) {
-        check_home(home, effective_uid(orig_envp + envc));
-        count = settings(p, home, set);
+        check_home(&ctx, home, effective_uid(orig_envp + envc));
+        count = settings(&ctx, p, home, set);
     }
     char *new_envp[envc + count + 1];
     // Pack the assignments together so short profile paths touch one page.
@@ -598,9 +611,9 @@ _Noreturn void shim_start(uintptr_t *stack) {
         if (!remove_entry(orig_envp[i], p, set, count)) new_envp[n++] = orig_envp[i];
     for (size_t i = 0; i < count; ++i) {
         new_envp[n++] = next;
-        next += format_setting(next, p, home, set[i]) + 1;
+        next += format_setting(&ctx, next, p, home, set[i]) + 1;
     }
     new_envp[n] = NULL;
     execute(target, argv, new_envp);
-    fallback();
+    fallback(&ctx);
 }

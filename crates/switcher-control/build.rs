@@ -7,7 +7,7 @@ fn main() {
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("switcher-shim");
     let status = Command::new(env::var("CC").unwrap_or_else(|_| "cc".into()))
         .args([
-            "-Os",
+            "-Oz",
             "-std=c11",
             "-ffreestanding",
             "-nostdlib",
@@ -23,6 +23,8 @@ fn main() {
             "-Wl,--gc-sections",
             "-Wl,--build-id=none",
             "-Wl,-z,max-page-size=4096",
+            // Keep the ELF headers, code and constants in one page-aligned RX mapping.
+            "-Wl,-z,noseparate-code",
             "-s",
             "shim/switcher_shim.c",
             "-o",
