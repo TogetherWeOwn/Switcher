@@ -2,10 +2,16 @@
 <form id="enrollment" method="post" autocomplete="off">
   <label>Provider<select id="provider" required></select></label>
   <label>Email (optional)<input class="address" id="email" type="email" placeholder="name@example.invalid"></label>
-  <label>Method<select id="method"><option value="login">Sign in</option><option value="key">Add key</option><option value="import">Import local account</option></select></label>
+  <label>Method<select id="method">
+    <option value="login">Sign in</option><option value="key">Add key</option><option value="import">Import local account</option>
+  </select></label>
   <label hidden>Existing profile directory<input id="profile" placeholder="Absolute path" disabled required></label>
   <label hidden>Native account ID<input id="native-id" placeholder="Required for Codex quota checks" disabled></label>
   <label hidden>OpenCode Go key or test key<input id="key" type="password" autocomplete="off" disabled required></label>
   <button class="primary" id="begin">Start login</button>
 </form>
-<section id="pending" hidden><h3>Login pending</h3><p id="login-provider"></p><div class="actions"><button id="cancel-login">Cancel login</button><button id="finish" class="primary">Finish login</button></div></section>
+<section id="pending" hidden>
+  <h3>Login pending</h3>
+  <p id="login-provider"></p>
+  <div class="actions"><button id="cancel-login">Cancel login</button><button id="finish" class="primary">Finish login</button></div>
+</section>

@@ -1,13 +1,19 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Phone · Switcher</title>
-  <link rel="stylesheet" href="/assets/themes.css"><link rel="stylesheet" href="/assets/app.css">
+  <link rel="stylesheet" href="/assets/themes.css">
+  <link rel="stylesheet" href="/assets/app.css">
   <script type="module" src="/assets/phone.js"></script>
 </head>
 <body class="phone">
-<header><span class="brand">Switcher</span><span id="connection" role="status">Unpaired</span><button id="refresh" aria-label="Refresh" title="Refresh" hidden></button></header>
+<header>
+  <span class="brand">Switcher</span>
+  <span id="connection" role="status">Unpaired</span>
+  <button id="refresh" aria-label="Refresh" title="Refresh" hidden></button>
+</header>
 <main>
   <p id="banner" role="status" hidden></p>
   <section id="pair" class="card">
@@ -18,7 +24,11 @@
       <button class="primary">Connect</button>
     </form>
     <button id="request-access">Request access</button>
-    <div id="waiting" hidden><p>Ask the host to approve this device ID</p><strong id="device-id"></strong><button id="check-access">Check approval</button></div>
+    <div id="waiting" hidden>
+      <p>Ask the host to approve this device ID</p>
+      <strong id="device-id"></strong>
+      <button id="check-access">Check approval</button>
+    </div>
   </section>
   <div id="views" hidden>
     <nav role="tablist" aria-label="Phone">
@@ -27,23 +37,39 @@
       <button role="tab" id="tab-limits" aria-selected="false" aria-controls="limits" tabindex="-1">Limits</button>
       <button role="tab" id="tab-load" aria-selected="false" aria-controls="load" tabindex="-1">Load</button>
     </nav>
-    <section id="accounts" role="tabpanel" aria-labelledby="tab-accounts" tabindex="0"><div class="heading"><h1>Accounts</h1><button id="refresh-all">Refresh all</button></div><div id="cards" class="grid"></div></section>
-    <section id="usage" role="tabpanel" aria-labelledby="tab-usage" tabindex="0" hidden><div class="heading"><h1>Usage</h1><button id="refresh-tokens">Refresh logs</button></div><div id="ledger" class="grid"></div></section>
-    <section id="limits" role="tabpanel" aria-labelledby="tab-limits" tabindex="0" hidden><div class="heading"><h1>Limits</h1></div><div id="forecast" class="grid"></div></section>
-    <section id="load" role="tabpanel" aria-labelledby="tab-load" tabindex="0" hidden><div class="heading"><h1>Load</h1></div><div id="machines" class="grid"></div><details class="card" id="apps"><summary>Per-app load</summary><div id="programs"></div></details></section>
+    <section id="accounts" role="tabpanel" aria-labelledby="tab-accounts" tabindex="0">
+      <div class="heading"><h1>Accounts</h1><button id="refresh-all">Refresh all</button></div>
+      <div id="cards" class="grid"></div>
+    </section>
+    <section id="usage" role="tabpanel" aria-labelledby="tab-usage" tabindex="0" hidden>
+      <div class="heading"><h1>Usage</h1><button id="refresh-tokens">Refresh logs</button></div>
+      <div id="ledger" class="grid"></div>
+    </section>
+    <section id="limits" role="tabpanel" aria-labelledby="tab-limits" tabindex="0" hidden>
+      <div class="heading"><h1>Limits</h1></div>
+      <div id="forecast" class="grid"></div>
+    </section>
+    <section id="load" role="tabpanel" aria-labelledby="tab-load" tabindex="0" hidden>
+      <div class="heading"><h1>Load</h1></div>
+      <div id="machines" class="grid"></div>
+      <details class="card" id="apps"><summary>Per-app load</summary><div id="programs"></div></details>
+    </section>
   </div>
   <button id="forget" hidden>Forget this device token</button>
 </main>
 <dialog id="policy" aria-labelledby="policy-title">
   <form id="edit">
-    <h2 id="policy-title">Reserve &amp; end date</h2><p class="address"></p>
+    <h2 id="policy-title">Reserve &amp; end date</h2>
+    <p class="address"></p>
     <label>Reserve (%)<input type="number" inputmode="numeric" id="reserve" min="0" max="95" required></label>
     <label>End date<input type="date" id="end-date"></label>
     <div class="actions"><button type="button" data-close>Cancel</button><button class="primary">Save</button></div>
   </form>
 </dialog>
 <dialog id="confirm" aria-labelledby="question">
-  <h2 id="question">Use a banked reset?</h2><p class="address"></p><p id="consequence"></p>
+  <h2 id="question">Use a banked reset?</h2>
+  <p class="address"></p>
+  <p id="consequence"></p>
   <div class="actions"><button data-close autofocus>Cancel</button><button id="proceed" class="danger">Use reset</button></div>
 </dialog>
 </body>
