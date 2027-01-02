@@ -7,8 +7,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use switcher_domain::{AccountId, Percent, Provider, Timestamp, UsageWindow, WindowKind};
-use switcher_state::sqlite::{Connection, Row};
+use switcher_core::sqlite::{Connection, Row};
+use switcher_core::{AccountId, Percent, Provider, Timestamp, UsageWindow, WindowKind};
 
 const DAY: i64 = 86_400;
 const MAX_LINE: usize = 8 * 1024 * 1024;
@@ -317,7 +317,7 @@ impl Archive {
             match (app, ver) {
                 (APPLICATION_ID, 1) => return Ok(()),
                 (0, 0) => (),
-                _ => return Err(switcher_state::StateError::Invalid("unsupported schema")),
+                _ => return Err(switcher_core::StateError::Invalid("unsupported schema")),
             }
             for sql in SCHEMA.split(';').filter(|s| !s.trim().is_empty()) {
                 db.query(sql, &[])?;
@@ -540,7 +540,7 @@ impl Archive {
                 }
                 Err(e) => {
                     err = Some(e);
-                    Err(switcher_state::StateError::Invalid("import failed"))
+                    Err(switcher_core::StateError::Invalid("import failed"))
                 }
             }
         });
@@ -780,7 +780,7 @@ impl Archive {
                         used_percent: row
                             .optional(1, |r, i| {
                                 let n: u8 = r.number(i)?;
-                                Percent::new(n).map_err(switcher_state::StateError::Invalid)
+                                Percent::new(n).map_err(switcher_core::StateError::Invalid)
                             })
                             .map_err(map_err)?,
                         resets_at: row

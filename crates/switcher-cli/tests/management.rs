@@ -8,8 +8,8 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 mod common;
 use common::{Instance, BIN};
-use switcher_domain::Provider;
-use switcher_state::SnapshotReader;
+use switcher_core::Provider;
+use switcher_core::SnapshotReader;
 
 #[test]
 fn cli_to_sqlite_to_stopped_service_shim() {

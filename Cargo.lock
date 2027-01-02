@@ -316,17 +316,9 @@ dependencies = [
  "ed25519-dalek",
  "serde_json",
  "sha2",
- "switcher-contract",
  "switcher-control",
- "switcher-domain",
- "switcher-harness-antigravity",
- "switcher-launch",
- "switcher-state",
+ "switcher-core",
 ]
-
-[[package]]
-name = "switcher-contract"
-version = "0.1.0"
 
 [[package]]
 name = "switcher-control"
@@ -337,76 +329,15 @@ dependencies = [
  "libc",
  "serde_json",
  "sha2",
- "switcher-domain",
- "switcher-harness-antigravity",
- "switcher-harness-claude",
- "switcher-harness-codex",
- "switcher-harness-providers",
- "switcher-launch",
- "switcher-state",
+ "switcher-core",
  "switcher-web",
 ]
 
 [[package]]
-name = "switcher-domain"
-version = "0.1.0"
-
-[[package]]
-name = "switcher-harness-antigravity"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "switcher-contract",
- "switcher-domain",
- "switcher-launch",
-]
-
-[[package]]
-name = "switcher-harness-claude"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "switcher-contract",
- "switcher-domain",
- "switcher-launch",
- "switcher-state",
-]
-
-[[package]]
-name = "switcher-harness-codex"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "switcher-contract",
- "switcher-domain",
- "switcher-launch",
- "switcher-state",
-]
-
-[[package]]
-name = "switcher-harness-providers"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "switcher-contract",
- "switcher-domain",
- "switcher-launch",
- "switcher-state",
-]
-
-[[package]]
-name = "switcher-launch"
-version = "0.1.0"
-dependencies = [
- "switcher-contract",
-]
-
-[[package]]
-name = "switcher-state"
+name = "switcher-core"
 version = "0.1.0"
 dependencies = [
  "libsqlite3-sys",
- "switcher-domain",
 ]
 
 [[package]]
@@ -415,7 +346,7 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "switcher-control",
- "switcher-state",
+ "switcher-core",
 ]
 
 [[package]]

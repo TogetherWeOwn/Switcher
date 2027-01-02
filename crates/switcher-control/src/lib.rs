@@ -1,5 +1,7 @@
 //! Single-writer local management. No provider transports or credentials.
 mod accounts;
+mod adapters;
+mod codex;
 mod desktop;
 mod enrollment;
 mod harness;
@@ -12,6 +14,7 @@ mod skill;
 mod telemetry;
 mod usage;
 use accounts::now;
+pub use adapters::antigravity_statusline;
 pub use harness::launch_env;
 pub use lifecycle::InstallPlan;
 use std::path::PathBuf;
@@ -19,8 +22,8 @@ use std::path::PathBuf;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use switcher_domain::*;
-use switcher_state::{StateError, StateStore, BOOLEAN_SETTINGS};
+use switcher_core::*;
+use switcher_core::{StateError, StateStore, BOOLEAN_SETTINGS};
 
 pub use http::{component, request, serve, LocalToken};
 

@@ -8,7 +8,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use switcher_control::Service;
 use switcher_control::{serve, LocalToken};
-use switcher_state::{StateStore, BOOLEAN_SETTINGS};
+use switcher_core::{StateStore, BOOLEAN_SETTINGS};
 
 struct Server {
     addr: SocketAddr,
