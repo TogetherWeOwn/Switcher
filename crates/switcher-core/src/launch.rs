@@ -1,7 +1,7 @@
 use crate::Provider;
 use std::collections::BTreeMap;
 use std::env;
-use std::ffi::{c_char, c_int, CString, OsStr, OsString};
+use std::ffi::{c_char, c_int, CStr, CString, OsStr, OsString};
 use std::fs::{self, Metadata, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
@@ -110,9 +110,17 @@ fn search(
     let (mut self_ref, mut unusable) = (None, None);
     for basename in std::iter::once(name).chain(alias) {
         for dir in search_path(path) {
-            let Ok(candidate) = path::absolute(dir.join(basename)) else {
-                continue;
-            };
+            let bytes = dir.as_os_str().as_bytes();
+            let clean = dir.is_absolute()
+                && (bytes == b"/" || !bytes.ends_with(b"/"))
+                && !bytes.windows(2).any(|pair| matches!(pair, b"/." | b"//"));
+            let mut candidate = dir.join(basename);
+            if !clean {
+                let Ok(absolute) = path::absolute(candidate) else {
+                    continue;
+                };
+                candidate = absolute;
+            }
             match validate(launcher, candidate, path) {
                 Ok(target) => return Ok(target),
                 Err(err @ TargetError::SelfReference(_)) => {
@@ -167,8 +175,17 @@ fn search_path(path: Option<&OsStr>) -> env::SplitPaths<'_> {
 }
 
 fn check_executable(path: &Path) -> io::Result<()> {
-    let name = CString::new(path.as_os_str().as_bytes())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let bytes = path.as_os_str().as_bytes();
+    let mut buf = [0u8; 512];
+    let owned;
+    let name = if bytes.len() < buf.len() {
+        buf[..bytes.len()].copy_from_slice(bytes);
+        CStr::from_bytes_with_nul(&buf[..=bytes.len()])
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+    } else {
+        owned = CString::new(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        owned.as_c_str()
+    };
     // SAFETY: name is a live NUL-terminated path; AT_FDCWD=-100, X_OK=1, AT_EACCESS=0x200.
     if unsafe { faccessat(-100, name.as_ptr(), 1, 0x200) } == 0 {
         Ok(())
@@ -182,16 +199,25 @@ fn script_interpreter(
     search: Option<&OsStr>,
     launcher: (u64, u64),
 ) -> Option<(u64, u64)> {
-    let mut prefix = Vec::new();
-    OpenOptions::new()
+    let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(0o4000)
         .open(path)
-        .ok()?
-        .take(256)
-        .read_to_end(&mut prefix)
         .ok()?;
-    let line = prefix.strip_prefix(b"#!")?.split(|&b| b == b'\n').next()?;
+    let mut buf = [0u8; 256];
+    let mut len = 0;
+    while len < buf.len() {
+        match file.read(&mut buf[len..]) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    if len < 2 || &buf[..2] != b"#!" {
+        return None;
+    }
+    let line = buf[2..len].split(|&b| b == b'\n').next()?;
     let space = |b: &u8| matches!(b, b' ' | b'\t');
     let line = &line[line.iter().position(|b| !space(b))?..];
     let end = line.iter().position(space).unwrap_or(line.len());
