@@ -2,6 +2,7 @@ mod accounts;
 mod management;
 use crate::domain::*;
 use crate::fs_util::{FileLock, O_NOFOLLOW};
+use crate::launch_cache::{self, CachedLaunch, LaunchPayload, StampFiles};
 use crate::policy::*;
 use crate::sqlite::{self, Connection};
 use std::collections::BTreeMap;
@@ -124,9 +125,38 @@ fn bump(db: &Connection, p: Provider) -> Result<()> {
     Ok(())
 }
 
+struct Writer {
+    // Drop the SQLite connection before releasing the stamp descriptors.
+    db: Connection,
+    stamp_files: StampFiles,
+}
+
+impl Writer {
+    fn checkpoint_launch_payload(&mut self, path: &Path) -> Option<LaunchPayload> {
+        // The cache is optional. Never wait for readers during shutdown.
+        self.db.query("PRAGMA busy_timeout=0", &[]).ok()?;
+        let row = self.db.one("PRAGMA wal_checkpoint(TRUNCATE)", &[]).ok()?;
+        let busy = row.number::<u32>(0).ok()?;
+        let log = row.number::<u32>(1).ok()?;
+        let checkpointed = row.number::<u32>(2).ok()?;
+        if busy != 0 || log != checkpointed {
+            return None;
+        }
+
+        // Exclude external SQLite writers while pairing the selection and stamp.
+        // A commit since TRUNCATE must also leave the WAL empty to qualify.
+        self.db
+            .transaction(true, |db| {
+                Ok(launch_payload(db)
+                    .and_then(|payload| payload.before_close(path, &self.stamp_files)))
+            })
+            .ok()?
+    }
+}
+
 pub struct StateStore {
     path: std::path::PathBuf,
-    db: Connection,
+    writer: Option<Writer>,
     _writer_lock: FileLock,
 }
 
@@ -146,26 +176,66 @@ impl StateStore {
                     std::fs::TryLockError::Error(e) => StateError::Io(e),
                 }
             })?;
-        OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
             .custom_flags(O_NOFOLLOW)
-            .open(path)?
-            .set_permissions(Permissions::from_mode(0o600))?;
+            .open(path)?;
+        file.set_permissions(Permissions::from_mode(0o600))?;
         let mut db = Connection::open(path, false)?;
         if db.one("PRAGMA journal_mode=WAL", &[])?.required(0)? != "wal" {
             return Err(StateError::Invalid("WAL unavailable"));
         }
         db.query("PRAGMA foreign_keys=ON", &[])?;
         db.transaction(true, migrate)?;
-        Ok(Self {
-            db,
+        // A newly migrated user_version may still be visible only in the WAL.
+        let _ = db.query("PRAGMA wal_checkpoint(PASSIVE)", &[]);
+        let store = Self {
+            writer: Some(Writer {
+                db,
+                stamp_files: StampFiles::writer(file, path),
+            }),
             path: path.into(),
             _writer_lock: lock,
+        };
+        store.refresh_launch_cache();
+        Ok(store)
+    }
+
+    fn db(&self) -> &Connection {
+        &self
+            .writer
+            .as_ref()
+            .expect("writer is present until drop")
+            .db
+    }
+
+    fn db_mut(&mut self) -> &mut Connection {
+        &mut self
+            .writer
+            .as_mut()
+            .expect("writer is present until drop")
+            .db
+    }
+
+    fn refresh_launch_cache(&self) {
+        let writer = self.writer.as_ref().expect("writer is present until drop");
+        if LaunchPayload::refresh(&self.path, &writer.stamp_files, || {
+            launch_payload(&writer.db)
         })
+        .is_none()
+        {
+            launch_cache::invalidate(&self.path);
+        }
+    }
+
+    fn write<T>(&mut self, action: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let result = self.db_mut().transaction(true, action)?;
+        self.refresh_launch_cache();
+        Ok(result)
     }
 
     pub fn path(&self) -> &Path {
@@ -173,7 +243,7 @@ impl StateStore {
     }
     pub fn binding(&self, id: &AccountId) -> Result<Option<String>> {
         Ok(self
-            .db
+            .db()
             .one(
                 "SELECT binding_ref FROM accounts WHERE account_id=?",
                 &[val(id.as_str())],
@@ -183,7 +253,7 @@ impl StateStore {
     }
 
     pub fn get_settings(&self) -> Result<BTreeMap<String, String>> {
-        settings(&self.db)
+        settings(self.db())
     }
 
     pub fn set_setting(&mut self, key: &str, value: impl ToString) -> Result<()> {
@@ -191,7 +261,7 @@ impl StateStore {
     }
 
     pub fn load_provider_state(&mut self, p: Provider) -> Result<ProviderPolicyState> {
-        self.db.transaction(false, |db| accounts::load(db, p))
+        self.db_mut().transaction(false, |db| accounts::load(db, p))
     }
 
     pub fn remove_account(
@@ -220,7 +290,7 @@ impl StateStore {
         now: Timestamp,
         ends: &LocalDayEnds,
     ) -> Result<()> {
-        self.db.transaction(true, |db| {
+        self.write(|db| {
             let row = db.one(
                 "SELECT provider,inactive FROM accounts WHERE account_id=?",
                 &[val(id.as_str())],
@@ -274,7 +344,7 @@ impl StateStore {
             SelectionIntent::Manual { hold_until } => (true, hold_until),
             SelectionIntent::Automatic => (false, None),
         };
-        self.db.transaction(true, |db| {
+        self.write(|db| {
             let current = check_revision(db, p, expected)?;
             if current.active.as_ref() == Some(next)
                 && current.hand_picked.is_some() == hand_pick
@@ -293,7 +363,7 @@ impl StateStore {
         next: &AccountId,
         cooldown_until: Timestamp,
     ) -> Result<Revision> {
-        self.db.transaction(true, |db| {
+        self.write(|db| {
             let previous = check_revision(db, p, expected)?.active;
             let revision = select(db, p, expected, next, false, None)?;
             if let Some(from) = previous.filter(|from| from != next) {
@@ -304,6 +374,22 @@ impl StateStore {
             }
             Ok(revision)
         })
+    }
+}
+
+impl Drop for StateStore {
+    fn drop(&mut self) {
+        let payload = self
+            .writer
+            .as_mut()
+            .and_then(|writer| writer.checkpoint_launch_payload(&self.path));
+        drop(self.writer.take());
+        if payload
+            .and_then(|payload| payload.after_close(&self.path))
+            .is_none()
+        {
+            launch_cache::invalidate(&self.path);
+        }
     }
 }
 
@@ -384,6 +470,10 @@ fn snapshot(db: &Connection, p: Provider) -> Result<SelectionSnapshot> {
         WHERE p.provider=?",
         &[val(p.as_str())],
     )?;
+    selection_from_row(&row, p)
+}
+
+fn selection_from_row(row: &sqlite::Row, p: Provider) -> Result<SelectionSnapshot> {
     if row.text(0).is_some() && row.text(3).is_none() {
         return Err(StateError::Invalid("missing selection binding"));
     }
@@ -398,13 +488,46 @@ fn snapshot(db: &Connection, p: Provider) -> Result<SelectionSnapshot> {
     })
 }
 
-/// Consistent single-transaction launch view for the transparent shim.
+/// Consistent launch view for the transparent shim.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaunchSnapshot {
     pub handed_back: bool,
     pub codex_managed: bool,
     pub agy_mode: AntigravityMode,
     pub selection: SelectionSnapshot,
+}
+
+const LAUNCH_QUERY: &str = "SELECT p.active_account_id,p.hand_picked_account_id,p.revision,
+            a.binding_ref,a.native_account_id,a.manual_hold_until,
+            (SELECT value FROM settings WHERE key='handed_back'),
+            (SELECT value FROM settings WHERE key='codex.managed'),
+            (SELECT value FROM settings WHERE key='agy.mode'), p.provider
+            FROM providers p LEFT JOIN accounts a
+            ON p.provider=a.provider AND p.active_account_id=a.account_id";
+
+fn launch_flags(row: &sqlite::Row) -> (bool, bool, AntigravityMode) {
+    (
+        row.text(6) == Some("true"),
+        row.text(7) != Some("false"),
+        AntigravityMode::from_setting(row.text(8)),
+    )
+}
+
+fn launch_payload(db: &Connection) -> Option<LaunchPayload> {
+    let rows = db.query(LAUNCH_QUERY, &[]).ok()?;
+    let (handed_back, codex_managed, agy_mode) = launch_flags(rows.first()?);
+    let slots = Provider::ALL.map(|p| {
+        let row = rows.iter().find(|r| r.text(9) == Some(p.as_str()))?;
+        let selection = selection_from_row(row, p).ok()?;
+        match selection.active {
+            None => Some(CachedLaunch::Passthrough),
+            Some(id) => CachedLaunch::from_binding(p, &id, selection.binding_ref.as_deref()?),
+        }
+    });
+    LaunchPayload::new(
+        [handed_back, codex_managed, agy_mode.allows_multi_switch()],
+        slots,
+    )
 }
 
 pub struct SnapshotReader(Connection);
@@ -430,17 +553,18 @@ impl SnapshotReader {
         self.0.transaction(false, |db| snapshot(db, p))
     }
 
-    /// Read routing flags and the committed provider selection in one SQLite snapshot transaction.
+    /// One SQLite statement keeps routing flags and the selection in the same snapshot.
     pub fn read_launch_snapshot(&mut self, p: Provider) -> Result<LaunchSnapshot> {
-        self.0.transaction(false, |db| {
-            let flags = settings(db)?;
-            let selection = snapshot(db, p)?;
-            Ok(LaunchSnapshot {
-                handed_back: flags.get("handed_back").is_some_and(|s| s == "true"),
-                codex_managed: flags.get("codex.managed").map(String::as_str) != Some("false"),
-                agy_mode: AntigravityMode::from_setting(flags.get("agy.mode").map(String::as_str)),
-                selection,
-            })
+        let row = self.0.one(
+            &format!("{LAUNCH_QUERY} WHERE p.provider=?"),
+            &[val(p.as_str())],
+        )?;
+        let (handed_back, codex_managed, agy_mode) = launch_flags(&row);
+        Ok(LaunchSnapshot {
+            handed_back,
+            codex_managed,
+            agy_mode,
+            selection: selection_from_row(&row, p)?,
         })
     }
 }

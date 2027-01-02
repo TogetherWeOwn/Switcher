@@ -136,7 +136,7 @@ pub const O_NOFOLLOW: i32 = 0o400000;""",
         ("--test", "bug_properties"),
         "prop_bug08_resolve_target_shebang_alias_and_error_precedence",
         "crates/switcher-core/src/launch.rs",
-        """    if script_interpreter(&path, search, launcher) == Some(launcher) {
+        """    if script_interpreter(&path, search, launcher).is_some_and(|file| launcher.contains(file)) {
         return Err(TargetError::SelfReference(path));
     }""",
         "    let _ = (search, launcher);",

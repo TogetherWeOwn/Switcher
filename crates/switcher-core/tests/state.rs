@@ -651,3 +651,219 @@ fn provider_shims_and_account_bindings_parse_independently() {
         .unwrap()
         .is_simulated());
 }
+
+#[test]
+fn launch_cache_tracks_live_wal_fast_switches_and_final_checkpoint() {
+    use launch_cache::{read_launch_cache, CachedLaunch::*};
+
+    let f = Fixture::new();
+    let db = f.path();
+    let cache = db.with_added_extension("launch");
+    let mut store = f.open();
+    assert_eq!(read_launch_cache(&db, P), Some(Passthrough));
+    assert_eq!(
+        cache.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    for (name, binding) in [("a", "profile:/tmp/a"), ("b", "harness:claude:b")] {
+        store
+            .upsert_account(P, &account(name), Some(binding))
+            .unwrap();
+    }
+    let rev = store.load_provider_state(P).unwrap().revision;
+    let rev = store
+        .commit_selection(P, rev, &id("a"), manual(None))
+        .unwrap();
+    let first = fs::read(&cache).unwrap();
+    assert_eq!(&first[..8], b"SWLNCH01");
+    assert_eq!(&first[8..12], &243u32.to_le_bytes());
+    assert_eq!(&first[84..88], &1u32.to_be_bytes());
+    assert_eq!(&first[100..104], &1u32.to_le_bytes());
+    assert_eq!(&first[180..188], &[1, 0, 236, 0, 6, 0, 0, 0]);
+    assert_eq!(&first[236..], b"/tmp/a\0");
+    assert_eq!(read_launch_cache(&db, P), Some(ProfileDir("/tmp/a".into())));
+
+    let rev = store.commit_auto_switch(P, rev, &id("b"), NOW).unwrap();
+    assert_eq!(read_launch_cache(&db, P), Some(ManagedHarness(id("b"))));
+    store
+        .commit_selection(P, rev, &id("a"), manual(None))
+        .unwrap();
+    assert_eq!(read_launch_cache(&db, P), Some(ProfileDir("/tmp/a".into())));
+    let mut current = fs::read(&cache).unwrap();
+    fs::write(&cache, &first).unwrap();
+    assert_eq!(read_launch_cache(&db, P), None);
+
+    current[128..176].copy_from_slice(&first[128..176]);
+    let checksum = current[16..].iter().fold(2166136261u32, |hash, &byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(16777619)
+    });
+    current[12..16].copy_from_slice(&checksum.to_le_bytes());
+    fs::write(&cache, current).unwrap();
+    assert_eq!(read_launch_cache(&db, P), None);
+
+    drop(store);
+    assert_eq!(&fs::read(&cache).unwrap()[100..176], &[0; 76]);
+    assert_eq!(read_launch_cache(&db, P), Some(ProfileDir("/tmp/a".into())));
+}
+
+#[test]
+fn launch_cache_requires_a_clean_checkpoint_on_shutdown() {
+    use launch_cache::{read_launch_cache, CachedLaunch::ProfileDir};
+
+    let f = Fixture::new();
+    let db = f.path();
+    let cache = db.with_added_extension("launch");
+    let mut store = f.open();
+    let rev = store
+        .upsert_account(P, &account("a"), Some("profile:/tmp/a"))
+        .unwrap();
+    store
+        .commit_selection(P, rev, &id("a"), manual(None))
+        .unwrap();
+    drop(store);
+    assert_eq!(read_launch_cache(&db, P), Some(ProfileDir("/tmp/a".into())));
+
+    let mut store = f.open();
+    store.set_setting("handed_back", true).unwrap();
+    // SnapshotReader finishes each read before returning. Hold its underlying
+    // kind of read-only transaction open so TRUNCATE cannot reset the WAL.
+    let mut reader = sqlite::Connection::open(&db, true).unwrap();
+    reader
+        .transaction(false, |db| {
+            let row = db.one("SELECT value FROM settings WHERE key='handed_back'", &[])?;
+            assert_eq!(row.required(0)?, "true");
+            assert!(cache.is_file());
+            drop(store);
+            assert!(!cache.try_exists().unwrap());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read_launch_cache(&db, P), None);
+}
+
+#[test]
+fn launch_cache_rejects_external_commits_and_corrupt_database() {
+    use launch_cache::{
+        read_launch_cache,
+        CachedLaunch::{Passthrough, ProfileDir},
+    };
+
+    let f = Fixture::new();
+    let db = f.path();
+    let mut store = f.open();
+    let rev = store
+        .upsert_account(P, &account("a"), Some("profile:/tmp/a"))
+        .unwrap();
+    store
+        .commit_selection(P, rev, &id("a"), manual(None))
+        .unwrap();
+    assert_eq!(read_launch_cache(&db, P), Some(ProfileDir("/tmp/a".into())));
+    {
+        let other = sqlite::Connection::open(&db, false).unwrap();
+        other
+            .execute("INSERT INTO settings VALUES('handed_back','true')", &[])
+            .unwrap();
+        assert_eq!(read_launch_cache(&db, P), None);
+    }
+    drop(store);
+    // Shutdown reloads the external commit after checkpointing it.
+    assert_eq!(read_launch_cache(&db, P), Some(Passthrough));
+
+    drop(f.open());
+    assert_eq!(read_launch_cache(&db, P), Some(Passthrough));
+    {
+        let other = sqlite::Connection::open(&db, false).unwrap();
+        other
+            .execute("DELETE FROM settings WHERE key='handed_back'", &[])
+            .unwrap();
+    }
+    assert_eq!(read_launch_cache(&db, P), None);
+    drop(f.open());
+    assert_eq!(read_launch_cache(&db, P), Some(ProfileDir("/tmp/a".into())));
+    fs::write(&db, "corrupt").unwrap();
+    assert_eq!(read_launch_cache(&db, P), None);
+}
+
+#[test]
+fn launch_cache_preserves_routing_gates_and_binding_errors() {
+    use launch_cache::{read_launch_cache, CachedLaunch::*};
+    let f = Fixture::new();
+    let db = f.path();
+    let mut store = f.open();
+    for (p, name, binding) in [
+        (P, "a", "local:unverified"),
+        (Provider::Codex, "b", "harness:codex:b"),
+        (Provider::Antigravity, "c", "profile:/tmp/c"),
+        (Provider::Grok, "d", "harness:codex:d"),
+        (Provider::Copilot, "..", "harness:copilot:.."),
+    ] {
+        store
+            .upsert_account(p, &account(name), Some(binding))
+            .unwrap();
+        let rev = store.load_provider_state(p).unwrap().revision;
+        store
+            .commit_selection(p, rev, &id(name), manual(None))
+            .unwrap();
+    }
+    assert_eq!(read_launch_cache(&db, P), None);
+    assert_eq!(read_launch_cache(&db, Provider::Grok), None);
+    assert_eq!(read_launch_cache(&db, Provider::Copilot), None);
+    assert_eq!(
+        read_launch_cache(&db, Provider::Codex),
+        Some(ManagedHarness(id("b")))
+    );
+    assert_eq!(
+        read_launch_cache(&db, Provider::Antigravity),
+        Some(Passthrough)
+    );
+    store
+        .set_settings(&[
+            ("codex.managed", "false".into()),
+            ("agy.mode", "multi".into()),
+        ])
+        .unwrap();
+    assert_eq!(read_launch_cache(&db, Provider::Codex), Some(Passthrough));
+    assert_eq!(
+        read_launch_cache(&db, Provider::Antigravity),
+        Some(ProfileDir("/tmp/c".into()))
+    );
+    store.set_setting("handed_back", true).unwrap();
+    assert_eq!(read_launch_cache(&db, P), Some(Passthrough));
+    store.set_setting("handed_back", false).unwrap();
+    store
+        .remove_account(&id("a"), NOW, &LocalDayEnds::new())
+        .unwrap();
+    assert_eq!(read_launch_cache(&db, P), Some(Passthrough));
+}
+
+#[test]
+fn launch_cache_is_optional_and_rejects_invalid_files() {
+    use launch_cache::{read_launch_cache, CachedLaunch::Passthrough};
+    let f = Fixture::new();
+    let db = f.path();
+    let cache = db.with_added_extension("launch");
+    fs::create_dir_all(&cache).unwrap();
+    let mut store = f.open();
+    store.set_setting("handed_back", true).unwrap();
+    assert_eq!(
+        f.reader().setting("handed_back").unwrap().as_deref(),
+        Some("true")
+    );
+    assert_eq!(read_launch_cache(&db, P), None);
+    store.set_setting("handed_back", false).unwrap();
+    fs::remove_dir(&cache).unwrap();
+    drop(store);
+    assert_eq!(read_launch_cache(&db, P), Some(Passthrough));
+    let wal = db.with_file_name("state.db-wal");
+    fs::write(&wal, []).unwrap();
+    assert_eq!(read_launch_cache(&db, P), Some(Passthrough));
+    fs::write(&wal, "unrecovered").unwrap();
+    assert_eq!(read_launch_cache(&db, P), None);
+    fs::remove_file(wal).unwrap();
+    let mut bytes = fs::read(&cache).unwrap();
+    bytes[176] ^= 1;
+    fs::write(&cache, bytes).unwrap();
+    assert_eq!(read_launch_cache(&db, P), None);
+    fs::write(&cache, [0; 4097]).unwrap();
+    assert_eq!(read_launch_cache(&db, P), None);
+}

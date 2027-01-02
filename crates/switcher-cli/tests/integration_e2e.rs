@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 use switcher_core::StateStore;
@@ -431,55 +432,352 @@ fn utilities_local_pairing_archive_and_desktop() {
 }
 
 #[test]
-fn seven_committed_profile_selectors() {
-    let mut s = Instance::new("selectors");
-    for p in Provider::ALL {
-        let home = s.dir.join(p.as_str());
-        fs::create_dir(&home).unwrap();
+fn installed_shim_matches_direct_and_rust_parity_across_all_providers() {
+    let mut s = Instance::new("shim-parity");
+    s.ok(&["install", "--files-only"]);
+    let bin = s.dir.join(".local/lib/switcher/bin");
+    let direct = s.dir.join("direct");
+    fs::create_dir(&direct).unwrap();
+    for name in Provider::all_shim_names() {
+        assert_eq!(
+            fs::read_link(bin.join(name)).unwrap(),
+            s.dir.join(".local/lib/switcher/switcher-shim")
+        );
+        symlink(BIN, direct.join(name)).unwrap();
+    }
+
+    let import = |p: Provider, profile: &str| {
+        let home = s.dir.join(profile);
+        fs::create_dir_all(&home).unwrap();
         fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
-        let account = s.ok(&[
+        let imported = s.ok(&[
             "login",
             "import",
             p.as_str(),
             "--profile",
             home.to_str().unwrap(),
             "--native-id",
-            "A",
+            profile,
         ]);
-        s.ok(&["use", account["id"].as_str().unwrap()]);
+        imported["id"].as_str().unwrap().to_owned()
+    };
+    for p in Provider::ALL {
+        let profile = match p {
+            Provider::Codex => continue,
+            Provider::OpenCode => ".local/share/opencode",
+            _ => p.as_str(),
+        };
+        s.ok(&["use", &import(p, profile)]);
     }
     s.ok(&["antigravity", "mode", "multi", "--yes"]);
-    s.stop();
-    let bin = s.dir.join("bin");
-    fs::create_dir(&bin).unwrap();
-    for (name, key) in [
-        ("codex", "CODEX_HOME"),
-        ("claude", "CLAUDE_CONFIG_DIR"),
-        ("antigravity", "HOME"),
-        ("grok", "GROK_HOME"),
-        ("gemini", "GEMINI_CLI_HOME"),
-        ("opencode", "XDG_DATA_HOME"),
-        ("copilot", "COPILOT_HOME"),
-    ] {
-        let shim = bin.join(name);
-        symlink(BIN, &shim).unwrap();
-        let output = Command::new(shim)
+    let alpha = import(Provider::Codex, "alpha");
+    let beta = import(Provider::Codex, "beta");
+
+    let switcher = s.dir.join(".local/bin/switcher");
+    let held = s.dir.join("held-switcher");
+    fs::rename(&switcher, &held).unwrap();
+    let codex = bin.join("codex");
+    for (id, profile) in [(&alpha, "alpha"), (&beta, "beta"), (&alpha, "alpha")] {
+        s.ok(&["use", id]);
+        let out = Command::new(&codex)
             .env_clear()
             .env("SWITCHER_STATE_DB", s.dir.join("state.db"))
             .env("SWITCHER_SHIM_TARGET", "/usr/bin/printenv")
-            .arg(key)
+            .arg("CODEX_HOME")
             .output()
             .unwrap();
-        assert!(output.status.success(), "{name}: {output:?}");
-        let mut expected = s.dir.join(name);
-        if name == "opencode" {
-            expected.push("data");
-        }
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
         assert_eq!(
-            String::from_utf8(output.stdout).unwrap().trim(),
-            expected.to_str().unwrap()
+            out.stdout,
+            format!("{}\n", s.dir.join(profile).display()).as_bytes()
         );
     }
+    let probe = s.compare_shim_binary(&codex);
+    assert_profile_parity(&s, &bin, &direct, &probe);
+    s.stop();
+    assert_profile_parity(&s, &bin, &direct, &probe);
+
+    fs::rename(&held, &switcher).unwrap();
+    assert_installed_shim_diagnostics(&s, &bin);
+}
+
+fn assert_profile_parity(s: &Instance, bin: &Path, direct: &Path, probe: &Path) {
+    let launch = |dir: &Path, name: &str, overrides: &[&str], args: &[&str]| {
+        let mut cmd = Command::new(dir.join(name));
+        cmd.env_clear()
+            .env("SWITCHER_STATE_DB", s.dir.join("state.db"))
+            .env("SWITCHER_SHIM_TARGET", probe)
+            .env("SENTINEL", "kept")
+            .env("HOME", "/caller")
+            .env("GEMINI_HOME", "/caller/.gemini")
+            .env("XDG_DATA_HOME", "/caller/data")
+            .arg("--dump-env")
+            .args(args);
+        for key in overrides {
+            cmd.env(key, "synthetic");
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success() && out.stderr.is_empty(),
+            "{cmd:?}: {out:?}"
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    for spec in Provider::SPECS {
+        for &name in spec.shim_names {
+            let check = |args: &[&str], expected: &[(&str, &Path)]| {
+                let env = launch(bin, name, spec.auth_env_overrides, args);
+                let reference = launch(direct, name, spec.auth_env_overrides, args);
+                assert_eq!(env, reference, "{name} {args:?}");
+                let vars: Vec<_> = env.split_terminator('\0').collect();
+                assert!(vars.contains(&"SENTINEL=kept"), "{name}: {vars:?}");
+                for key in spec
+                    .auth_env_overrides
+                    .iter()
+                    .chain(&["SWITCHER_SHIM_TARGET"])
+                {
+                    let prefix = format!("{key}=");
+                    assert!(
+                        !vars.iter().any(|v| v.starts_with(&prefix)),
+                        "{name}: {vars:?}"
+                    );
+                }
+                for (key, path) in expected {
+                    let entry = format!("{key}={}", path.display());
+                    assert!(
+                        vars.contains(&entry.as_str()),
+                        "{name} {args:?}: expected {entry} in {vars:?}"
+                    );
+                }
+            };
+            let (key, path) = match spec.provider {
+                Provider::Codex => ("CODEX_HOME", "alpha"),
+                Provider::Claude => ("CLAUDE_CONFIG_DIR", spec.id),
+                Provider::Grok => ("GROK_HOME", spec.id),
+                Provider::Gemini => ("GEMINI_CLI_HOME", spec.id),
+                Provider::Copilot => ("COPILOT_HOME", spec.id),
+                Provider::OpenCode => ("XDG_DATA_HOME", ".local/share"),
+                Provider::Antigravity => {
+                    let home = s.dir.join("antigravity");
+                    let managed = [
+                        ("HOME", home.as_path()),
+                        ("GEMINI_HOME", &home.join(".gemini")),
+                    ];
+                    let caller = [
+                        ("HOME", Path::new("/caller")),
+                        ("GEMINI_HOME", Path::new("/caller/.gemini")),
+                    ];
+                    check(&[], &managed);
+                    check(&["--gemini-dir=/custom", "--"], &caller);
+                    check(&["--app-data-dir", "/custom"], &caller);
+                    check(&["--", "--gemini-dir=/custom"], &managed);
+                    continue;
+                }
+            };
+            check(&[], &[(key, &s.dir.join(path))]);
+        }
+    }
+}
+
+fn assert_installed_shim_diagnostics(s: &Instance, bin: &Path) {
+    let db = s.dir.join("state.db");
+    let conflict = Command::new(bin.join("claude"))
+        .env_clear()
+        .env("SWITCHER_STATE_DB", &db)
+        .env("SWITCHER_SHIM_TARGET", "/bin/echo")
+        .env("CLAUDE_SECURESTORAGE_CONFIG_DIR", "/caller")
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(126), "{conflict:?}");
+    assert!(conflict.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr).contains("split Claude credential storage"),
+        "{conflict:?}"
+    );
+
+    let codex = bin.join("codex");
+    let wrappers = s.dir.join("wrappers");
+    let targets = s.dir.join("targets");
+    fs::create_dir(&wrappers).unwrap();
+    fs::create_dir(&targets).unwrap();
+    symlink("/bin/echo", targets.join("codex")).unwrap();
+    let wrapper = wrappers.join("codex");
+    for interpreter in ["/usr/bin/env codex".to_owned(), codex.display().to_string()] {
+        fs::write(&wrapper, format!("#!{interpreter}\n")).unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+        let launch = |path: &[&Path]| {
+            Command::new("/usr/bin/timeout")
+                .arg("5s")
+                .arg(&codex)
+                .arg("forwarded")
+                .env_clear()
+                .env("SWITCHER_STATE_DB", &db)
+                .env("PATH", std::env::join_paths(path).unwrap())
+                .output()
+                .unwrap()
+        };
+        let out = launch(&[bin, &wrappers, &targets]);
+        assert!(
+            out.status.success() && out.stderr.is_empty(),
+            "{interpreter}: {out:?}"
+        );
+        assert_eq!(out.stdout, b"forwarded\n");
+        let err = launch(&[bin, &wrappers]);
+        assert_eq!(err.status.code(), Some(126), "{interpreter}: {err:?}");
+        assert!(err.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&err.stderr).contains("resolves to the shim"),
+            "{interpreter}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn installed_codex_shim_falls_back_to_switcher_for_future_launch_cache() {
+    let mut s = Instance::empty("future-launch-cache");
+    s.seed(&[(Provider::Codex, "alpha")]);
+    s.ok(&["install", "--files-only"]);
+    s.start();
+    s.ok(&["use", "alpha"]);
+    s.stop();
+
+    let db = s.dir.join("state.db");
+    let cache = db.with_added_extension("launch");
+    let switcher = s.dir.join(".local/bin/switcher");
+    let held = s.dir.join("held-switcher");
+    let probe = || {
+        Command::new(s.dir.join(".local/lib/switcher/bin/codex"))
+            .env_clear()
+            .env("SWITCHER_STATE_DB", &db)
+            .env("SWITCHER_SHIM_TARGET", "/usr/bin/printenv")
+            .arg("CODEX_HOME")
+            .output()
+            .unwrap()
+    };
+    let expected = format!("{}\n", s.dir.join("alpha").display());
+    // Prove the magic alone switches the installed shim to the fallback path.
+    fs::rename(&switcher, &held).unwrap();
+    let out = probe();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert_eq!(out.stdout, expected.as_bytes());
+    let mut bytes = fs::read(&cache).unwrap();
+    bytes[..8].copy_from_slice(b"SWLNCH99");
+    fs::write(&cache, bytes).unwrap();
+    let out = probe();
+    assert_eq!(out.status.code(), Some(126), "{out:?}");
+    assert_eq!(out.stderr, b"switcher: cannot exec fallback\n");
+
+    fs::rename(&held, &switcher).unwrap();
+    let out = probe();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert_eq!(out.stdout, expected.as_bytes());
+}
+
+#[test]
+fn installed_codex_shim_preserves_routing_and_fallback_diagnostics() {
+    let mut s = Instance::empty("installed-shim");
+    s.seed(&[(Provider::Codex, "alpha")]);
+    s.ok(&["install", "--files-only"]);
+    let db = s.dir.join("state.db");
+    let profile = s.dir.join("alpha");
+    let switcher = s.dir.join(".local/bin/switcher");
+    let shims = s.dir.join(".local/lib/switcher/bin");
+    let shim = shims.join("codex");
+    assert_eq!(
+        fs::read_link(&shim).unwrap(),
+        s.dir.join(".local/lib/switcher/switcher-shim")
+    );
+    let probe = || {
+        let mut cmd = Command::new(&shim);
+        cmd.env_clear()
+            .env("SWITCHER_STATE_DB", &db)
+            .env("SWITCHER_SHIM_TARGET", "/usr/bin/env")
+            .env("OPENAI_API_KEY", "synthetic")
+            .env("KEEP", "untouched");
+        cmd
+    };
+    let check_env = |managed: bool| {
+        let out = probe().output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(out.stderr.is_empty());
+        let vars = String::from_utf8(out.stdout).unwrap();
+        let expected = if managed {
+            format!("CODEX_HOME={}", profile.display())
+        } else {
+            "OPENAI_API_KEY=synthetic".into()
+        };
+        assert_eq!(
+            vars.lines().map(str::to_owned).collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                format!("SWITCHER_STATE_DB={}", db.display()),
+                "KEEP=untouched".into(),
+                expected,
+            ])
+        );
+    };
+    let fails = |cmd: &mut Command, reason: &str| {
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(126), "{out:?}");
+        assert!(out.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{out:?}"
+        );
+    };
+
+    s.start();
+    s.ok(&["use", "alpha"]);
+    let held = s.dir.join("held-switcher");
+    fs::rename(&switcher, &held).unwrap();
+    check_env(true);
+    s.stop();
+    check_env(true);
+    fs::rename(&held, &switcher).unwrap();
+
+    let real = s.dir.join("real");
+    fs::create_dir(&real).unwrap();
+    symlink("/usr/bin/printenv", real.join("codex")).unwrap();
+    fs::remove_file(db.with_added_extension("launch")).unwrap();
+    let out = probe()
+        .env_remove("SWITCHER_SHIM_TARGET")
+        .env("PATH", std::env::join_paths([&shims, &real]).unwrap())
+        .arg("CODEX_HOME")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, format!("{}\n", profile.display()).as_bytes());
+    fails(
+        probe().env("SWITCHER_SHIM_TARGET", &shim),
+        "resolves to the shim",
+    );
+
+    let mut store = StateStore::open(&db).unwrap();
+    fails(
+        probe().env("CODEX_HOME", "/caller"),
+        "conflicting caller CODEX_HOME",
+    );
+    fs::set_permissions(&profile, fs::Permissions::from_mode(0o777)).unwrap();
+    fails(&mut probe(), "unsafe");
+    fs::set_permissions(&profile, fs::Permissions::from_mode(0o700)).unwrap();
+    let stale = fs::read(db.with_added_extension("launch")).unwrap();
+    store.set_setting("handed_back", true).unwrap();
+    check_env(false);
+    fs::write(db.with_added_extension("launch"), stale).unwrap();
+    check_env(false);
+    store.set_setting("handed_back", false).unwrap();
+    let state = store.load_provider_state(Provider::Codex).unwrap();
+    store
+        .upsert_account(
+            Provider::Codex,
+            &state.accounts[0],
+            Some("local:unverified"),
+        )
+        .unwrap();
+    fails(&mut probe(), "unverified local account");
+    drop(store);
+    fs::write(&db, "corrupt").unwrap();
+    fails(&mut probe(), "cannot read Switcher selection");
 }
 
 #[test]
@@ -662,6 +960,7 @@ fn managed_codex_setup_preserves_native_routing() {
 #[test]
 fn opencode_key_uses_private_harness_store() {
     let mut s = Instance::new("go-key");
+    s.ok(&["install", "--files-only"]);
     let fake = "fixture-go-key";
     let view = s.cli(&["add-key", "opencode"], fake, 0);
     assert!(!view.to_string().contains(fake));
@@ -672,8 +971,8 @@ fn opencode_key_uses_private_harness_store() {
         .unwrap()
         .windows(fake.len())
         .any(|x| x == fake.as_bytes()));
-    let shim = s.dir.join("opencode");
-    symlink(BIN, &shim).unwrap();
+    fs::remove_file(s.dir.join(".local/bin/switcher")).unwrap();
+    let shim = s.dir.join(".local/lib/switcher/bin/opencode");
     let output = Command::new(shim)
         .env_clear()
         .env("SWITCHER_STATE_DB", s.dir.join("state.db"))

@@ -54,6 +54,7 @@ fn database() -> Option<PathBuf> {
 }
 
 fn shim(
+    provider: Provider,
     argv0: std::ffi::OsString,
     args: env::ArgsOs,
 ) -> std::result::Result<std::convert::Infallible, Box<dyn std::error::Error>> {
@@ -65,8 +66,7 @@ fn shim(
     )?;
     let args: Vec<_> = args.collect();
     let mut env = database()
-        .zip(Provider::from_argv0(&argv0))
-        .map(|(db, p)| switcher_control::launch_env(&db, p, &args))
+        .map(|db| switcher_control::launch_env(&db, provider, &args))
         .transpose()?
         .flatten()
         .unwrap_or_default();
@@ -79,8 +79,8 @@ fn shim(
 fn main() -> ExitCode {
     let mut args = env::args_os();
     let argv0 = args.next().unwrap_or_default();
-    if Provider::from_argv0(&argv0).is_some() {
-        let Err(error) = shim(argv0, args);
+    if let Some(provider) = Provider::from_argv0(&argv0) {
+        let Err(error) = shim(provider, argv0, args);
         eprintln!("switcher: {error}");
         return ExitCode::from(126);
     }

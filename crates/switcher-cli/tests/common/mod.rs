@@ -5,7 +5,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
@@ -131,6 +131,12 @@ impl Instance {
 
     #[allow(dead_code)]
     pub fn compare_shim(&self) {
+        let shim = self.dir.join("codex");
+        symlink(BIN, &shim).unwrap();
+        self.compare_shim_binary(&shim);
+    }
+
+    pub fn compare_shim_binary(&self, shim: &Path) -> PathBuf {
         let (fixture, src) = (self.dir.join("fixture"), self.dir.join("fixture.rs"));
         fs::write(&src, FIXTURE_SRC).unwrap();
         assert!(Command::new(option_env!("RUSTC").unwrap_or("rustc"))
@@ -141,11 +147,27 @@ impl Instance {
             .status()
             .unwrap()
             .success());
-        let shim = self.dir.join("codex");
-        symlink(BIN, &shim).unwrap();
         for case in 0..4u8 {
             let direct = observe(case, Command::new(&fixture), &self.dir).unwrap();
-            let mut cand = Command::new(&shim);
+            let (same_pid, tty, stdout, stderr, status) = &direct;
+            assert!(*same_pid, "case {case}");
+            assert_eq!(*tty, case == 2, "case {case}");
+            if case == 3 {
+                assert_eq!(status.signal(), Some(15));
+                assert!(stdout.is_empty() && stderr.is_empty());
+            } else {
+                let mut expected = Vec::new();
+                if case == 0 {
+                    expected.extend(0..=255);
+                }
+                expected.extend_from_slice(b"raw\xff\0");
+                expected.extend_from_slice(self.dir.as_os_str().as_bytes());
+                expected.push(0);
+                assert_eq!(stdout, &expected, "case {case}");
+                assert_eq!(stderr, b"\xff\0", "case {case}");
+                assert_eq!(status.code(), Some(37), "case {case}");
+            }
+            let mut cand = Command::new(shim);
             cand.env_clear()
                 .env("SWITCHER_SHIM_TARGET", &fixture)
                 .env("SWITCHER_STATE_DB", self.dir.join("state.db"))
@@ -155,15 +177,18 @@ impl Instance {
         }
         let real = self.dir.join("real");
         fs::create_dir(&real).unwrap();
-        symlink("/bin/echo", real.join("codex")).unwrap();
+        symlink(&fixture, real.join(shim.file_name().unwrap())).unwrap();
         let output = Command::new(shim)
             .env_clear()
+            .env("SWITCHER_STATE_DB", self.dir.join("state.db"))
             .env("PATH", real)
             .args(["--help", "--json", "--version", "--addr", "bogus"])
             .output()
             .unwrap();
-        assert!(output.status.success());
-        assert_eq!(output.stdout, b"--help --json --version --addr bogus\n");
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        assert_eq!(output.stdout, b"--help\0--json\0--version\0--addr\0bogus\0");
+        fixture
     }
 }
 
@@ -173,6 +198,25 @@ use std::{env, io::{self, IsTerminal, Read, Write}, os::unix::ffi::OsStrExt, pro
 fn main() -> io::Result<ExitCode> {
     let arg = env::args_os().nth(1).expect("probe arg");
     let mut out = io::stdout().lock();
+    if arg == "--help" {
+        for arg in env::args_os().skip(1) {
+            out.write_all(arg.as_bytes())?;
+            out.write_all(b"\0")?;
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if arg == "--dump-env" {
+        // Environment order is unspecified. Preserve duplicate entries and raw bytes.
+        let mut vars: Vec<_> = env::vars_os().collect();
+        vars.sort();
+        for (key, value) in vars {
+            out.write_all(key.as_bytes())?;
+            out.write_all(b"=")?;
+            out.write_all(value.as_bytes())?;
+            out.write_all(b"\0")?;
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     writeln!(out, "{} {}", std::process::id(), u8::from(io::stdin().is_terminal()))?;
     out.flush()?;
     let mut input = Vec::new();

@@ -88,7 +88,8 @@ impl Connection {
         }
         let db = Self(db);
         db.check(rc)?;
-        db.query("PRAGMA busy_timeout = 5000", &[])?;
+        // SAFETY: db uniquely owns the successfully opened SQLite connection.
+        db.check(unsafe { ffi::sqlite3_busy_timeout(db.0, 5000) })?;
         Ok(db)
     }
 

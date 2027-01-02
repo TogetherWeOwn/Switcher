@@ -1,7 +1,7 @@
 use crate::Provider;
 use std::collections::BTreeMap;
 use std::env;
-use std::ffi::{c_char, c_int, CString, OsStr, OsString};
+use std::ffi::{c_char, c_int, CStr, CString, OsStr, OsString};
 use std::fs::{self, Metadata, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
@@ -54,6 +54,34 @@ fn id(m: &Metadata) -> (u64, u64) {
     (m.dev(), m.ino())
 }
 
+#[derive(Clone, Copy)]
+struct Launchers {
+    binary: (u64, u64),
+    shim: Option<(u64, u64)>,
+}
+
+impl Launchers {
+    fn current() -> Result<Self, String> {
+        let binary =
+            id(&fs::metadata("/proc/self/exe").map_err(|e| format!("/proc/self/exe: {e}"))?);
+        let shim = env::current_exe().ok().and_then(|exe| {
+            let dir = exe.parent()?;
+            if dir.ends_with("bin") {
+                let path = dir.parent()?.join("lib/switcher/switcher-shim");
+                if let Ok(meta) = path.metadata() {
+                    return Some(id(&meta));
+                }
+            }
+            dir.join("switcher-shim").metadata().ok().map(|m| id(&m))
+        });
+        Ok(Self { binary, shim })
+    }
+
+    fn contains(self, file: (u64, u64)) -> bool {
+        file == self.binary || self.shim == Some(file)
+    }
+}
+
 #[derive(Debug)]
 enum TargetError {
     NotFound(PathBuf),
@@ -80,7 +108,7 @@ pub fn resolve_target(
     configured: Option<&Path>,
     path: Option<&OsStr>,
 ) -> Result<PathBuf, String> {
-    let launcher = id(&fs::metadata("/proc/self/exe").map_err(|e| format!("/proc/self/exe: {e}"))?);
+    let launcher = Launchers::current()?;
     if let Some(configured) = configured {
         if !configured.is_absolute() {
             return Err(format!("target path must be absolute: {configured:?}"));
@@ -102,7 +130,7 @@ pub fn resolve_target(
 }
 
 fn search(
-    launcher: (u64, u64),
+    launcher: Launchers,
     name: &OsStr,
     alias: Option<&OsStr>,
     path: Option<&OsStr>,
@@ -110,9 +138,19 @@ fn search(
     let (mut self_ref, mut unusable) = (None, None);
     for basename in std::iter::once(name).chain(alias) {
         for dir in search_path(path) {
-            let Ok(candidate) = path::absolute(dir.join(basename)) else {
-                continue;
-            };
+            let bytes = dir.as_os_str().as_bytes();
+            let clean = dir.is_absolute()
+                && (bytes == b"/"
+                    || !bytes[1..]
+                        .split(|&b| b == b'/')
+                        .any(|part| matches!(part, b"" | b"." | b"..")));
+            let mut candidate = dir.join(basename);
+            if !clean {
+                let Ok(absolute) = path::absolute(candidate) else {
+                    continue;
+                };
+                candidate = absolute;
+            }
             match validate(launcher, candidate, path) {
                 Ok(target) => return Ok(target),
                 Err(err @ TargetError::SelfReference(_)) => {
@@ -132,7 +170,7 @@ fn search(
 }
 
 fn validate(
-    launcher: (u64, u64),
+    launcher: Launchers,
     path: PathBuf,
     search: Option<&OsStr>,
 ) -> Result<PathBuf, TargetError> {
@@ -143,7 +181,7 @@ fn validate(
             TargetError::Io(path.clone(), e)
         }
     })?;
-    if id(&meta) == launcher {
+    if launcher.contains(id(&meta)) {
         return Err(TargetError::SelfReference(path));
     }
     if !meta.is_file() {
@@ -156,7 +194,7 @@ fn validate(
             TargetError::Io(path, e)
         });
     }
-    if script_interpreter(&path, search, launcher) == Some(launcher) {
+    if script_interpreter(&path, search, launcher).is_some_and(|file| launcher.contains(file)) {
         return Err(TargetError::SelfReference(path));
     }
     Ok(path)
@@ -167,8 +205,17 @@ fn search_path(path: Option<&OsStr>) -> env::SplitPaths<'_> {
 }
 
 fn check_executable(path: &Path) -> io::Result<()> {
-    let name = CString::new(path.as_os_str().as_bytes())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let bytes = path.as_os_str().as_bytes();
+    let mut buf = [0u8; 512];
+    let owned;
+    let name = if bytes.len() < buf.len() {
+        buf[..bytes.len()].copy_from_slice(bytes);
+        CStr::from_bytes_with_nul(&buf[..=bytes.len()])
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+    } else {
+        owned = CString::new(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        owned.as_c_str()
+    };
     // SAFETY: name is a live NUL-terminated path; AT_FDCWD=-100, X_OK=1, AT_EACCESS=0x200.
     if unsafe { faccessat(-100, name.as_ptr(), 1, 0x200) } == 0 {
         Ok(())
@@ -180,24 +227,37 @@ fn check_executable(path: &Path) -> io::Result<()> {
 fn script_interpreter(
     path: &Path,
     search: Option<&OsStr>,
-    launcher: (u64, u64),
+    launcher: Launchers,
 ) -> Option<(u64, u64)> {
-    let mut prefix = Vec::new();
-    OpenOptions::new()
+    let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(0o4000)
         .open(path)
-        .ok()?
-        .take(256)
-        .read_to_end(&mut prefix)
         .ok()?;
-    let line = prefix.strip_prefix(b"#!")?.split(|&b| b == b'\n').next()?;
+    let mut buf = [0u8; 256];
+    let mut len = 0;
+    while len < buf.len() {
+        match file.read(&mut buf[len..]) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+        if len >= 2 && &buf[..2] != b"#!" {
+            return None;
+        }
+    }
+    if len < 2 {
+        return None;
+    }
+    let line = buf[2..len].split(|&b| b == b'\n').next()?;
     let space = |b: &u8| matches!(b, b' ' | b'\t');
     let line = &line[line.iter().position(|b| !space(b))?..];
     let end = line.iter().position(space).unwrap_or(line.len());
     let interp = Path::new(OsStr::from_bytes(&line[..end]));
     let ident = id(&fs::metadata(interp).ok()?);
-    if ident == launcher || !matches!(interp.as_os_str().as_bytes(), b"/usr/bin/env" | b"/bin/env")
+    if launcher.contains(ident)
+        || !matches!(interp.as_os_str().as_bytes(), b"/usr/bin/env" | b"/bin/env")
     {
         return Some(ident);
     }
@@ -223,7 +283,7 @@ mod tests {
 
     #[test]
     fn unset_path_searches_standard_linux_directories() {
-        let launcher = id(&fs::metadata("/proc/self/exe").unwrap());
+        let launcher = Launchers::current().unwrap();
         let resolved = search(launcher, OsStr::new("sh"), None, None).unwrap();
         let expected_dirs = [
             "/usr/local/sbin",
