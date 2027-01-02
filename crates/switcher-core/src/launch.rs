@@ -54,8 +54,6 @@ fn id(m: &Metadata) -> (u64, u64) {
     (m.dev(), m.ino())
 }
 
-// On fallback /proc/self/exe is switcher, but PATH still contains the original
-// shim. Reject both identities, including hard links and script interpreters.
 #[derive(Clone, Copy)]
 struct Launchers {
     binary: (u64, u64),

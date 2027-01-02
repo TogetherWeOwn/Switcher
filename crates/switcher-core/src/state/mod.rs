@@ -340,7 +340,6 @@ impl StateStore {
 
 impl Drop for StateStore {
     fn drop(&mut self) {
-        // Close/checkpoint while still holding the writer lock.
         drop(self.db.take());
         if let Some(payload) = &mut self.last_launch_payload {
             if payload.after_close(&self.path, &self.stamp_files).is_none() {

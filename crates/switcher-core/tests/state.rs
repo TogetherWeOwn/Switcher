@@ -683,7 +683,6 @@ fn launch_cache_tracks_live_wal_fast_switches_and_final_checkpoint() {
     assert_eq!(&first[236..], b"/tmp/a\0");
     assert_eq!(read_launch_cache(&db, P), Some(ProfileDir("/tmp/a".into())));
 
-    // No sleeps or wall-clock assumptions. Even A -> B -> A cannot reuse A's stamp.
     let rev = store.commit_auto_switch(P, rev, &id("b"), NOW).unwrap();
     assert_eq!(read_launch_cache(&db, P), Some(ManagedHarness(id("b"))));
     store
@@ -694,7 +693,6 @@ fn launch_cache_tracks_live_wal_fast_switches_and_final_checkpoint() {
     fs::write(&cache, &first).unwrap();
     assert_eq!(read_launch_cache(&db, P), None);
 
-    // Even when all the stat fields match, the old WAL index must cause a miss.
     current[128..176].copy_from_slice(&first[128..176]);
     let checksum = current[16..].iter().fold(2166136261u32, |hash, &byte| {
         (hash ^ u32::from(byte)).wrapping_mul(16777619)

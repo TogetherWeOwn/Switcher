@@ -1,5 +1,3 @@
-// Fast path for the installed Linux provider links. Rust owns diagnostics,
-// SQLite and every case that cannot be decided from a verified v1 cache.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -42,7 +40,6 @@ static inline long call(long nr, long a, long b, long c, long d, long e) {
 #error "switcher-shim requires x86_64 or aarch64 Linux"
 #endif
 
-// Share the syscall sequences to keep the static shim within two pages.
 static __attribute__((noinline)) long metadata(int fd, const char *path, int flags,
                                                unsigned mask, struct statx *st) {
     return call(SYS_statx, fd, (long)path, flags, mask, (long)st);
@@ -95,7 +92,6 @@ static size_t copy(char *out, const char *s, size_t n) {
     return n;
 }
 
-// Length of the parent including its trailing slash, or zero if none.
 static size_t parent(const char *path, size_t n) {
     while (n && path[n-1] != '/') --n;
     return n;
@@ -116,8 +112,6 @@ static bool switcher_path(char *out, bool adjacent) {
     return true;
 }
 
-// The original argument and environment vectors are never modified, even
-// when execve fails after the complete replacement environment was built.
 struct identity { uint64_t dev, ino; };
 enum env_key {
     ENV_PATH, ENV_HOME, ENV_STATE, ENV_DB, ENV_TARGET, ENV_ROOT,
@@ -153,17 +147,14 @@ static size_t join(const struct ctx *ctx, char *out, size_t n, const char *s) {
     return append(ctx, out, n, s);
 }
 
-// Match an exact key, also used for --option and --option=value.
 static const char *after_key(const char *s, const char *key) {
     while (*key && *key == *s) { ++key; ++s; }
     return !*key && (*s == '=' || !*s) ? s : NULL;
 }
 
-// Order, provider IDs and auth overrides mirror switcher-core/domain.rs.
 enum provider { CLAUDE, CODEX, AGY, GROK, OPENCODE, GEMINI, COPILOT, COUNT };
 static const struct {
     const char *const id, *const home_key;
-    // NUL-separated keys terminated by an empty key, without per-key pointers.
     const char *const strip;
 } providers[COUNT] __attribute__((aligned(8))) = {
     [CLAUDE]   = {"claude", "CLAUDE_CONFIG_DIR",
@@ -187,7 +178,6 @@ static uint64_t device(const struct statx *st) {
 }
 
 static struct identity identity(const struct statx *st) {
-    // Only equality matters here. Keep the two device numbers together.
     uint64_t dev = ((uint64_t)st->stx_dev_minor << 32) | st->stx_dev_major;
     return (struct identity){dev, st->stx_ino};
 }
@@ -198,8 +188,6 @@ static bool launcher(const struct ctx *ctx, const struct statx *st) {
         || (file.dev == ctx->control.dev && file.ino == ctx->control.ino);
 }
 
-// A target search skips the shim. An env interpreter search must stop at
-// the first executable, even if it is the shim, to detect the loop.
 static bool executable(const struct ctx *ctx, const char *path, struct statx *st, bool interpreter) {
     long rc = target_metadata(path, st);
     if (rc == -ENOENT) return false;
@@ -210,8 +198,6 @@ static bool executable(const struct ctx *ctx, const char *path, struct statx *st
     return rc == 0;
 }
 
-// Validate only the directory we need. Leave normalization to Rust for
-// empty, relative, or noncanonical entries, but allow names like .local.
 static const char *candidate(const struct ctx *ctx, char *out, const char *dir,
                              const char *name, size_t name_len) {
     if (*dir != '/') fallback(ctx);
@@ -227,7 +213,6 @@ static const char *candidate(const struct ctx *ctx, char *out, const char *dir,
                 if (!*part || *part == ':' || *part == '/') fallback(ctx);
             }
         }
-        // Reserve space for the separator, basename and NUL.
         if (n >= PATH_MAX - name_len - 2) fallback(ctx);
         out[n++] = *p++;
     }
@@ -248,7 +233,7 @@ static bool space(char c) {
 static bool script_loops(const struct ctx *ctx, const char *path) {
     char buf[257];
     int fd = open_read(AT_FDCWD, path, O_NONBLOCK);
-    if (fd == -EACCES) return false; // Execute-only target.
+    if (fd == -EACCES) return false;
     if (fd < 0) fallback(ctx);
     size_t n = 0;
     while (n < 256) {
@@ -277,7 +262,7 @@ static bool script_loops(const struct ctx *ctx, const char *path) {
     if (!*interp || target_metadata(interp, &st)) fallback(ctx);
     bool loop = launcher(ctx, &st);
     if (!loop && !equal(interp, "/usr/bin/env") && !equal(interp, "/bin/env")) return false;
-    close_fd(fd); // A loop or env interpreter may resume the PATH search.
+    close_fd(fd);
     if (loop) return true;
     while (space(*arg)) ++arg;
     if (!*arg || *arg == '-') fallback(ctx);
@@ -299,13 +284,10 @@ static bool script_loops(const struct ctx *ctx, const char *path) {
     fallback(ctx);
 }
 
-// The installed provider links live at <prefix>/lib/switcher/bin/<name>.
-// Other invocations need the real shim location from /proc/self/exe.
 static bool control_path(char *out, const char *execfn, const char *name, size_t name_len) {
     static const char suffix[] = "/lib/switcher/bin/";
     if (execfn && *execfn == '/') {
         size_t prefix = length(execfn) - name_len - (sizeof(suffix) - 1);
-        // The size bound also rejects underflow for short paths.
         if (prefix <= PATH_MAX - sizeof("/bin/switcher")
             && same_bytes(execfn + prefix, suffix, sizeof(suffix) - 1)
             && equal(execfn + prefix + sizeof(suffix) - 1, name)) {
@@ -322,7 +304,6 @@ static const char *resolve_target(struct ctx *ctx, const char *name, const char 
     struct statx st;
     if (target_metadata("/proc/self/exe", &st)) fallback(ctx);
     ctx->self = identity(&st);
-    // Also exclude the old entry point, e.g. a user-created link to switcher.
     size_t name_len = length(name);
     if (control_path(out, execfn, name, name_len) && !target_metadata(out, &st))
         ctx->control = identity(&st);
@@ -340,13 +321,11 @@ static const char *resolve_target(struct ctx *ctx, const char *name, const char 
         }
         if (!alias) fallback(ctx);
         name = alias;
-        name_len = length(alias); // Once before the alias PATH scan.
+        name_len = length(alias);
         alias = NULL;
     }
 }
 
-// Launch cache v1 (switcher-core/launch_cache.rs). The fixed-width loads
-// below are unaligned and little endian, including on the WAL stamp.
 typedef unsigned char byte;
 enum { FLAGS = 176, SLOTS = 180, POOL = SLOTS + COUNT * 8, LIMIT = 4096 };
 _Static_assert(POOL == 236, "unexpected v1 provider count");
@@ -404,13 +383,11 @@ static size_t read_cache(const struct ctx *ctx, int dirfd, const char *path, uin
     read_exact(ctx, fd, cache, size);
     uint32_t hash = 0x811c9dc5;
     for (size_t i = 16; i < size; ++i) hash = (hash ^ cache[i]) * 0x01000193u;
-    // The flags word contains three boolean bytes and a reserved zero byte.
     if (!same_bytes(cache, "SWLNCH01", 8) || le32(cache + 8) != size
         || le32(cache + 12) != hash || (le32(cache + FLAGS) & ~0x00010101u)) fallback(ctx);
     return size;
 }
 
-// Keep cache verification out of the launch frame to fit the two-page shim.
 static __attribute__((noinline)) size_t check_stamp(const struct ctx *ctx, int dirfd, int fd,
                                                     char *base, char *suffix, byte *cache) {
     struct statx st;
@@ -447,7 +424,6 @@ static __attribute__((noinline)) size_t check_stamp(const struct ctx *ctx, int d
     }
     copy(suffix, "-wal", 4);
     long rc = metadata(dirfd, base, AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS, &st);
-    // In mode 0 the cached WAL size was verified zero, and a missing WAL is also valid.
     if (mode == 0 && rc == -ENOENT) return size;
     if (rc || !S_ISREG(st.stx_mode) || st.stx_size != le64(cache + 112)) fallback(ctx);
     if (mode == 1) {
@@ -458,8 +434,6 @@ static __attribute__((noinline)) size_t check_stamp(const struct ctx *ctx, int d
     return size;
 }
 
-// Rust requires UTF-8, no embedded NUL, and a non-blank single component for
-// managed IDs. Defer IDs needing Unicode whitespace classification to Rust.
 static void check_value(const struct ctx *ctx, const byte *p, size_t len, bool managed) {
     bool visible = false;
     for (size_t i = 0; i < len; ++i) {
@@ -499,7 +473,7 @@ static bool profile(const struct ctx *ctx, enum provider provider, char *home, c
         len = join(ctx, db, len, "switcher/state.db");
     }
     size_t dir = parent(db, len);
-    copy(home, db, dir); // Also the default managed profile prefix.
+    copy(home, db, dir);
     int dirfd = open_read(AT_FDCWD, dir ? home : ".", O_PATH | O_DIRECTORY);
     if (dirfd == -ENOENT) return false;
     char *base = db + dir;
@@ -508,7 +482,7 @@ static bool profile(const struct ctx *ctx, enum provider provider, char *home, c
     if (fd == -ENOENT) return false;
 
     byte cache[LIMIT];
-    append(ctx, db, len, ".launch"); // Also reserves space for -shm and -wal.
+    append(ctx, db, len, ".launch");
     size_t size = check_stamp(ctx, dirfd, fd, base, db + len, cache);
     if (cache[176] || (provider == CODEX && !cache[177]) || (provider == AGY && !cache[178]))
         return false;
@@ -553,7 +527,7 @@ static void check_home(const struct ctx *ctx, const char *home, uint32_t uid, ch
         || (st.stx_mode & 0522) != 0500 || st.stx_uid != uid) fallback(ctx);
 
     static const char prefix[] = "/proc/self/fd/";
-    char proc[sizeof(prefix) + 10]; // Up to ten decimal digits for a nonnegative int.
+    char proc[sizeof(prefix) + 10];
     char *path = proc + sizeof(proc);
     *--path = 0;
     do {
@@ -565,7 +539,6 @@ static void check_home(const struct ctx *ctx, const char *home, uint32_t uid, ch
     if (read_link(path, canon) < 0 || !equal(canon, home)) fallback(ctx);
 }
 
-// Antigravity uses the first child alone. The XDG providers use the rest.
 enum { GEMINI_DIR, XDG_CONFIG, XDG_DATA, XDG_STATE, XDG_CACHE, CHILD_COUNT };
 enum { SETTING_OVERHEAD = 32, MAX_KEYS = 32, MAX_ENV = 4096 };
 struct child_setting { char key[16], child[8]; };
@@ -598,7 +571,6 @@ static size_t format_setting(const struct ctx *ctx, char *out, enum provider p,
                              const char *home, size_t n, const char *key, const char *child) {
     static const char native[] = "/.local/share/opencode";
     size_t pos = length(key);
-    // Reserve '=' and '/' plus the longest child including its NUL.
     if (pos + 2 + sizeof(children[0].child) > SETTING_OVERHEAD) fallback(ctx);
     copy(out, key, pos);
     out[pos++] = '=';
@@ -622,8 +594,6 @@ static size_t scan_env(struct ctx *ctx, enum provider p, struct drops *drop,
         [ENV_ROOT] = "SWITCHER_PROFILE_ROOT", [ENV_CODEX] = "CODEX_HOME",
         [ENV_CLAUDE] = "CLAUDE_CONFIG_DIR", [ENV_SECURE] = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
     };
-    // Capture keys come first, followed by replacements and then strip-only keys.
-    // A name can be both captured and replaced (e.g. HOME for Antigravity).
     for (size_t j = 0; j < ENV_COUNT; ++j) keys[j] = capture[j];
     size_t n = 0;
     if (providers[p].home_key) {
@@ -644,8 +614,6 @@ static size_t scan_env(struct ctx *ctx, enum provider p, struct drops *drop,
         keys[n++] = key;
     }
 
-    // Index candidate keys by the low nibble of their first byte. Check exact
-    // names in index order so capture precedes any managed drop for the same key.
     uint32_t initials[16] = {0};
     for (size_t j = 0; j < n; ++j) initials[*keys[j] & 15] |= 1u << j;
     size_t i = 0;
@@ -654,7 +622,6 @@ static size_t scan_env(struct ctx *ctx, enum provider p, struct drops *drop,
         const char *entry = ctx->orig_envp[i];
         struct drops *word = &drop[i >> 6];
         uint64_t bit = 1ULL << (i & 63);
-        // Initialize only the words we reach, including for a partial last word.
         if (!(i & 63)) *word = (struct drops){0};
         for (uint32_t matches = initials[*entry & 15]; matches; matches &= matches - 1) {
             unsigned j = __builtin_ctz(matches);
@@ -665,7 +632,6 @@ static size_t scan_env(struct ctx *ctx, enum provider p, struct drops *drop,
                 break;
             }
             if (j == ENV_TARGET) word->always |= bit;
-            // Mark every occurrence, but only capture the first assignment.
             if (*end == '=' && !ctx->env.value[j]) ctx->env.value[j] = end + 1;
         }
     }
@@ -706,7 +672,7 @@ _Noreturn void shim_start(uintptr_t *stack) {
     const char *execfn = NULL;
     uint32_t uid = scan_auxv(orig_envp + envc, &execfn);
     const char *target = resolve_target(&ctx, name, alias, configured, execfn, file);
-    char scratch[PATH_MAX]; // Reuse the database path buffer for the canonical home.
+    char scratch[PATH_MAX];
     bool managed = profile(&ctx, p, home, scratch);
     if (!managed && !configured) {
         execute(target, argv, orig_envp);
@@ -714,7 +680,6 @@ _Noreturn void shim_start(uintptr_t *stack) {
     }
 
     if (managed) check_home(&ctx, home, uid, scratch);
-    // An explicit Antigravity directory disables both replacements and drops.
     if (!managed || !apply_settings(&ctx, p, home)) count = 0;
 
     char *new_envp[envc + count + 1];

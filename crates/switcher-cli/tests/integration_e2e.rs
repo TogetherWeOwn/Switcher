@@ -473,7 +473,6 @@ fn installed_shim_matches_direct_and_rust_parity_across_all_providers() {
     let alpha = import(Provider::Codex, "alpha");
     let beta = import(Provider::Codex, "beta");
 
-    // Exercise process and profile parity without the installed Rust fallback.
     let switcher = s.dir.join(".local/bin/switcher");
     let held = s.dir.join("held-switcher");
     fs::rename(&switcher, &held).unwrap();
@@ -608,7 +607,6 @@ fn assert_installed_shim_diagnostics(s: &Instance, bin: &Path) {
         fs::write(&wrapper, format!("#!{interpreter}\n")).unwrap();
         fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
         let launch = |path: &[&Path]| {
-            // Bound a regression that repeatedly execs the same interpreter.
             Command::new("/usr/bin/timeout")
                 .arg("5s")
                 .arg(&codex)
@@ -691,12 +689,11 @@ fn installed_codex_shim_preserves_routing_and_fallback_diagnostics() {
     s.ok(&["use", "alpha"]);
     let held = s.dir.join("held-switcher");
     fs::rename(&switcher, &held).unwrap();
-    check_env(true); // Live WAL, with no Rust fallback available.
+    check_env(true);
     s.stop();
-    check_env(true); // Checkpointed database.
+    check_env(true);
     fs::rename(&held, &switcher).unwrap();
 
-    // Rust fallback must skip the separate installed shim when searching PATH.
     let real = s.dir.join("real");
     fs::create_dir(&real).unwrap();
     symlink("/usr/bin/printenv", real.join("codex")).unwrap();
@@ -726,7 +723,7 @@ fn installed_codex_shim_preserves_routing_and_fallback_diagnostics() {
     store.set_setting("handed_back", true).unwrap();
     check_env(false);
     fs::write(db.with_added_extension("launch"), stale).unwrap();
-    check_env(false); // A stale but checksummed cache cannot override hand-back.
+    check_env(false);
     store.set_setting("handed_back", false).unwrap();
     let state = store.load_provider_state(Provider::Codex).unwrap();
     store
@@ -933,7 +930,6 @@ fn opencode_key_uses_private_harness_store() {
         .unwrap()
         .windows(fake.len())
         .any(|x| x == fake.as_bytes()));
-    // Exercise the managed-harness slot and the default profile root in the ELF.
     fs::remove_file(s.dir.join(".local/bin/switcher")).unwrap();
     let shim = s.dir.join(".local/lib/switcher/bin/opencode");
     let output = Command::new(shim)

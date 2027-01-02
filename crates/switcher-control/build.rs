@@ -23,7 +23,6 @@ fn main() {
             "-Wl,--gc-sections",
             "-Wl,--build-id=none",
             "-Wl,-z,max-page-size=4096",
-            // Keep the ELF headers, code and constants in one page-aligned RX mapping.
             "-Wl,-z,noseparate-code",
             "-s",
             "shim/switcher_shim.c",
@@ -36,7 +35,6 @@ fn main() {
         .unwrap();
     assert!(status.success(), "failed to build switcher-shim");
 
-    // Never silently embed the build host's executable in a cross build.
     let machine = match env::var("CARGO_CFG_TARGET_ARCH").unwrap().as_str() {
         "x86_64" => 62,
         "aarch64" => 183,

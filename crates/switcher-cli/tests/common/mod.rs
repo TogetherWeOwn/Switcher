@@ -136,7 +136,6 @@ impl Instance {
         self.compare_shim_binary(&shim);
     }
 
-    /// Return the compiled probe for further environment comparisons.
     pub fn compare_shim_binary(&self, shim: &Path) -> PathBuf {
         let (fixture, src) = (self.dir.join("fixture"), self.dir.join("fixture.rs"));
         fs::write(&src, FIXTURE_SRC).unwrap();

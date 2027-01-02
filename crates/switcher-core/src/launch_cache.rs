@@ -1,5 +1,3 @@
-//! Rebuildable v1 launch projection. All offsets are absolute, integers little-endian.
-//! The database (including its WAL index) remains the authority on every launch.
 #![forbid(unsafe_code)]
 
 use crate::fs_util::atomic_write_cache;
@@ -76,7 +74,6 @@ pub(crate) struct StampFiles {
     shm: Option<File>,
 }
 
-// Leave the first 16 bytes free so the field offsets match the on-disk format.
 struct DbStamp {
     bytes: [u8; FLAGS],
     owner: u32,
@@ -150,7 +147,6 @@ fn capture_stamp(db: &Path) -> Option<DbStamp> {
     StampFiles { db: file, shm }.capture(db)
 }
 
-/// Pre-encoded flags, slots and string pool retained across the final checkpoint.
 pub(crate) struct LaunchPayload(Vec<u8>);
 
 impl LaunchPayload {
@@ -196,13 +192,10 @@ impl LaunchPayload {
         files: &StampFiles,
         load: impl FnOnce() -> Option<Self>,
     ) -> Option<Self> {
-        // Stamp before reading the projection. A racing commit then invalidates
-        // this stamp instead of authorizing old selections under a new stamp.
         files.shm.as_ref()?;
         let stamp = files.capture(path)?;
         let mut payload = load()?;
         if payload.write(path, stamp).is_none() {
-            // Retain the projection so close can retry after a transient I/O failure.
             invalidate(path);
         }
         Some(payload)
@@ -211,7 +204,6 @@ impl LaunchPayload {
     pub(crate) fn after_close(&mut self, path: &Path, files: &StampFiles) -> Option<()> {
         let stamp = capture_stamp(path)?;
         // The old WAL index is still readable through our descriptor after unlink.
-        // Never re-stamp stale data if an outside writer committed or replaced the DB.
         if self.0[16..32] != stamp.bytes[16..32]
             || self.0[128..176] != shm_header(files.shm.as_ref()?)?
             || (stamp.bytes[100] == 1 && self.0[100..176] != stamp.bytes[100..176])
