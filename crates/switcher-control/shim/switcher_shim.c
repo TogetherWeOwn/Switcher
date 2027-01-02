@@ -119,7 +119,6 @@ static bool switcher_path(char *out, bool adjacent) {
 // The original argument and environment vectors are never modified, even
 // when execve fails after the complete replacement environment was built.
 struct identity { uint64_t dev, ino; };
-// Keep keys with the same initial contiguous for scan_env.
 enum env_key {
     ENV_PATH, ENV_HOME, ENV_STATE, ENV_DB, ENV_TARGET, ENV_ROOT,
     ENV_CODEX, ENV_CLAUDE, ENV_SECURE, ENV_COUNT
@@ -160,45 +159,13 @@ static const char *after_key(const char *s, const char *key) {
     return !*key && (*s == '=' || !*s) ? s : NULL;
 }
 
-static size_t scan_env(struct ctx *ctx) {
-    static const char *const keys[ENV_COUNT] = {
-        [ENV_PATH] = "PATH", [ENV_HOME] = "HOME", [ENV_STATE] = "XDG_STATE_HOME",
-        [ENV_DB] = "SWITCHER_STATE_DB", [ENV_TARGET] = "SWITCHER_SHIM_TARGET",
-        [ENV_ROOT] = "SWITCHER_PROFILE_ROOT", [ENV_CODEX] = "CODEX_HOME",
-        [ENV_CLAUDE] = "CLAUDE_CONFIG_DIR", [ENV_SECURE] = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
-    };
-    size_t n = 0;
-    while (ctx->orig_envp[n]) {
-        if (n == 4096) fallback(ctx);
-        const char *entry = ctx->orig_envp[n++];
-        size_t i;
-        switch (*entry) {
-            case 'P': i = ENV_PATH; break;
-            case 'H': i = ENV_HOME; break;
-            case 'X': i = ENV_STATE; break;
-            case 'S': i = ENV_DB; break;
-            case 'C': i = ENV_CODEX; break;
-            default: continue;
-        }
-        for (; i < ENV_COUNT && *keys[i] == *entry; ++i) {
-            if (ctx->env.value[i]) continue; // First assignment wins.
-            const char *end = after_key(entry, keys[i]);
-            if (end && *end == '=') {
-                ctx->env.value[i] = end + 1;
-                break;
-            }
-        }
-    }
-    return n;
-}
-
 // Order, provider IDs and auth overrides mirror switcher-core/domain.rs.
 enum provider { CLAUDE, CODEX, AGY, GROK, OPENCODE, GEMINI, COPILOT, COUNT };
 static const struct {
     const char *const id, *const home_key;
     // NUL-separated keys terminated by an empty key, without per-key pointers.
     const char *const strip;
-} providers[COUNT] = {
+} providers[COUNT] __attribute__((aligned(8))) = {
     [CLAUDE]   = {"claude", "CLAUDE_CONFIG_DIR",
                   "ANTHROPIC_API_KEY\0ANTHROPIC_AUTH_TOKEN\0CLAUDE_CODE_OAUTH_TOKEN\0"
                   "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR\0"},
@@ -598,14 +565,19 @@ static void check_home(const struct ctx *ctx, const char *home, uint32_t uid, ch
     if (read_link(path, canon) < 0 || !equal(canon, home)) fallback(ctx);
 }
 
-struct setting { const char *key, *child; };
-static const struct setting xdg[] = {
-    {"XDG_CONFIG_HOME", "config"}, {"XDG_DATA_HOME", "data"},
-    {"XDG_STATE_HOME", "state"}, {"XDG_CACHE_HOME", "cache"},
+// Antigravity uses the first child alone. The XDG providers use the rest.
+enum { GEMINI_DIR, XDG_CONFIG, XDG_DATA, XDG_STATE, XDG_CACHE, CHILD_COUNT };
+enum { SETTING_OVERHEAD = 32, MAX_KEYS = 32, MAX_ENV = 4096 };
+struct child_setting { char key[16], child[8]; };
+static const struct child_setting children[CHILD_COUNT] __attribute__((aligned(8))) = {
+    [GEMINI_DIR] = {"GEMINI_HOME", ".gemini"},
+    [XDG_CONFIG] = {"XDG_CONFIG_HOME", "config"},
+    [XDG_DATA] = {"XDG_DATA_HOME", "data"},
+    [XDG_STATE] = {"XDG_STATE_HOME", "state"},
+    [XDG_CACHE] = {"XDG_CACHE_HOME", "cache"},
 };
 
-static size_t settings(const struct ctx *ctx, enum provider p, const char *home, struct setting *set) {
-    const char *key = providers[p].home_key;
+static bool apply_settings(const struct ctx *ctx, enum provider p, const char *home) {
     if (p == CODEX || p == CLAUDE) {
         const char *caller = ctx->env.value[p == CODEX ? ENV_CODEX : ENV_CLAUDE];
         if (caller && !equal(caller, home)) fallback(ctx);
@@ -617,39 +589,87 @@ static size_t settings(const struct ctx *ctx, enum provider p, const char *home,
     if (p == AGY) {
         for (char **arg = ctx->argv + 1; *arg && !equal(*arg, "--"); ++arg)
             if (after_key(*arg, "--gemini-dir") || after_key(*arg, "--app-data-dir"))
-                return 0;
+                return false;
     }
-    size_t n = 0;
-    if (key) set[n++] = (struct setting){key, NULL};
-    if (p == AGY) set[n++] = (struct setting){"GEMINI_HOME", ".gemini"};
-    if (p == GROK || p == OPENCODE || p == GEMINI || p == COPILOT)
-        for (size_t i = 0; i < sizeof(xdg) / sizeof(*xdg); ++i) set[n++] = xdg[i];
-    return n;
+    return true;
 }
 
 static size_t format_setting(const struct ctx *ctx, char *out, enum provider p,
-                             const char *home, struct setting set) {
+                             const char *home, size_t n, const char *key, const char *child) {
     static const char native[] = "/.local/share/opencode";
-    size_t pos = append(ctx, out, append(ctx, out, 0, set.key), "=");
-    size_t n = length(home);
-    if (p == OPENCODE && equal(set.key, "XDG_DATA_HOME") && n >= sizeof(native) - 1
+    size_t pos = length(key);
+    // Reserve '=' and '/' plus the longest child including its NUL.
+    if (pos + 2 + sizeof(children[0].child) > SETTING_OVERHEAD) fallback(ctx);
+    copy(out, key, pos);
+    out[pos++] = '=';
+    if (p == OPENCODE && child == children[XDG_DATA].child && n >= sizeof(native) - 1
         && equal(home + n - (sizeof(native) - 1), native)) {
-        size_t dir = parent(home, n) - 1;
-        if (pos + dir >= PATH_MAX) fallback(ctx);
-        return pos + copy(out + pos, home, dir);
+        n -= sizeof("/opencode") - 1;
+        child = NULL;
     }
-    pos = append(ctx, out, pos, home);
-    return set.child ? join(ctx, out, pos, set.child) : pos;
+    if (pos + n >= PATH_MAX) fallback(ctx);
+    pos += copy(out + pos, home, n);
+    return child ? join(ctx, out, pos, child) : pos;
 }
 
-static bool remove_entry(const char *entry, enum provider p, const struct setting *set, size_t count) {
-    if (after_key(entry, "SWITCHER_SHIM_TARGET")) return true;
-    if (!count) return false;
-    for (const char *key = providers[p].strip; *key; key += length(key) + 1)
-        if (after_key(entry, key)) return true;
-    for (size_t i = 0; i < count; ++i)
-        if (after_key(entry, set[i].key)) return true;
-    return false;
+struct drops { uint64_t always, managed; };
+
+static size_t scan_env(struct ctx *ctx, enum provider p, struct drops *drop,
+                       const char **keys, const char **child, size_t *count) {
+    static const char *const capture[ENV_COUNT] __attribute__((aligned(8))) = {
+        [ENV_PATH] = "PATH", [ENV_HOME] = "HOME", [ENV_STATE] = "XDG_STATE_HOME",
+        [ENV_DB] = "SWITCHER_STATE_DB", [ENV_TARGET] = "SWITCHER_SHIM_TARGET",
+        [ENV_ROOT] = "SWITCHER_PROFILE_ROOT", [ENV_CODEX] = "CODEX_HOME",
+        [ENV_CLAUDE] = "CLAUDE_CONFIG_DIR", [ENV_SECURE] = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
+    };
+    // Capture keys come first, followed by replacements and then strip-only keys.
+    // A name can be both captured and replaced (e.g. HOME for Antigravity).
+    for (size_t j = 0; j < ENV_COUNT; ++j) keys[j] = capture[j];
+    size_t n = 0;
+    if (providers[p].home_key) {
+        keys[ENV_COUNT + n] = providers[p].home_key;
+        child[n++] = NULL;
+    }
+    size_t first = p == AGY ? GEMINI_DIR : XDG_CONFIG;
+    bool xdg = p == GROK || p == OPENCODE || p == GEMINI || p == COPILOT;
+    size_t end = xdg ? CHILD_COUNT : XDG_CONFIG;
+    for (size_t j = first; j < end; ++j) {
+        keys[ENV_COUNT + n] = children[j].key;
+        child[n++] = children[j].child;
+    }
+    *count = n;
+    n += ENV_COUNT;
+    for (const char *key = providers[p].strip; *key; key += length(key) + 1) {
+        if (n == MAX_KEYS) fallback(ctx);
+        keys[n++] = key;
+    }
+
+    // Index candidate keys by the low nibble of their first byte. Check exact
+    // names in index order so capture precedes any managed drop for the same key.
+    uint32_t initials[16] = {0};
+    for (size_t j = 0; j < n; ++j) initials[*keys[j] & 15] |= 1u << j;
+    size_t i = 0;
+    for (; ctx->orig_envp[i]; ++i) {
+        if (i == MAX_ENV) fallback(ctx);
+        const char *entry = ctx->orig_envp[i];
+        struct drops *word = &drop[i >> 6];
+        uint64_t bit = 1ULL << (i & 63);
+        // Initialize only the words we reach, including for a partial last word.
+        if (!(i & 63)) *word = (struct drops){0};
+        for (uint32_t matches = initials[*entry & 15]; matches; matches &= matches - 1) {
+            unsigned j = __builtin_ctz(matches);
+            const char *end = after_key(entry, keys[j]);
+            if (!end) continue;
+            if (j >= ENV_COUNT) {
+                word->managed |= bit;
+                break;
+            }
+            if (j == ENV_TARGET) word->always |= bit;
+            // Mark every occurrence, but only capture the first assignment.
+            if (*end == '=' && !ctx->env.value[j]) ctx->env.value[j] = end + 1;
+        }
+    }
+    return i;
 }
 
 _Noreturn void shim_start(uintptr_t *stack) {
@@ -662,9 +682,6 @@ _Noreturn void shim_start(uintptr_t *stack) {
     ctx.env = (struct env_view){0};
     ctx.control = (struct identity){0};
     if (!argv[0]) fallback(&ctx);
-    size_t envc = scan_env(&ctx);
-    if (!ctx.env.value[ENV_PATH])
-        ctx.env.value[ENV_PATH] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
     const char *name = argv[0] + parent(argv[0], length(argv[0]));
     enum provider p = CLAUDE;
     const char *alias = NULL;
@@ -676,6 +693,13 @@ _Noreturn void shim_start(uintptr_t *stack) {
         if (p == COUNT) fallback(&ctx);
         if (p == AGY) alias = "agy";
     }
+
+    struct drops drop[MAX_ENV / 64];
+    const char *keys[MAX_KEYS], *child[CHILD_COUNT];
+    size_t count;
+    size_t envc = scan_env(&ctx, p, drop, keys, child, &count);
+    if (!ctx.env.value[ENV_PATH])
+        ctx.env.value[ENV_PATH] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
     char file[PATH_MAX], home[PATH_MAX];
     const char *configured = ctx.env.value[ENV_TARGET];
@@ -689,22 +713,23 @@ _Noreturn void shim_start(uintptr_t *stack) {
         fallback(&ctx);
     }
 
-    struct setting set[5];
-    size_t count = 0;
-    if (managed) {
-        check_home(&ctx, home, uid, scratch);
-        count = settings(&ctx, p, home, set);
-    }
+    if (managed) check_home(&ctx, home, uid, scratch);
+    // An explicit Antigravity directory disables both replacements and drops.
+    if (!managed || !apply_settings(&ctx, p, home)) count = 0;
+
     char *new_envp[envc + count + 1];
-    // Reserve only the selected settings. Stack probes touch every reserved page.
-    char additions[count ? count * PATH_MAX : 1];
+    size_t home_len = managed ? length(home) : 0;
+    char additions[count ? count * (home_len + SETTING_OVERHEAD) : 1];
     char *next = additions;
     size_t n = 0;
-    for (size_t i = 0; i < envc; ++i)
-        if (!remove_entry(orig_envp[i], p, set, count)) new_envp[n++] = orig_envp[i];
+    for (size_t i = 0; i < envc; ++i) {
+        const struct drops *word = &drop[i >> 6];
+        uint64_t mask = word->always | (count ? word->managed : 0);
+        if (!(mask & (1ULL << (i & 63)))) new_envp[n++] = orig_envp[i];
+    }
     for (size_t i = 0; i < count; ++i) {
         new_envp[n++] = next;
-        next += format_setting(&ctx, next, p, home, set[i]) + 1;
+        next += format_setting(&ctx, next, p, home, home_len, keys[ENV_COUNT + i], child[i]) + 1;
     }
     new_envp[n] = NULL;
     execute(target, argv, new_envp);
