@@ -19,3 +19,9 @@ undocumented_unsafe_blocks = "deny"
 [workspace.dependencies]
 expect-test = "1.5"
 proptest = { version = "1", default-features = false, features = ["std"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = "s"
