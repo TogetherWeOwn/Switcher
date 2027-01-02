@@ -67,16 +67,28 @@ fn run_isolated(test_name: &str, envs: &[(&str, &str)]) -> bool {
         return false;
     }
     let mut cmd = Command::new(std::env::current_exe().unwrap());
+    for override_var in [
+        "CODEX_HOME",
+        "CLAUDE_CONFIG_DIR",
+        "GROK_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+        "GEMINI_CLI_HOME",
+        "COPILOT_HOME",
+    ] {
+        cmd.env_remove(override_var);
+    }
     cmd.env("SWITCHER_FV_ISOLATED", "1")
         .args(["--exact", test_name, "--ignored", "--nocapture"]);
     for (k, v) in envs {
         cmd.env(k, v);
     }
     let out = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        out.status.success(),
-        "isolated replay failed (proving counterexample):\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&out.stdout),
+        out.status.success() && stdout.contains("1 passed"),
+        "isolated replay failed (proving counterexample):\nstdout={stdout}\nstderr={}",
         String::from_utf8_lossy(&out.stderr)
     );
     true
@@ -195,26 +207,23 @@ done
 fn s2_pending_reset_after_rpc_error_permanently_blocks_account() {
     let f = Fixture::new("s2-pending");
     let stub = f.0.join("mock-codex-fail");
+    let mode = f.0.join("mode");
     if std::env::var_os("SWITCHER_FV_ISOLATED").is_none() {
-        // App-server succeeds initialize, then fails account/read BEFORE consume is ever called.
+        fs::write(&mode, "fail").unwrap();
+        // First attempt fails account/read before consume; second attempt succeeds cleanly.
         write_exec(
             &stub,
-            r#"#!/bin/sh
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*)
-      echo '{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"mock"}}}'
-      ;;
-    *'"method":"account/read"'*)
-      echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"transient preflight disconnect"}}'
-      ;;
-  esac
-done
-"#,
+            &format!(
+                "#!/usr/bin/python3 -I\nimport json, pathlib, sys\nmode = pathlib.Path({:?}).read_text().strip()\nfor line in sys.stdin:\n    msg = json.loads(line)\n    if msg.get('method') == 'initialized': continue\n    m = msg.get('method')\n    if m == 'initialize': out = {{'jsonrpc': '2.0', 'id': msg['id'], 'result': {{'serverInfo': {{'name': 'mock'}}}}}}\n    elif m == 'account/read' and mode == 'fail': out = {{'jsonrpc': '2.0', 'id': msg['id'], 'error': {{'code': -32000, 'message': 'transient preflight disconnect'}}}}\n    elif m == 'account/read': out = {{'jsonrpc': '2.0', 'id': msg['id'], 'result': {{'account': {{'accountId': 'nat-1'}}}}}}\n    elif m == 'account/rateLimits/read': out = {{'jsonrpc': '2.0', 'id': msg['id'], 'result': {{'accountId': 'nat-1', 'rateLimitResetCredits': {{'availableCount': 1, 'credits': [{{'id': 'cred-1', 'resetType': 'codexRateLimits', 'status': 'available'}}]}}}}}}\n    elif m == 'account/rateLimitResetCredit/consume': out = {{'jsonrpc': '2.0', 'id': msg['id'], 'result': {{'outcome': 'reset'}}}}\n    else: out = {{'jsonrpc': '2.0', 'id': msg['id'], 'result': {{'ok': True}}}}\n    print(json.dumps(out), flush=True)\n",
+                mode
+            ),
         );
         run_isolated(
             "s2_pending_reset_after_rpc_error_permanently_blocks_account",
-            &[("SWITCHER_CODEX_BIN", stub.to_str().unwrap())],
+            &[
+                ("SWITCHER_CODEX_BIN", stub.to_str().unwrap()),
+                ("SWITCHER_FV_MODE", mode.to_str().unwrap()),
+            ],
         );
         return;
     }
@@ -258,7 +267,8 @@ done
     let first_err = first.unwrap_err();
     assert_eq!(first_err.status, 409, "expected pending block");
 
-    // Step 2: retry with a fresh idempotency key is permanently blocked by the stuck Pending entry.
+    // Step 2: stub becomes healthy; retrying with a fresh idempotency key must succeed.
+    fs::write(std::env::var_os("SWITCHER_FV_MODE").unwrap(), "ok").unwrap();
     let second = service.handle(
         "POST",
         &route,
@@ -270,15 +280,10 @@ done
             "idempotency_key": "attempt-2"
         }),
     );
-    assert!(
-        second.is_ok()
-            || !second
-                .as_ref()
-                .unwrap_err()
-                .message
-                .contains("pending reset or spent credit"),
-        "account is permanently wedged by unresolved Pending reset journal entry after preflight error"
+    let ok = second.expect(
+        "account is permanently wedged by unresolved Pending reset journal entry after preflight error",
     );
+    assert_eq!(ok["receipt"], "Redeemed");
 }
 
 #[test]
@@ -518,15 +523,14 @@ fn s4_autostart_crash_between_symlink_and_manifest_wedges_modified() {
         .unwrap();
     assert_eq!(before["status"], "Modified");
 
-    // Invariant CrashRecoveryConverges: retrying enable or disable must converge out of Modified.
+    // Invariant CrashRecoveryConverges: retrying enable must converge to Enabled (or disable to Disabled).
     let retry_enable = service.handle("POST", "/api/autostart", &json!({"enabled": true}));
-    let _retry_disable = service.handle("POST", "/api/autostart", &json!({"enabled": false}));
-    let after = service
+    let after_enable = service
         .handle("GET", "/api/autostart", &Value::Null)
         .unwrap();
     assert!(
-        retry_enable.is_ok() || after["status"] != "Modified",
-        "autostart remained permanently wedged in Modified after crash"
+        retry_enable.is_ok() && after_enable["status"] == "Enabled",
+        "autostart remained permanently wedged in Modified after crash: {after_enable}"
     );
 }
 
@@ -598,9 +602,9 @@ fn s5_tailnet_disable_bypassed_via_local_peer_path() {
     server_thread.join().unwrap();
 
     let status: u16 = resp.split_whitespace().nth(1).unwrap().parse().unwrap();
-    assert_ne!(
-        status, 200,
-        "tailnet-paired device bypassed disabled tailnet via /phone/api/peer/local/"
+    assert_eq!(
+        status, 403,
+        "tailnet-paired device bypassed disabled tailnet via /phone/api/peer/local/ (status={status})"
     );
 }
 
@@ -741,12 +745,14 @@ fn s6_device_rename_double_counts_local_usage() {
         .handle("GET", "/api/tokens?range=all", &Value::Null)
         .unwrap();
     let tokens_after = after["totals"]["tokens"].as_u64().unwrap();
+    let records_after = after["totals"]["records"].as_u64().unwrap();
 
     // Invariant ExactOnceAcrossDeviceRename: renaming the local device must not double-count usage.
     assert_eq!(
         tokens_after, tokens_before,
         "device rename double-counted usage: before={tokens_before}, after={tokens_after}"
     );
+    assert_eq!(records_after, 1);
 }
 
 #[test]
@@ -797,9 +803,14 @@ fn s6_claude_streaming_duplicate_drops_final_usage_and_cost() {
         .handle("GET", "/api/tokens?range=all", &Value::Null)
         .unwrap();
     let total_tokens = totals["totals"]["tokens"].as_u64().unwrap();
+    let total_cost = totals["totals"]["cost"].as_f64();
     assert_eq!(
         total_tokens, 600,
         "final Claude streaming usage was dropped by ON CONFLICT DO NOTHING"
+    );
+    assert!(
+        total_cost.is_some_and(|c| (c - 0.25).abs() < 1e-9),
+        "final Claude streaming cost was dropped"
     );
 }
 
@@ -836,11 +847,16 @@ fn s6_limits_forecast_omits_unobserved_active_account() {
     let limits = service
         .handle("GET", "/api/insights/limits", &Value::Null)
         .unwrap();
-    let row = &limits["forecast"][0];
+    let row = limits["forecast"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["provider"] == "codex" && r["label"] == "codex Weekly")
+        .expect("missing codex weekly forecast row");
 
-    // Invariant PoolForecastRequiresAllActiveObserved: pool remaining must be null when an active bound account has Unknown usage.
+    // Invariant PoolForecastRequiresAllActiveObserved: pool remaining must be explicitly present and null when an active bound account has Unknown usage.
     assert!(
-        row["remaining"].is_null(),
+        row.get("remaining").is_some_and(Value::is_null),
         "pool forecast reported partial remaining as complete while active bound pool-2 has Unknown usage"
     );
 }
@@ -849,7 +865,7 @@ fn s6_limits_forecast_omits_unobserved_active_account() {
 #[ignore = "confirmed formal-verification finding (ResetJournal / AtMostOnceConsumePerNativeCredit): importing an existing harness profile directory creates an alias account with an independent reset lock"]
 fn s2_aliased_profile_import_creates_duplicate_account() {
     let f = Fixture::new("s2-alias");
-    let managed_dir = f.db().with_extension("profiles").join("codex/acc-managed");
+    let managed_dir = f.0.join("profiles/codex/acc-managed");
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -957,10 +973,14 @@ fn s4_truncated_auth_json_preserved_on_handback_retry() {
         )
         .unwrap();
 
-    // Invariant AuthJsonNeverPartialPreserved: retry must not classify an empty crashed auth.json as "Preserved".
-    assert_ne!(
-        reply["login"], "Preserved",
+    // Invariant AuthJsonNeverPartialPreserved: retry must transfer the valid login bytes rather than preserving a 0-byte crashed auth.json.
+    assert_eq!(
+        reply["login"], "Transferred",
         "hand-back retry classified 0-byte crashed auth.json as Preserved and left empty file"
+    );
+    assert_eq!(
+        fs::read(codex_home.join("auth.json")).unwrap(),
+        br#"{"token":"synthetic-valid"}"#
     );
 }
 
@@ -1108,4 +1128,8 @@ fn s6_unterminated_eof_jsonl_line_never_ingested() {
         records, 1,
         "valid JSONL record without trailing newline was skipped across repeated refreshes (records={records})"
     );
+    assert_eq!(totals["totals"]["tokens"].as_u64().unwrap(), 50);
+    assert!(totals["totals"]["cost"]
+        .as_f64()
+        .is_some_and(|c| (c - 0.05).abs() < 1e-9));
 }

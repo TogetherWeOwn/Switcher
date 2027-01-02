@@ -203,8 +203,20 @@ mod tests {
     fn unset_path_searches_standard_linux_directories() {
         let launcher = id(&fs::metadata("/proc/self/exe").unwrap());
         let resolved = search(launcher, OsStr::new("sh"), None, None).unwrap();
-        assert!(DEFAULT_PATH
-            .split(':')
-            .any(|dir| resolved == Path::new(dir).join("sh")));
+        let expected_dirs = [
+            "/usr/local/sbin",
+            "/usr/local/bin",
+            "/usr/sbin",
+            "/usr/bin",
+            "/sbin",
+            "/bin",
+        ];
+        assert!(
+            expected_dirs
+                .iter()
+                .any(|dir| resolved == Path::new(dir).join("sh")),
+            "resolved={resolved:?}"
+        );
+        assert!(check_executable(&resolved).is_ok());
     }
 }

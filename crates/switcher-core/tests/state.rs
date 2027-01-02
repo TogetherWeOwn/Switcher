@@ -1,13 +1,14 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Barrier,
+    Barrier, Mutex,
 };
 use std::thread;
 use switcher_core::*;
-use switcher_core::{SnapshotReader, StateError, StateStore, BOOLEAN_SETTINGS};
+use switcher_core::{SnapshotReader, StateError, StateStore};
 
 const P: Provider = Provider::Claude;
 const NOW: Timestamp = Timestamp(1000);
@@ -118,10 +119,27 @@ fn private_database_single_writer_and_read_only_open() {
 fn settings_and_account_fields_survive_reopen() {
     let f = Fixture::new();
     let mut writer = f.open();
-    assert_eq!(writer.get_settings().unwrap().len(), 7);
+    let expected_bool_keys = [
+        "merge_accounts",
+        "compact_accounts",
+        "menu_usage_bars",
+        "antigravity_other_models",
+        "reset_notifications",
+        "auto_use_reset",
+        "auto_switch_claude",
+    ];
+    let initial = writer.get_settings().unwrap();
+    let expected_initial: BTreeMap<String, String> = expected_bool_keys
+        .into_iter()
+        .map(|k| (k.to_owned(), "false".to_owned()))
+        .collect();
+    assert_eq!(initial, expected_initial);
     assert!(!writer.load_provider_state(P).unwrap().auto_use_reset);
-    for key in BOOLEAN_SETTINGS {
-        assert!(writer.set_setting(key, "invalid").is_err());
+    for key in expected_bool_keys {
+        assert!(matches!(
+            writer.set_setting(key, "invalid"),
+            Err(StateError::Invalid(_))
+        ));
         writer.set_setting(key, true).unwrap();
     }
     writer.set_setting("general", "quote ' ;").unwrap();
@@ -152,15 +170,21 @@ fn settings_and_account_fields_survive_reopen() {
     writer
         .upsert_account(Provider::Codex, &account("b"), Some("two"))
         .unwrap();
-    assert!(writer
-        .upsert_account(Provider::Codex, &a, Some("three"))
-        .is_err());
+    assert!(matches!(
+        writer.upsert_account(Provider::Codex, &a, Some("three")),
+        Err(StateError::Invalid(_))
+    ));
     drop(writer);
     let mut writer = f.open();
     let state = writer.load_provider_state(P).unwrap();
     assert!(state.claude_auto_switch && state.auto_use_reset);
     assert_eq!(state.accounts, [a.clone()]);
-    assert_eq!(writer.get_settings().unwrap()["general"], "quote ' ;");
+    let mut expected_after: BTreeMap<String, String> = expected_bool_keys
+        .into_iter()
+        .map(|k| (k.to_owned(), "true".to_owned()))
+        .collect();
+    expected_after.insert("general".to_owned(), "quote ' ;".to_owned());
+    assert_eq!(writer.get_settings().unwrap(), expected_after);
     assert_eq!(
         writer
             .load_provider_state(Provider::Codex)
@@ -205,9 +229,11 @@ fn stale_cas_and_duplicate_pick_change_nothing() {
     let (mut w, rev) = f.pair();
     let prior = w.load_provider_state(P).unwrap();
     let stale = Revision(rev.0 - 1);
-    assert!(
-        matches!(w.commit_selection(P, stale, &id("a"), true, None), Err(StateError::Conflict{expected,actual}) if expected==stale && actual==rev)
-    );
+    assert!(matches!(
+        w.commit_selection(P, stale, &id("b"), true, None),
+        Err(StateError::Conflict { expected, actual }) if expected == stale && actual == rev
+    ));
+    assert_eq!(w.load_provider_state(P).unwrap(), prior);
     assert_eq!(
         w.commit_selection(P, rev, &id("a"), true, None).unwrap(),
         rev
@@ -229,19 +255,32 @@ fn observations_cannot_cross_a_pick_removal_or_reenrollment() {
     let old = before.accounts[0].account_revision;
     w.remove_account(&id("a"), NOW, &LocalDayEnds::new())
         .unwrap();
+    let after_remove = w.load_provider_state(P).unwrap();
+    assert_eq!(
+        after_remove
+            .accounts
+            .iter()
+            .map(|a| a.id.clone())
+            .collect::<Vec<_>>(),
+        vec![id("b")]
+    );
     assert!(!w
         .record_observation(&id("a"), old, &windows(), NOW)
         .unwrap());
-    assert_eq!(w.load_provider_state(P).unwrap().accounts.len(), 1);
+    assert_eq!(w.load_provider_state(P).unwrap(), after_remove);
     let new = add(&mut w, "a");
+    let after_reenroll = w.load_provider_state(P).unwrap();
     assert!(!w
         .record_observation(&id("a"), old, &windows(), NOW)
         .unwrap());
+    assert_eq!(w.load_provider_state(P).unwrap(), after_reenroll);
     assert!(w
         .record_observation(&id("a"), new, &windows(), NOW)
         .unwrap());
+    let after_valid = w.load_provider_state(P).unwrap();
     for at in [NOW, Timestamp(999)] {
         assert!(!w.record_observation(&id("a"), new, &[], at).unwrap());
+        assert_eq!(w.load_provider_state(P).unwrap(), after_valid);
     }
     let state = w.load_provider_state(P).unwrap();
     assert_eq!(state.hand_picked, Some(id("b")));
@@ -264,9 +303,14 @@ fn deactivation_keeps_policy_removal_clears_selection_and_policy() {
     let today: EndDate = "2026-01-03".parse().unwrap();
     let reserve = Some(ReserveLimit::new(20).unwrap());
     let mut a = w.load_provider_state(P).unwrap().accounts[0].clone();
+    let prior = w.load_provider_state(P).unwrap();
     a.reserve = reserve;
     a.end_date = Some("2026-01-02".parse().unwrap());
-    assert!(w.save_account_policy(&a, today).is_err());
+    assert!(matches!(
+        w.save_account_policy(&a, today),
+        Err(StateError::Invalid(_))
+    ));
+    assert_eq!(w.load_provider_state(P).unwrap(), prior);
     a.end_date = Some(today);
     w.save_account_policy(&a, today).unwrap();
     let ends = LocalDayEnds::new();
@@ -277,9 +321,11 @@ fn deactivation_keeps_policy_removal_clears_selection_and_policy() {
     assert!(state.accounts[0].inactive);
     assert_eq!(state.accounts[0].reserve, reserve);
     assert_eq!(state.accounts[0].end_date, Some(today));
-    assert!(w
-        .commit_selection(P, state.revision, &id("a"), true, None)
-        .is_err());
+    assert!(matches!(
+        w.commit_selection(P, state.revision, &id("a"), true, None),
+        Err(StateError::NotFound)
+    ));
+    assert_eq!(w.load_provider_state(P).unwrap(), state);
     w.set_inactive(&id("a"), false, NOW, &ends).unwrap();
     let rev = w.load_provider_state(P).unwrap().revision;
     w.commit_selection(P, rev, &id("a"), true, None).unwrap();
@@ -314,39 +360,77 @@ fn cooldown_is_committed_with_automatic_move() {
 fn concurrent_snapshots_never_mix_revision_identity_and_binding() {
     let f = Fixture::new();
     let (mut writer, base) = f.pair();
+    let committed = Mutex::new(BTreeMap::from([(base, "a")]));
+    let observed = Mutex::new(Vec::<(Revision, &'static str)>::new());
+    let done = std::sync::atomic::AtomicBool::new(false);
     let barrier = Barrier::new(5);
+    let mut final_rev = base;
     thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
                 let mut reader = f.reader();
                 let mut last = base;
+                let mut local = Vec::new();
                 barrier.wait();
-                for _ in 0..500 {
+                loop {
                     let s = reader.read_selection(P).unwrap();
                     assert!(s.revision >= last);
                     last = s.revision;
-                    let name = if (last.0 - base.0).is_multiple_of(2) {
-                        "a"
-                    } else {
-                        "b"
+                    let name = match s.active.as_ref().map(AccountId::as_str) {
+                        Some("a") => "a",
+                        Some("b") => "b",
+                        other => panic!("unexpected active selection: {other:?}"),
                     };
-                    assert_eq!(s.active, Some(id(name)));
                     assert_eq!(s.hand_picked, s.active);
                     assert_eq!(s.binding_ref, Some(format!("binding-{name}")));
                     assert_eq!(s.native_account_id, Some(format!("native-{name}")));
+                    local.push((s.revision, name));
+                    if done.load(Ordering::Acquire) {
+                        break;
+                    }
                 }
+                observed.lock().unwrap().extend(local);
             });
         }
+        struct DoneGuard<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for DoneGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _guard = DoneGuard(&done);
         let mut rev = base;
         barrier.wait();
         for i in 1..=200 {
             let name = if i % 2 == 0 { "a" } else { "b" };
-            rev = writer
+            let next = writer
                 .commit_selection(P, rev, &id(name), true, None)
                 .unwrap();
-            assert_eq!(rev.0, base.0 + i);
+            assert!(next > rev);
+            committed.lock().unwrap().insert(next, name);
+            rev = next;
         }
+        final_rev = rev;
     });
+    let committed = committed.into_inner().unwrap();
+    let seen = observed.into_inner().unwrap();
+    let mut distinct = BTreeSet::new();
+    for (rev, name) in seen {
+        assert_eq!(
+            committed.get(&rev),
+            Some(&name),
+            "revision {rev:?} mismatched committed account"
+        );
+        distinct.insert(rev);
+    }
+    assert!(
+        distinct.len() > 1,
+        "readers only observed a single revision: {distinct:?}"
+    );
+    let end = f.reader().read_selection(P).unwrap();
+    assert_eq!(end.revision, final_rev);
+    assert_eq!(end.active, Some(id("a")));
+    assert_eq!(end.binding_ref.as_deref(), Some("binding-a"));
 }
 
 #[test]
@@ -370,7 +454,12 @@ fn antigravity_requires_an_explicit_new_pick_after_deactivation() {
     }
     let rev = w.load_provider_state(p).unwrap().revision;
     let rev = w.commit_selection(p, rev, &id("a"), true, None).unwrap();
-    assert!(w.commit_auto_switch(p, rev, &id("b"), NOW).is_err());
+    let before = w.load_provider_state(p).unwrap();
+    assert!(matches!(
+        w.commit_auto_switch(p, rev, &id("b"), NOW),
+        Err(StateError::Invalid(_))
+    ));
+    assert_eq!(w.load_provider_state(p).unwrap(), before);
     w.set_inactive(&id("a"), true, NOW, &LocalDayEnds::new())
         .unwrap();
     let state = w.load_provider_state(p).unwrap();
@@ -391,17 +480,26 @@ fn successful_observation_clears_health_and_pending_reset_and_invalidates_old_po
     a.health.needs_relogin = true;
     let generation = w.upsert_account(P, &a, Some("binding")).unwrap();
     let before = w.load_provider_state(P).unwrap();
+    assert!(before.accounts[0].reset_state.pending_reset);
+    assert!(before.accounts[0].health.needs_relogin);
+    assert_eq!(
+        before.accounts[0].health.transient_error_until,
+        Some(Timestamp(4100))
+    );
     assert!(w
         .record_observation(&id("a"), generation, &[], NOW)
         .unwrap());
+    let after_obs = w.load_provider_state(P).unwrap();
     assert!(matches!(
         w.commit_selection(P, before.revision, &id("a"), true, None),
         Err(StateError::Conflict { .. })
     ));
-    assert!(w
-        .upsert_account(P, &before.accounts[0], Some("old"))
-        .is_err());
+    assert!(matches!(
+        w.upsert_account(P, &before.accounts[0], Some("old")),
+        Err(StateError::Invalid(_))
+    ));
     let state = w.load_provider_state(P).unwrap();
+    assert_eq!(state, after_obs);
     let a = &state.accounts[0];
     assert_eq!(
         a.health,
@@ -428,10 +526,12 @@ fn launch_snapshot_relogin_gate_registry_reconcile_and_fs_primitives() {
     relogin.health.needs_relogin = true;
     w.upsert_account(P, &relogin, Some("profile:/tmp/relogin"))
         .unwrap();
-    let rev = w.load_provider_state(P).unwrap().revision;
-    assert!(w
-        .commit_selection(P, rev, &id("relogin"), true, None)
-        .is_err());
+    let before = w.load_provider_state(P).unwrap();
+    assert!(matches!(
+        w.commit_selection(P, before.revision, &id("relogin"), true, None),
+        Err(StateError::NotFound)
+    ));
+    assert_eq!(w.load_provider_state(P).unwrap(), before);
 
     add(&mut w, "ready");
     let rev = w.load_provider_state(P).unwrap().revision;
@@ -468,7 +568,25 @@ fn launch_snapshot_relogin_gate_registry_reconcile_and_fs_primitives() {
             .unwrap();
     }
     let w = f.open();
-    assert_eq!(w.providers().unwrap().len(), Provider::ALL.len());
+    let providers: BTreeSet<String> = w
+        .providers()
+        .unwrap()
+        .into_iter()
+        .map(|(p, _, _)| p.as_str().to_owned())
+        .collect();
+    let expected_providers: BTreeSet<String> = [
+        "claude",
+        "codex",
+        "antigravity",
+        "grok",
+        "opencode",
+        "gemini",
+        "copilot",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(providers, expected_providers);
     assert_eq!(
         w.get_settings()
             .unwrap()
@@ -478,7 +596,7 @@ fn launch_snapshot_relogin_gate_registry_reconcile_and_fs_primitives() {
     );
     drop(w);
 
-    // FileLock unlocks cleanly on Drop and StagedFile applies explicit mode.
+    // FileLock unlocks cleanly on Drop and StagedFile applies explicit mode and exact bytes.
     let lock_path = f.0.join("guard.lock");
     {
         let _guard = FileLock::try_lock_exclusive_file(&lock_path).unwrap();
@@ -486,23 +604,32 @@ fn launch_snapshot_relogin_gate_registry_reconcile_and_fs_primitives() {
     }
     let _reacquired = FileLock::try_lock_exclusive_file(&lock_path).unwrap();
     let dst = f.0.join("exec.bin");
-    StagedFile::write(&f.0, b"#!/bin/sh\n", 0o755)
+    let script = b"#!/bin/sh\necho ok\n";
+    StagedFile::write(&f.0, script, 0o755)
         .unwrap()
         .replace(&dst)
         .unwrap();
+    assert_eq!(fs::read(&dst).unwrap(), script);
     assert_eq!(
         fs::metadata(&dst).unwrap().permissions().mode() & 0o777,
         0o755
     );
 
-    // ProviderSpec round-trips every provider and shim alias.
-    for p in Provider::ALL {
-        let spec = p.spec();
-        assert_eq!(spec.provider, p);
-        assert_eq!(spec.id.parse::<Provider>().unwrap(), p);
-        for shim in spec.shim_names {
-            assert_eq!(Provider::from_argv0(std::ffi::OsStr::new(shim)), Some(p));
-        }
+    // Independent provider and shim-alias resolution contract.
+    for (shim, expected) in [
+        ("claude", Provider::Claude),
+        ("codex", Provider::Codex),
+        ("agy", Provider::Antigravity),
+        ("antigravity", Provider::Antigravity),
+        ("grok", Provider::Grok),
+        ("opencode", Provider::OpenCode),
+        ("gemini", Provider::Gemini),
+        ("copilot", Provider::Copilot),
+    ] {
+        assert_eq!(
+            Provider::from_argv0(std::ffi::OsStr::new(shim)),
+            Some(expected)
+        );
     }
     assert!(AccountBinding::parse("profile:/tmp/a")
         .unwrap()

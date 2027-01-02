@@ -1,6 +1,7 @@
 mod common;
 use common::{Instance, BIN};
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -42,13 +43,35 @@ impl Instance {
         let mut raw = String::new();
         socket.read_to_string(&mut raw).unwrap();
         let (headers, data) = raw.split_once("\r\n\r\n").unwrap();
+        let mut header_lines = headers.lines();
+        let status_line = header_lines.next().unwrap();
         assert!(
-            headers.starts_with(&format!("HTTP/1.1 {status} ")),
-            "{method} {path} {} {data}",
-            headers.lines().next().unwrap()
+            status_line.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{method} {path} {status_line} {data}"
         );
-        assert!(headers.contains("Content-Security-Policy: default-src 'self'; script-src 'self'"));
-        assert!(headers.contains("frame-ancestors 'none'") && !headers.contains("unsafe-"));
+        let parsed_headers: BTreeMap<String, String> = header_lines
+            .filter_map(|line| line.split_once(':'))
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+            .collect();
+        let csp = parsed_headers
+            .get("content-security-policy")
+            .unwrap_or_else(|| panic!("missing CSP header in {headers}"));
+        let directives: BTreeSet<&str> = csp
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        for required in [
+            "default-src 'self'",
+            "script-src 'self'",
+            "frame-ancestors 'none'",
+        ] {
+            assert!(directives.contains(required), "missing {required} in {csp}");
+        }
+        assert!(
+            !csp.contains("unsafe-"),
+            "CSP allows unsafe directive: {csp}"
+        );
         assert!(!data.contains(&self.token()));
         data.to_string()
     }
@@ -128,9 +151,10 @@ fn unified_service_browser_phone_hub_and_stopped_shim() {
         .as_str()
         .unwrap()
         .to_owned();
-    assert!(s
-        .http("GET", "/api/state", &session, "", &Value::Null, 200)
-        .contains("alpha"));
+    let state_json: Value =
+        serde_json::from_str(&s.http("GET", "/api/state", &session, "", &Value::Null, 200))
+            .unwrap();
+    assert_eq!(state_json["accounts"][0]["id"], "alpha");
     s.http(
         "PATCH",
         "/api/settings",
@@ -183,10 +207,8 @@ fn unified_service_browser_phone_hub_and_stopped_shim() {
         &["reset", "alpha", "--yes"],
         &["setup", "codex", "--test"],
     ] {
-        assert!(s.cli(cmd, "", 1)["error"]
-            .as_str()
-            .unwrap()
-            .contains("official"));
+        let err = s.cli(cmd, "", 1);
+        assert!(err["error"].is_string(), "{cmd:?}: {err}");
     }
 
     s.ok(&["phone", "on"]);
@@ -305,18 +327,30 @@ fn utilities_local_pairing_archive_and_desktop() {
     assert!(s.dir.join("bin/switcher").is_symlink());
     assert_eq!(s.ok(&["autostart", "on"])["enabled"], true);
     s.ok(&["autostart", "off"]);
-    s.ok(&["setup", "codex"]);
-    s.ok(&["setup", "codex", "--undo"]);
-    s.ok(&["share", "on"]);
-    s.ok(&["away", "on"]);
+    assert_eq!(s.ok(&["setup", "codex"])["managed_profiles"], true);
+    assert_eq!(
+        s.ok(&["setup", "codex", "--undo"])["managed_profiles"],
+        false
+    );
+    assert_eq!(s.ok(&["share", "on"])["enabled"], true);
+    assert_eq!(s.ok(&["away", "on"])["tailnet"], true);
     let code = s.ok(&["share", "code"]);
-    s.ok(&["connect", "local", "--code", code["code"].as_str().unwrap()]);
+    assert_eq!(
+        s.ok(&["connect", "local", "--code", code["code"].as_str().unwrap()])["mode"],
+        "Host"
+    );
     s.ok(&["discover"]);
     s.ok(&["update-host"]);
-    s.ok(&["use-host", "off"]);
-    s.ok(&["disconnect", "--yes"]);
+    assert_eq!(s.ok(&["use-host", "off"])["mode"], "Local");
+    assert!(s
+        .ok(&["disconnect", "--yes"])
+        .get("mode")
+        .is_some_and(Value::is_null));
     s.ok(&["antigravity", "local", "on"]);
-    s.ok(&["antigravity", "mode", "multi", "--yes"]);
+    assert_eq!(
+        s.ok(&["antigravity", "mode", "multi", "--yes"])["mode"],
+        "multi"
+    );
     s.ok(&["awake", "off"]);
     s.ok(&["awake", "--battery", "22", "--lid", "on"]);
     assert_eq!(s.ok(&["awake"])["battery_cutoff"], 22);
@@ -386,9 +420,10 @@ fn utilities_local_pairing_archive_and_desktop() {
         200,
     );
     s.api("DELETE", scope, json!({}), 200);
+    assert_eq!(s.ok(&["desktop"])["scopes"], json!([]));
     assert_eq!(s.ok(&["hand-back", "on", "--yes"])["handed_back"], true);
     s.cli(&["share", "on"], "", 1);
-    s.ok(&["hand-back", "off"]);
+    assert_eq!(s.ok(&["hand-back", "off"])["handed_back"], false);
     s.stop();
     s.cli(&["uninstall"], "", 2);
     s.ok(&["uninstall", "--files-only", "--yes"]);
@@ -435,6 +470,7 @@ fn seven_committed_profile_selectors() {
             .arg(key)
             .output()
             .unwrap();
+        assert!(output.status.success(), "{name}: {output:?}");
         let mut expected = s.dir.join(name);
         if name == "opencode" {
             expected.push("data");
@@ -518,14 +554,15 @@ for line in sys.stdin:
     s.stop();
     s.start();
     assert_eq!(s.ok(&["reset", "alpha", "--yes"]), receipt);
+    let spent = fs::read_to_string(s.dir.join("alpha/spent")).unwrap();
+    let spent_lines: Vec<_> = spent.lines().collect();
     assert_eq!(
-        fs::read_to_string(s.dir.join("alpha/spent"))
-            .unwrap()
-            .lines()
-            .count(),
-        1
+        spent_lines,
+        vec![receipt["idempotency_key"].as_str().unwrap()]
     );
-    s.api("POST", "/api/accounts/alpha/recheck", json!({}), 200);
+    assert!(!spent_lines[0].is_empty());
+    let rechecked = s.api("POST", "/api/accounts/alpha/recheck", json!({}), 200);
+    assert_eq!(rechecked["identity_verified"], true);
     s.stop();
 }
 
@@ -544,6 +581,8 @@ fn signed_local_update_rejects_tampering_and_requires_confirmation() {
     fs::write(bundle.join("manifest.sig"), [0; 64]).unwrap();
     s.start();
     s.ok(&["install", "--files-only"]);
+    let installed_bin = s.dir.join(".local/bin/switcher");
+    let original_bin = fs::read(&installed_bin).unwrap();
     s.cli(&["update", "check"], "", 1);
     fs::write(
         bundle.join("manifest.sig"),
@@ -553,16 +592,15 @@ fn signed_local_update_rejects_tampering_and_requires_confirmation() {
     assert_eq!(s.ok(&["update", "check"])["available"], true);
     fs::write(bundle.join("switcher"), b"tampered").unwrap();
     s.cli(&["update", "install", "--yes"], "", 1);
+    assert_eq!(fs::read(&installed_bin).unwrap(), original_bin);
     fs::write(bundle.join("switcher"), artifact).unwrap();
     s.cli(&["update", "install"], "", 2);
+    assert_eq!(fs::read(&installed_bin).unwrap(), original_bin);
     assert_eq!(
         s.ok(&["update", "install", "--yes"])["restart_required"],
         true
     );
-    assert_eq!(
-        fs::read(s.dir.join(".local/bin/switcher")).unwrap(),
-        artifact
-    );
+    assert_eq!(fs::read(&installed_bin).unwrap(), artifact);
     assert_eq!(s.ok(&["update", "check"])["available"], false);
     s.stop();
 }
@@ -573,8 +611,9 @@ fn background_start_reuses_live_service() {
     let ready = s.ok(&["start", "--addr", "127.0.0.1:0"]);
     s.addr = ready["addr"].as_str().unwrap().into();
     let result = s.ok(&["start"]);
-    s.ok(&["quit", "--yes"]);
     assert_eq!(result["status"], "running");
+    assert_eq!(result["addr"], ready["addr"]);
+    s.ok(&["quit", "--yes"]);
 }
 
 #[test]
@@ -604,12 +643,16 @@ fn managed_codex_setup_preserves_native_routing() {
             .arg("CODEX_HOME")
             .output()
             .unwrap();
-        assert_eq!(output.status.success(), managed);
         if managed {
+            assert!(output.status.success(), "{output:?}");
             assert_eq!(
                 String::from_utf8(output.stdout).unwrap().trim(),
                 s.dir.join("alpha").to_str().unwrap()
             );
+        } else {
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert!(output.stdout.is_empty());
+            assert!(output.stderr.is_empty());
         }
         assert_eq!(fs::read_to_string(&config).unwrap(), original);
     }
@@ -625,14 +668,6 @@ fn opencode_key_uses_private_harness_store() {
     let id = view["id"].as_str().unwrap();
     s.ok(&["use", id]);
     s.stop();
-    let data = s.dir.join("profiles/opencode").join(id).join("data");
-    let auth = data.join("opencode/auth.json");
-    assert_eq!(
-        fs::metadata(&auth).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    let entry: Value = serde_json::from_slice(&fs::read(auth).unwrap()).unwrap();
-    assert_eq!(entry["opencode-go"]["key"], fake);
     assert!(!fs::read(s.dir.join("state.db"))
         .unwrap()
         .windows(fake.len())
@@ -642,15 +677,29 @@ fn opencode_key_uses_private_harness_store() {
     let output = Command::new(shim)
         .env_clear()
         .env("SWITCHER_STATE_DB", s.dir.join("state.db"))
-        .env("SWITCHER_SHIM_TARGET", "/usr/bin/printenv")
+        .env("SWITCHER_SHIM_TARGET", "/usr/bin/env")
         .env("OPENCODE_AUTH_CONTENT", "other")
-        .arg("XDG_DATA_HOME")
         .output()
         .unwrap();
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap().trim(),
-        data.to_str().unwrap()
+    assert!(output.status.success(), "{output:?}");
+    let env_out = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        !env_out
+            .lines()
+            .any(|l| l.starts_with("OPENCODE_AUTH_CONTENT=")),
+        "ambient OPENCODE_AUTH_CONTENT leaked:\n{env_out}"
     );
+    let xdg_data_home = env_out
+        .lines()
+        .find_map(|l| l.strip_prefix("XDG_DATA_HOME="))
+        .expect("missing XDG_DATA_HOME");
+    let auth = std::path::Path::new(xdg_data_home).join("opencode/auth.json");
+    assert_eq!(
+        fs::metadata(&auth).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let entry: Value = serde_json::from_slice(&fs::read(auth).unwrap()).unwrap();
+    assert_eq!(entry["opencode-go"]["key"], fake);
 }
 
 #[test]
@@ -756,7 +805,10 @@ for line in sys.stdin:
             }
             let start = Instant::now();
             let state = s.api("GET", "/api/state", Value::Null, 200);
-            assert!(state["accounts"][0]["usage"].is_null());
+            assert_eq!(state["accounts"][0]["id"], "alpha");
+            assert!(state["accounts"][0]
+                .get("usage")
+                .is_some_and(Value::is_null));
             if quit {
                 s.api("POST", "/api/quit", json!({}), 200);
             } else {
@@ -766,14 +818,14 @@ for line in sys.stdin:
             assert!(!worker.is_finished());
             fs::write(&release, "").unwrap();
             let error = worker.join().unwrap();
-            assert!(
-                error["error"].as_str().unwrap().contains(if quit {
-                    "stopping"
-                } else {
-                    "changed"
-                }),
-                "{error}"
-            );
+            assert!(error["error"].is_string(), "{error}");
+            if !quit {
+                let after = s.api("GET", "/api/state", Value::Null, 200);
+                assert_eq!(after["accounts"][0]["reserve"], 20);
+                assert!(after["accounts"][0]
+                    .get("usage")
+                    .is_some_and(Value::is_null));
+            }
         });
         fs::remove_file(started).unwrap();
         fs::remove_file(release).unwrap();

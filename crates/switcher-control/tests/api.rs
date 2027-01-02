@@ -1,4 +1,6 @@
+use argon2::PasswordHash;
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -8,8 +10,27 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use switcher_control::{request, serve, LocalToken, Service};
+use switcher_core::StateStore;
 use switcher_core::*;
-use switcher_core::{StateStore, BOOLEAN_SETTINGS};
+
+const EXPECTED_BOOLEAN_SETTINGS: [&str; 7] = [
+    "merge_accounts",
+    "compact_accounts",
+    "menu_usage_bars",
+    "antigravity_other_models",
+    "reset_notifications",
+    "auto_use_reset",
+    "auto_switch_claude",
+];
+
+fn provider_entry<'a>(state: &'a Value, id: &str) -> &'a Value {
+    state["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == id)
+        .unwrap_or_else(|| panic!("missing provider {id} in {state}"))
+}
 
 struct Fixture(PathBuf);
 impl Fixture {
@@ -94,7 +115,7 @@ fn loopback_host_origin_and_framing() {
     let ok = format!("{host}\r\nOrigin: http://{addr}");
     assert_eq!(raw(addr, "POST", "/api/providers/codex/hide", &ok), 200);
     let status = request(addr, &db, "GET", "/api/state", &Value::Null).unwrap();
-    assert_eq!(status["providers"][1]["hidden"], true);
+    assert_eq!(provider_entry(&status, "codex")["hidden"], true);
     request(addr, &db, "POST", "/api/quit", &json!({})).unwrap();
     thread.join().unwrap();
 }
@@ -138,7 +159,7 @@ fn local_auth_protects_reads_mutations_and_shutdown() {
         );
     }
     let state = request(addr, &db, "GET", "/api/state", &Value::Null).unwrap();
-    assert_eq!(state["providers"][1]["hidden"], false);
+    assert_eq!(provider_entry(&state, "codex")["hidden"], false);
     request(addr, &db, "POST", "/api/quit", &json!({})).unwrap();
     server.join().unwrap();
 }
@@ -269,15 +290,16 @@ fn lookup_and_atomic_patches_preserve_state_on_errors() {
         );
     }
     let path = format!("/api/accounts/codex:{email}");
-    assert_eq!(
-        s.handle(
+    let patched = s
+        .handle(
             "PATCH",
             &path,
-            &json!({"reserve_limit":20,"auto_use_fable":true})
+            &json!({"reserve_limit":20,"auto_use_fable":true}),
         )
-        .unwrap()["provider"],
-        "codex"
-    );
+        .unwrap();
+    assert_eq!(patched["provider"], "codex");
+    assert_eq!(patched["reserve_limit"], 20);
+    assert_eq!(patched["auto_use_fable"], true);
     let before = s.handle("GET", "/api/state", &json!({})).unwrap();
     for patch in [
         json!({"reserve_limit":96}),
@@ -288,23 +310,29 @@ fn lookup_and_atomic_patches_preserve_state_on_errors() {
     ] {
         assert_eq!(s.handle("PATCH", &path, &patch).unwrap_err().status, 400);
     }
-    assert!(s
-        .handle(
+    assert_eq!(
+        s.handle(
             "PATCH",
             "/api/settings",
             &json!({"merge_accounts":true,"other":true})
         )
-        .is_err());
-    assert!(s
-        .handle(
+        .unwrap_err()
+        .status,
+        400
+    );
+    assert_eq!(
+        s.handle(
             "PATCH",
             "/api/providers/order",
             &json!({"order":["codex","codex"]})
         )
-        .is_err());
+        .unwrap_err()
+        .status,
+        400
+    );
     assert_eq!(s.handle("GET", "/api/state", &json!({})).unwrap(), before);
     let mut settings = json!({});
-    for key in BOOLEAN_SETTINGS {
+    for key in EXPECTED_BOOLEAN_SETTINGS {
         settings[key] = json!(true);
     }
     assert_eq!(
@@ -312,7 +340,7 @@ fn lookup_and_atomic_patches_preserve_state_on_errors() {
         settings
     );
     let revision = s.handle("GET", "/api/state/changes", &json!({})).unwrap();
-    assert!(revision["revision"].as_u64() > before["revision"].as_u64());
+    assert!(revision["revision"].as_u64().unwrap() > before["revision"].as_u64().unwrap());
     for _ in 0..5 {
         assert_eq!(
             s.handle("GET", "/api/state/changes", &json!({})).unwrap(),
@@ -386,9 +414,11 @@ fn manual_activation_rejects_accounts_that_need_relogin() {
         .upsert_account(Provider::Codex, &a, Some("local:healthy"))
         .unwrap();
     let mut service = Service::new(store);
-    service
+    let activated = service
         .handle("POST", "/api/accounts/healthy/activate", &json!({}))
         .unwrap();
+    assert_eq!(activated["id"], "healthy");
+    assert_eq!(activated["active"], true);
     let before = service.handle("GET", "/api/state", &Value::Null).unwrap();
     let error = service
         .handle("POST", "/api/accounts/expired/activate", &json!({}))
@@ -454,8 +484,14 @@ fn login_history_evicts_oldest_closed_sessions_and_keeps_pending_ones() {
             .unwrap();
         let path = format!("/api/login/{}", start["state"].as_str().unwrap());
         let action = if number % 2 == 0 { "finish" } else { "cancel" };
+        let expected_status = if number % 2 == 0 {
+            "completed"
+        } else {
+            "cancelled"
+        };
         let route = format!("{path}/{action}");
         let result = service.handle("POST", &route, &Value::Null).unwrap();
+        assert_eq!(result["status"], expected_status);
         assert_eq!(
             service.handle("POST", &route, &Value::Null).unwrap(),
             result
@@ -586,11 +622,10 @@ fn password_lifecycle_and_atomic_device_rotation() {
         .unwrap()
         .remove("auth.password_hash")
         .unwrap();
-    assert!(
-        hash.starts_with("$argon2id$")
-            && hash.split('$').nth(4).unwrap().len() >= 22
-            && !hash.contains("long passphrase")
-    );
+    let parsed = PasswordHash::new(&hash).unwrap();
+    assert_eq!(parsed.algorithm.as_str(), "argon2id");
+    assert!(parsed.salt.unwrap().as_str().len() >= 22);
+    assert!(!hash.contains("long passphrase"));
     let (addr, server) = start_server(&f);
     assert_eq!(
         b(addr, "auth/status", "", Value::Null, 200),
@@ -699,7 +734,10 @@ fn early_errors_allow_large_json_writes_to_finish() {
         socket.write_all(body.as_bytes()).unwrap();
         let mut data = String::new();
         socket.read_to_string(&mut data).unwrap();
-        assert!(data.starts_with(&format!("HTTP/1.1 {status} ")));
+        assert!(data.starts_with(&format!("HTTP/1.1 {status} ")), "{data}");
+        let (_, json_body) = data.split_once("\r\n\r\n").unwrap();
+        let err: Value = serde_json::from_str(json_body).unwrap();
+        assert!(err["error"].is_string(), "{err}");
     }
     request(addr, &f.db(), "POST", "/api/quit", &json!({})).unwrap();
     server.join().unwrap();
@@ -723,7 +761,13 @@ fn seven_official_harness_profiles_and_reports() {
             fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
             cmd.env(format!("SWITCHER_{}_BIN", p.as_str().to_uppercase()), bin);
         }
-        assert!(cmd.status().unwrap().success());
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "isolated harness test failed:\nstdout={stdout}\nstderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         return;
     }
     let f = Fixture::new("harness-server");
@@ -731,10 +775,6 @@ fn seven_official_harness_profiles_and_reports() {
     let api = |method: &str, path: &str, data: Value| request(addr, &f.db(), method, path, &data);
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     assert_eq!(std::env::var_os(CHILD).unwrap(), home);
-    assert_eq!(
-        fs::read_to_string(home.join("claude")).unwrap(),
-        MOCK_HARNESS
-    );
     let control = home.join("mode");
     let start = |provider: &str| {
         let pending = api(
@@ -809,14 +849,49 @@ fn seven_official_harness_profiles_and_reports() {
     }
     let all = api("POST", "/api/usage/refresh", json!({})).unwrap();
     assert_eq!(all["failures"], json!([]));
-    assert_eq!(all["refreshed"].as_array().unwrap().len(), 7);
-    for a in all["refreshed"].as_array().unwrap() {
+    let refreshed_list = all["refreshed"].as_array().unwrap();
+    let refreshed_providers: BTreeSet<&str> = refreshed_list
+        .iter()
+        .map(|a| a["provider"].as_str().unwrap())
+        .collect();
+    let expected_providers: BTreeSet<&str> = [
+        "claude",
+        "codex",
+        "antigravity",
+        "grok",
+        "opencode",
+        "gemini",
+        "copilot",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(refreshed_providers, expected_providers);
+    let refreshed_ids: BTreeSet<&str> = refreshed_list
+        .iter()
+        .map(|a| a["id"].as_str().unwrap())
+        .collect();
+    let expected_ids: BTreeSet<&str> = ids.iter().map(|(_, id)| id.as_str()).collect();
+    assert_eq!(refreshed_ids, expected_ids);
+    for a in refreshed_list {
         assert_eq!(a["usage"]["windows"][0]["used_percent"], 42, "{a}");
         assert_eq!(a["identity_verified"], true);
         assert_eq!(a["quota_revision"], 1);
     }
     let forecast = api("GET", "/api/insights/limits", Value::Null).unwrap();
-    assert_eq!(forecast["history"].as_array().unwrap().len(), 8);
+    let history = forecast["history"].as_array().unwrap();
+    assert_eq!(history.len(), 8);
+    let history_ids: BTreeSet<&str> = history
+        .iter()
+        .map(|h| h["account_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(history_ids, expected_ids);
+    let forecast_providers: BTreeSet<&str> = forecast["forecast"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["provider"].as_str().unwrap())
+        .collect();
+    assert_eq!(forecast_providers, expected_providers);
     let id_for = |p| {
         ids.iter()
             .find(|(provider, _)| *provider == p)

@@ -9,8 +9,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use switcher_core::{
-    AccountId, AccountRecord, LocalDayEnds, Percent, Provider, SnapshotReader, StateStore,
-    Timestamp, UsageWindow, WindowKind,
+    AccountId, AccountRecord, LocalDayEnds, Percent, Provider, SnapshotReader, StateError,
+    StateStore, Timestamp, UsageWindow, WindowKind,
 };
 
 struct Fixture(PathBuf);
@@ -86,15 +86,21 @@ fn f1_stale_upsert_resurrects_deleted_account() {
         .unwrap();
     let after_remove = store.load_provider_state(Provider::Codex).unwrap();
     assert!(after_remove.account(&a1).is_none());
-    assert_eq!(after_remove.active, Some(a2));
+    assert_eq!(after_remove.active.as_ref(), Some(&a2));
 
     // Step 3: stale save submits the pre-delete snapshot to upsert_account.
     // Invariant NoDeletedAccountResurrection: stale update must fail, never recreate a1.
     let res = store.upsert_account(Provider::Codex, &stale_snapshot, Some("binding-a1"));
     assert!(
-        res.is_err(),
+        matches!(
+            res,
+            Err(StateError::Invalid(_) | StateError::Conflict { .. })
+        ),
         "stale upsert_account resurrected deleted account a1"
     );
+    let after_stale = store.load_provider_state(Provider::Codex).unwrap();
+    assert!(after_stale.account(&a1).is_none());
+    assert_eq!(after_stale.active, Some(a2));
 }
 
 #[test]
@@ -124,10 +130,20 @@ fn f3_active_account_marked_needs_relogin_remains_selected() {
         .unwrap();
 
     // Invariant ActiveAccountHealthy: launch snapshot must not keep a needs_relogin account active.
+    assert!(
+        store
+            .load_provider_state(Provider::Codex)
+            .unwrap()
+            .account(&a1)
+            .unwrap()
+            .health
+            .needs_relogin
+    );
     let snap = f.reader().read_launch_snapshot(Provider::Codex).unwrap();
-    assert_ne!(
-        snap.selection.active.as_ref(),
-        Some(&a1),
+    assert!(
+        snap.selection.active.is_none()
+            && snap.selection.hand_picked.is_none()
+            && snap.selection.binding_ref.is_none(),
         "launch snapshot kept needs_relogin account a1 active"
     );
 }
@@ -168,6 +184,7 @@ fn f5_pre_failover_observation_accepted_by_core() {
     );
 
     // Step 3: core record_observation receives the pre-failover revision for a2.
+    let before = store.load_provider_state(Provider::Codex).unwrap();
     let accepted = store
         .record_observation(
             &a2,
@@ -184,4 +201,18 @@ fn f5_pre_failover_observation_accepted_by_core() {
         !accepted,
         "core record_observation accepted a pre-failover observation after failover to a2"
     );
+    assert_eq!(store.load_provider_state(Provider::Codex).unwrap(), before);
+    let current_rev = before.account(&a2).unwrap().account_revision;
+    assert!(store
+        .record_observation(
+            &a2,
+            current_rev,
+            &[UsageWindow {
+                kind: WindowKind::Weekly,
+                used_percent: Percent::new(40).unwrap(),
+                resets_at: Some(Timestamp(2000)),
+            }],
+            Timestamp(1002),
+        )
+        .unwrap());
 }
