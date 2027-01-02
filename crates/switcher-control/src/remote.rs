@@ -701,7 +701,7 @@ impl Service {
         }
         let r = &mut self.remote;
         let enabled = || boolean(&body["enabled"]);
-        let mut probe = false;
+        let (mut probe, mut save_host) = (false, false);
         match (method, &path[1..]) {
             ("GET", []) => probe = true,
             ("POST", ["health-check"]) => {
@@ -716,21 +716,20 @@ impl Service {
                     r.host.pairing = None;
                     r.host.tailnet = false;
                 }
-                self.save_registry(SHARING, self.remote.host.to_json())?;
+                save_host = true;
             }
             ("POST", ["host", "pairing"]) => {
                 return Ok(json!({"code":r.host.issue_code(r.start.elapsed())?,"expires_in":300}))
             }
             ("POST", ["host", "pair"]) => {
-                let token = self.pair_device(body, requested_network(body)?)?;
-                return Ok(json!({"token":token}));
+                return Ok(json!({"token":self.pair_device(body, requested_network(body)?)?}));
             }
             ("POST", ["host", "tailnet"] | ["tailnet"]) => {
                 if !r.host.enabled {
                     return Err(denied("Disabled"));
                 }
                 r.host.tailnet = enabled()?;
-                self.save_registry(SHARING, self.remote.host.to_json())?;
+                save_host = true;
             }
             ("POST", ["tailnet", "remove"]) => {
                 confirmed(body)?;
@@ -738,7 +737,7 @@ impl Service {
                     return Err(denied("Disabled"));
                 }
                 r.host.tailnet = false;
-                self.save_registry(SHARING, self.remote.host.to_json())?;
+                save_host = true;
             }
             ("DELETE", ["host", "devices", id]) => {
                 r.host
@@ -747,7 +746,7 @@ impl Service {
                     .find(|d| d.id == *id)
                     .ok_or_else(|| denied("UnknownDevice"))?
                     .revoked = true;
-                self.save_registry(SHARING, self.remote.host.to_json())?;
+                save_host = true;
             }
             ("GET", ["discover"]) => {
                 return Ok(
@@ -794,6 +793,9 @@ impl Service {
             ("GET" | "POST", ["host-update"]) => return self.paired(method, false, body),
             ("GET", ["fleet"]) => return self.paired(method, true, body),
             _ => return Err(missing()),
+        }
+        if save_host {
+            self.save_registry(SHARING, self.remote.host.to_json())?;
         }
         let r = &mut self.remote;
         let mut healthy = None;

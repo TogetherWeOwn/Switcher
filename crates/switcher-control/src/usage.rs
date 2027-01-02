@@ -986,7 +986,14 @@ fn parse_codex(v: &Value, state: &mut ScanState) -> Option<Record> {
         "event_msg" if payload["type"] == "token_count" => {
             let info = payload.get("info").filter(|x| x.is_object())?;
             let session = state.session.as_deref()?;
-            let last = info.get("last_token_usage").filter(|x| x.is_object())?;
+            let model = state.model.as_deref().filter(|m| !m.trim().is_empty())?;
+            let tokens = net_tokens(
+                info.get("last_token_usage").filter(|x| x.is_object())?,
+                CODEX_KEYS,
+            );
+            if processed(tokens) == 0 {
+                return None;
+            }
             if let Some(anchor) = state.fork_anchor_ms {
                 if ms - anchor < 1000 {
                     state.fork_anchor_ms = Some(ms);
@@ -1013,10 +1020,10 @@ fn parse_codex(v: &Value, state: &mut ScanState) -> Option<Record> {
                 });
             let id_parts = sig.as_ref().map(|s| [session.as_bytes(), s.as_bytes()]);
             Record::new(
-                state.model.as_deref()?,
+                model,
                 sec,
                 nanos,
-                net_tokens(last, CODEX_KEYS),
+                tokens,
                 None,
                 Some(session),
                 id_parts.as_ref().map(|p| p.as_slice()),
@@ -1169,8 +1176,22 @@ mod tests {
         fs::create_dir_all(dir.join(".codex/sessions")).unwrap();
         fs::create_dir_all(dir.join(".grok/sessions/s1")).unwrap();
         let db_path = dir.join("state.usage");
+        // Pre-populate a baseline 11-column archive BEFORE Archive::open.
+        {
+            fs::File::create(&db_path).unwrap();
+            let conn = Connection::open(&db_path, false).unwrap();
+            for sql in SCHEMA.split(';').filter(|s| !s.trim().is_empty()) {
+                conn.query(sql, &[]).unwrap();
+            }
+            conn.query(&format!("PRAGMA application_id={APPLICATION_ID}"), &[])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO file_checkpoints VALUES('old','codex','1','2','3','4','5',1,'h','t','{}')",
+                &[],
+            )
+            .unwrap();
+        }
         let mut archive = Archive::open(&db_path).unwrap();
-        // Verify 11-column baseline file_checkpoints compatibility.
         assert_eq!(
             archive
                 .0
@@ -1179,7 +1200,7 @@ mod tests {
                 .len(),
             11
         );
-        // Codex duplicate total_token_usage + fork replay suppression.
+        // Codex duplicate total_token_usage + fork replay + zero-token event at 900ms.
         let dup = concat!(
             r#"{"timestamp":"2026-03-01T10:00:00.000Z","type":"session_meta","payload":{"id":"s1"}}"#,
             "\n",
@@ -1199,18 +1220,26 @@ mod tests {
             "\n",
             r#"{"timestamp":"2026-03-01T10:00:05.200Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"output_tokens":30},"total_token_usage":{"input_tokens":100,"output_tokens":30,"total_tokens":130}}}}"#,
             "\n",
-            r#"{"timestamp":"2026-03-01T10:00:07.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":150,"output_tokens":55},"total_token_usage":{"input_tokens":250,"output_tokens":85,"total_tokens":335}}}}"#,
+            r#"{"timestamp":"2026-03-01T10:00:05.900Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":0,"output_tokens":0},"total_token_usage":{"input_tokens":100,"output_tokens":30,"total_tokens":130}}}}"#,
+            "\n",
+            r#"{"timestamp":"2026-03-01T10:00:06.500Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":150,"output_tokens":55},"total_token_usage":{"input_tokens":250,"output_tokens":85,"total_tokens":335}}}}"#,
             "\n",
         );
-        fs::write(dir.join(".codex/sessions/dup.jsonl"), dup).unwrap();
-        fs::write(dir.join(".codex/sessions/fork.jsonl"), fork).unwrap();
-        // Grok aggregate costUsdTicks attribution (100 microdollars = 1_000_000 ticks, 30 explicit + 70 unpriced).
+        let dup_p = dir.join(".codex/sessions/dup.jsonl");
+        let fork_p = dir.join(".codex/sessions/fork.jsonl");
+        let grok_p = dir.join(".grok/sessions/s1/updates.jsonl");
+        fs::write(&dup_p, dup).unwrap();
+        fs::write(&fork_p, fork).unwrap();
         let grok = concat!(
             r#"{"timestamp":1772359210,"params":{"sessionId":"g1","update":{"sessionUpdate":"turn_completed","prompt_id":"p1","usage":{"costUsdTicks":1000000,"modelUsage":{"m1":{"inputTokens":10,"outputTokens":10,"costUsdTicks":300000},"m2":{"inputTokens":30,"outputTokens":10}}}}}}"#,
             "\n",
         );
-        fs::write(dir.join(".grok/sessions/s1/updates.jsonl"), grok).unwrap();
-        archive.import_home("box", &dir).unwrap();
+        fs::write(&grok_p, grok).unwrap();
+        archive.import_file("box", Provider::Codex, &dup_p).unwrap();
+        archive
+            .import_file("box", Provider::Codex, &fork_p)
+            .unwrap();
+        archive.import_file("box", Provider::Grok, &grok_p).unwrap();
         let at = Timestamp(1_772_400_000);
         let codex = archive
             .insights_json(None, at, &["insights", "codex-days"])

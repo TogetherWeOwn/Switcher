@@ -155,7 +155,33 @@ impl InstallPlan {
         self.state.join("hand-back.json").symlink_metadata().is_ok()
     }
 
+    fn recover_pending(&self) -> Result<()> {
+        let pending_path = self.state.join("install.pending");
+        let bytes = match fs::read(&pending_path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let owned: BTreeMap<PathBuf, Value> = fs::read(self.state.join("install.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v["files"].as_object().cloned())
+            .map(|o| o.into_iter().map(|(k, v)| (PathBuf::from(k), v)).collect())
+            .unwrap_or_default();
+        if let Ok(paths) = serde_json::from_slice::<Vec<String>>(&bytes) {
+            for p in paths {
+                let path = PathBuf::from(p);
+                if !owned.contains_key(&path) {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+        let _ = fs::remove_file(pending_path);
+        Ok(())
+    }
+
     fn load_manifest(&self) -> Result<Option<BTreeMap<PathBuf, Value>>> {
+        self.recover_pending()?;
         let bytes = match fs::read(self.state.join("install.json")) {
             Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -223,14 +249,26 @@ impl InstallPlan {
             ));
         }
         let unit = self.units.join("switcher.service");
-        for path in std::iter::once(binary.clone())
+        let all_paths: Vec<PathBuf> = std::iter::once(binary.clone())
             .chain(SHIM_NAMES.into_iter().map(|n| self.shim_dir().join(n)))
             .chain(std::iter::once(unit.clone()))
-        {
-            check_conflict(&path, files.get(&path))?;
+            .collect();
+        for path in &all_paths {
+            check_conflict(path, files.get(path))?;
         }
+        let pending: Vec<String> = all_paths
+            .iter()
+            .filter(|p| !files.contains_key(*p))
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
         let target = path_text(&binary)?.to_owned();
         let unit_bytes = self.render_unit()?;
+        ensure_dir(&self.state, 0o700)?;
+        atomic_write(
+            &self.state.join("install.pending"),
+            &serde_json::to_vec(&pending)?,
+            0o600,
+        )?;
         atomic_write(&binary, &bytes, 0o755)?;
         files.insert(binary, bin_fp);
 
@@ -247,6 +285,7 @@ impl InstallPlan {
             json!({"file": sha256_hex(&unit_bytes), "mode": 0o644}),
         );
         self.save_manifest(&files)?;
+        let _ = fs::remove_file(self.state.join("install.pending"));
         if use_systemd {
             systemctl(&["daemon-reload"])?;
         }
@@ -342,6 +381,30 @@ impl InstallPlan {
         let Some(mut files) = self.load_manifest()? else {
             return Err(Error::new(409, "Switcher is not installed"));
         };
+        // Validate and clean Codex config BEFORE removing any shims or autostart links.
+        let config_path = codex_home.join("config.toml");
+        let orig_cfg = fs::read(&config_path).ok().and_then(|bytes| {
+            let mode = fs::metadata(&config_path).ok()?.permissions().mode() & 0o777;
+            let fp = fingerprint(&config_path).ok()?;
+            Some((bytes, mode, fp))
+        });
+        if config_path.exists() {
+            if setup::inspect_config(codex_home)? == ConfigStatus::LegacySwitcherPresent {
+                setup::remove_legacy(codex_home)?;
+            } else {
+                setup::restore_config(codex_home)?;
+            }
+        }
+        let clean_cfg_fp = fingerprint(&config_path)?;
+        let config_backup = match orig_cfg {
+            Some((bytes, mode, fp)) if fp != clean_cfg_fp => {
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|_| Error::new(409, "invalid Codex config encoding"))?;
+                json!({"text": text, "mode": mode, "fingerprint": fp})
+            }
+            _ => Value::Null,
+        };
+        let hb_plan = setup::hand_back(codex_home, selected.map(|(id, _)| id))?;
         let mut suspended = BTreeMap::new();
         for path in SHIM_NAMES
             .into_iter()
@@ -358,14 +421,7 @@ impl InstallPlan {
                 }
             }
         }
-        if codex_home.join("config.toml").exists() {
-            if setup::inspect_config(codex_home)? == ConfigStatus::LegacySwitcherPresent {
-                setup::remove_legacy(codex_home)?;
-            } else {
-                setup::restore_config(codex_home)?;
-            }
-        }
-        let outcome = match setup::hand_back(codex_home, selected.map(|(id, _)| id))? {
+        let outcome = match hb_plan {
             HandBack::PreserveExisting => "Preserved",
             HandBack::NoInstallation => "NoInstallation",
             HandBack::NoSelection => "NoSelection",
@@ -391,16 +447,21 @@ impl InstallPlan {
         ensure_dir(&self.state, 0o700)?;
         atomic_write(
             &marker,
-            &serde_json::to_vec(
-                &json!({"schema": 1, "suspended": suspended, "codex_login": outcome}),
-            )?,
+            &serde_json::to_vec(&json!({
+                "schema": 1,
+                "codex_home": codex_home,
+                "suspended": suspended,
+                "codex_config": clean_cfg_fp,
+                "config_backup": config_backup,
+                "codex_login": outcome,
+            }))?,
             0o600,
         )?;
         self.save_manifest(&files)?;
         Ok(outcome.into())
     }
 
-    fn reenable(&self) -> Result<()> {
+    fn reenable(&self, codex_home: &Path) -> Result<()> {
         if !self.handed_back() {
             return Ok(());
         }
@@ -409,6 +470,16 @@ impl InstallPlan {
         };
         let marker = self.state.join("hand-back.json");
         let record: Value = serde_json::from_slice(&fs::read(&marker)?)?;
+        if let Some(backup) = record.get("config_backup").filter(|v| v.is_object()) {
+            let config_path = codex_home.join("config.toml");
+            if fingerprint(&config_path)? == record["codex_config"] {
+                let text = backup["text"]
+                    .as_str()
+                    .ok_or_else(|| Error::new(409, "invalid Codex config backup"))?;
+                let mode = backup["mode"].as_u64().unwrap_or(0o600) as u32 & 0o777;
+                atomic_write(&config_path, text.as_bytes(), mode)?;
+            }
+        }
         for (path_s, entry) in record["suspended"].as_object().into_iter().flatten() {
             let path = PathBuf::from(path_s);
             if let Some(target) = entry["link"].as_str() {
@@ -480,6 +551,7 @@ impl InstallPlan {
                 return Err(Error::new(409, "release checksum mismatch"));
             }
             let backup = binary.with_file_name("switcher.prev");
+            check_conflict(&backup, files.get(&backup))?;
             atomic_write(&backup, &fs::read(&binary)?, 0o755)?;
             atomic_write(&binary, &artifact, 0o755)?;
             files.insert(backup, current_fp);
@@ -575,7 +647,7 @@ impl Service {
                         selected.as_ref().map(|(id, p)| (*id, p.as_path())),
                     )?)
                 } else {
-                    plan.reenable()?;
+                    plan.reenable(&codex_home)?;
                     None
                 };
                 self.store.set_setting("handed_back", enabled)?;
@@ -652,12 +724,47 @@ mod tests {
         assert!(
             manifest["files"][plan.shim_dir().join("codex").to_str().unwrap()]["link"].is_string()
         );
-        plan.hand_back(&dir.join(".codex"), None).unwrap();
+        // Failed hand-back (modified Codex provider) must leave shims intact.
+        let codex_home = dir.join(".codex");
+        fs::create_dir_all(&codex_home).unwrap();
+        fs::write(
+            codex_home.join("config.toml"),
+            "# switcher-codex-v1\nmodel_provider = \"switcher\"\n\n[model_providers.switcher]\nbase_url = \"http://127.0.0.1:9999\"\n",
+        )
+        .unwrap();
+        assert!(plan.hand_back(&codex_home, None).is_err());
+        assert!(plan.shim_dir().join("codex").is_symlink());
+        assert!(!plan.handed_back());
+        // Valid Switcher config backup is saved on hand-back and restored on reenable.
+        let managed_cfg = "model_provider = \"switcher\"\n\n# switcher-codex-v1 [\"\\\"openai\\\"\",false]\n[model_providers.switcher]\nname = \"Switcher\"\nbase_url = \"http://127.0.0.1:8787/codex/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = true\n";
+        fs::write(codex_home.join("config.toml"), managed_cfg).unwrap();
+        plan.hand_back(&codex_home, None).unwrap();
         let hb: Value =
             serde_json::from_slice(&fs::read(plan.state.join("hand-back.json")).unwrap()).unwrap();
         assert!(hb["suspended"].is_object());
-        plan.reenable().unwrap();
+        assert_eq!(hb["config_backup"]["text"], managed_cfg);
+        assert_eq!(
+            fs::read_to_string(codex_home.join("config.toml"))
+                .unwrap()
+                .trim(),
+            "model_provider = \"openai\""
+        );
+        plan.reenable(&codex_home).unwrap();
         assert!(plan.shim_dir().join("codex").is_symlink());
+        assert_eq!(
+            fs::read_to_string(codex_home.join("config.toml")).unwrap(),
+            managed_cfg
+        );
+        assert!(plan.uninstall(false).unwrap().is_empty());
+        // Simulated interrupted install recovers cleanly on retry.
+        fs::write(plan.binary(), b"partial").unwrap();
+        fs::write(
+            plan.state.join("install.pending"),
+            serde_json::to_vec(&vec![plan.binary().to_string_lossy().into_owned()]).unwrap(),
+        )
+        .unwrap();
+        plan.install(&artifact, false).unwrap();
+        assert_eq!(fs::read(plan.binary()).unwrap(), b"bin");
         assert!(plan.uninstall(false).unwrap().is_empty());
         fs::remove_dir_all(dir).unwrap();
     }

@@ -229,10 +229,106 @@ struct CpuTicks {
 }
 
 #[derive(Default)]
+struct GpuEngine {
+    ns: Option<u64>,
+    capacity: Option<u64>,
+    cycles: Option<u64>,
+    total_cycles: Option<u64>,
+}
+
+#[derive(Default)]
+struct GpuClient {
+    name: String,
+    engines: BTreeMap<String, GpuEngine>,
+}
+
+fn read_drm_clients(root: &Path, name: &str, clients: &mut BTreeMap<(String, String), GpuClient>) {
+    let Ok(fds) = std::fs::read_dir(root.join("fdinfo")) else {
+        return;
+    };
+    for entry in fds.flatten() {
+        let fname = entry.file_name();
+        if !fname
+            .to_str()
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let (mut id, mut dev, mut driver) = ("", "", "");
+        let mut client = GpuClient {
+            name: name.to_owned(),
+            engines: BTreeMap::new(),
+        };
+        for (k, v) in raw.lines().filter_map(|l| l.split_once(':')) {
+            let v = v.trim();
+            match k {
+                "drm-client-id" => id = v,
+                "drm-pdev" => dev = v,
+                "drm-driver" => driver = v,
+                _ => {
+                    let mut parts = v.split_ascii_whitespace();
+                    let Some(n) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+                        continue;
+                    };
+                    let unit = parts.next();
+                    if let Some(e) = k.strip_prefix("drm-engine-capacity-") {
+                        client.engines.entry(e.to_owned()).or_default().capacity = Some(n.max(1));
+                    } else if let Some(e) =
+                        k.strip_prefix("drm-engine-").filter(|_| unit == Some("ns"))
+                    {
+                        client.engines.entry(e.to_owned()).or_default().ns = Some(n);
+                    } else if let Some(e) = k.strip_prefix("drm-cycles-") {
+                        client.engines.entry(e.to_owned()).or_default().cycles = Some(n);
+                    } else if let Some(e) = k.strip_prefix("drm-total-cycles-") {
+                        client.engines.entry(e.to_owned()).or_default().total_cycles = Some(n);
+                    }
+                }
+            }
+        }
+        if !id.is_empty() && !driver.is_empty() && !client.engines.is_empty() {
+            let scope = if dev.is_empty() {
+                root.to_string_lossy().into_owned()
+            } else {
+                dev.to_owned()
+            };
+            clients.entry((scope, id.to_owned())).or_insert(client);
+        }
+    }
+}
+
+fn gpu_delta(now: &GpuClient, old: &GpuClient, elapsed_ns: Option<f64>) -> Option<f64> {
+    now.engines
+        .iter()
+        .filter_map(|(k, cur)| {
+            let prev = old.engines.get(k)?;
+            let ns = || {
+                Some(
+                    (cur.ns?.checked_sub(prev.ns?)? as f64 * 100.0
+                        / (elapsed_ns? * cur.capacity.unwrap_or(1) as f64))
+                        .min(100.0),
+                )
+            };
+            let cyc = || {
+                ratio(
+                    cur.cycles?.checked_sub(prev.cycles?)?,
+                    cur.total_cycles?.checked_sub(prev.total_cycles?)?,
+                )
+            };
+            ns().or_else(cyc)
+        })
+        .reduce(f64::max)
+}
+
+#[derive(Default)]
 pub(super) struct MetricsReader {
     prev_cpu: Option<CpuTicks>,
     prev_apps_cpu: Option<CpuTicks>,
     prev_procs: HashMap<u32, (u64, u64, String)>,
+    prev_gpu: BTreeMap<(String, String), GpuClient>,
+    prev_gpu_at: Option<Instant>,
 }
 
 type HostSample = (
@@ -248,6 +344,8 @@ impl MetricsReader {
         if clear_apps {
             self.prev_apps_cpu = None;
             self.prev_procs.clear();
+            self.prev_gpu.clear();
+            self.prev_gpu_at = None;
         }
         let current = read_text("/proc/stat").and_then(|s| parse_cpu(&s));
         let cpu = current.and_then(|c| {
@@ -280,9 +378,10 @@ impl MetricsReader {
             .ok()
             .filter(|n| *n > 0)
             .unwrap_or(0);
-        let (mut next_procs, mut apps) = (
+        let (mut next_procs, mut clients, mut apps) = (
             HashMap::new(),
-            BTreeMap::<String, (usize, Option<f64>, u64)>::new(),
+            BTreeMap::new(),
+            BTreeMap::<String, (usize, Option<f64>, Option<f64>, u64)>::new(),
         );
         for entry in pids {
             let Some(pid) = entry.to_str().and_then(|s| s.parse::<u32>().ok()) else {
@@ -304,9 +403,10 @@ impl MetricsReader {
             if name.is_empty() {
                 continue;
             }
+            read_drm_clients(&root, &name, &mut clients);
             let app = apps.entry(name.clone()).or_default();
             app.0 += 1;
-            app.2 = app.2.saturating_add(resident);
+            app.3 = app.3.saturating_add(resident);
             if let Some(pct) = self
                 .prev_procs
                 .get(&pid)
@@ -317,13 +417,33 @@ impl MetricsReader {
             }
             next_procs.insert(pid, (started, ticks, name));
         }
+        let now_instant = Instant::now();
+        let elapsed_ns = self
+            .prev_gpu_at
+            .map(|t| now_instant.saturating_duration_since(t).as_secs_f64() * 1e9)
+            .filter(|ns| *ns > 0.0);
+        for (key, client) in &clients {
+            if let Some(pct) = self
+                .prev_gpu
+                .get(key)
+                .filter(|old| old.name == client.name)
+                .and_then(|old| gpu_delta(client, old, elapsed_ns))
+            {
+                let app = apps.entry(client.name.clone()).or_default();
+                app.2 = Some((app.2.unwrap_or(0.0) + pct).min(100.0));
+            }
+        }
         self.prev_apps_cpu = current_cpu;
         self.prev_procs = next_procs;
+        self.prev_gpu = clients;
+        self.prev_gpu_at = Some(now_instant);
         Some(
             apps.into_iter()
-                .filter(|(_, (_, cpu, rss))| *rss > 0 || cpu.is_some_and(|p| p > 0.0))
-                .map(|(name, (processes, cpu, resident_bytes))| {
-                    json!({"name": name, "cpu": cpu, "gpu": Value::Null, "processes": processes, "resident_bytes": resident_bytes})
+                .filter(|(_, (_, cpu, gpu, rss))| {
+                    *rss > 0 || cpu.is_some_and(|p| p > 0.0) || gpu.is_some_and(|p| p > 0.0)
+                })
+                .map(|(name, (processes, cpu, gpu, resident_bytes))| {
+                    json!({"name": name, "cpu": cpu, "gpu": gpu, "processes": processes, "resident_bytes": resident_bytes})
                 })
                 .collect(),
         )

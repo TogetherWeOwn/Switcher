@@ -1,6 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub(super) fn random_bytes(len: usize) -> io::Result<Vec<u8>> {
@@ -33,6 +33,7 @@ impl StagedFile {
             .create_new(true)
             .open(&path)?;
         let staged = Self(path);
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
         file.write_all(contents)?;
         file.sync_all()?;
         Ok(staged)

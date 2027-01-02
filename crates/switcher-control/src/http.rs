@@ -312,6 +312,7 @@ impl Read for Incoming<'_> {
 
 fn parse_headers<'a>(
     lines: impl Iterator<Item = &'a str>,
+    strict_unique: bool,
 ) -> std::result::Result<HashMap<String, &'a str>, &'static str> {
     let mut fields = HashMap::new();
     for line in lines {
@@ -319,11 +320,22 @@ fn parse_headers<'a>(
         if key.is_empty()
             || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
             || value.contains(['\n', '\r', '\0'])
-            || fields
-                .insert(key.to_ascii_lowercase(), value.trim())
-                .is_some()
         {
-            return Err("invalid or duplicate header");
+            return Err("invalid header");
+        }
+        let lower = key.to_ascii_lowercase();
+        let unique = strict_unique
+            || matches!(
+                lower.as_str(),
+                "content-length"
+                    | "transfer-encoding"
+                    | "content-type"
+                    | "host"
+                    | "location"
+                    | "authorization"
+            );
+        if fields.insert(lower, value.trim()).is_some() && unique {
+            return Err("duplicate header");
         }
     }
     if fields.contains_key("transfer-encoding") {
@@ -367,7 +379,7 @@ fn receive(socket: &TcpStream, server: &Server) -> Result<Response> {
     {
         return Err("invalid request".into());
     }
-    let fields = parse_headers(lines)?;
+    let fields = parse_headers(lines, true)?;
     let host = fields.get("host").copied().unwrap_or_default();
     if host != addr.to_string() && !host.eq_ignore_ascii_case(&format!("localhost:{}", addr.port()))
     {
@@ -703,7 +715,7 @@ pub(super) fn send_json(
         .and_then(|(s, _)| s.parse::<u16>().ok())
         .filter(|s| (100..600).contains(s))
         .ok_or_else(invalid)?;
-    let fields = parse_headers(lines).map_err(|_| invalid())?;
+    let fields = parse_headers(lines, false).map_err(|_| invalid())?;
     let length = fields
         .get("content-length")
         .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))

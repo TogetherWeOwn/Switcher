@@ -143,27 +143,10 @@ fn embedded_pages_assets_and_controls() {
         server.get(path, 404);
     }
     let mut pages = HashMap::new();
-    for path in [
-        "/",
-        "/login",
-        "/compact",
-        "/phone",
-        "/assets/phone.js",
-        "/assets/app.css",
-        "/assets/themes.css",
-        "/assets/app.js",
-        "/assets/compact.js",
-    ] {
+    for path in "/|/login|/compact|/phone|/assets/phone.js|/assets/app.css|/assets/themes.css|/assets/app.js|/assets/compact.js".split('|') {
         let body = server.get(path, 200);
         assert!(!body.is_empty());
-        for ext in [
-            "http:",
-            "https:",
-            "src=\"//",
-            "href=\"//",
-            "@import",
-            "url(//",
-        ] {
+        for ext in "http:|https:|src=\"//|href=\"//|@import|url(//".split('|') {
             assert!(!body.contains(ext), "{path} contains {ext}");
         }
         pages.insert(path, body);
@@ -194,45 +177,13 @@ fn embedded_pages_assets_and_controls() {
         assert!(phone.contains(&format!("role=\"tab\" id=\"tab-{tab}\"")));
         assert!(phone.contains(&format!("aria-controls=\"{tab}\"")));
     }
-    for req in [
-        "/assets/phone.js",
-        "device-token",
-        "request-access",
-        "reserve",
-        "end-date",
-        "confirm",
-    ] {
+    for req in "/assets/phone.js|device-token|request-access|reserve|end-date|confirm".split('|') {
         assert!(phone.contains(req));
     }
-    for bad in [
-        "setup",
-        "enroll",
-        "sign in",
-        "login",
-        "security",
-        "settings",
-        "quit",
-        "sharing",
-        "remote",
-        "host-access",
-        "phone-access",
-        "add-account",
-        "auth/",
-        "admin",
-        "href=\"/\"",
-    ] {
+    for bad in "setup|enroll|sign in|login|security|settings|quit|sharing|remote|host-access|phone-access|add-account|auth/|admin|href=\"/\"".split('|') {
         assert!(!phone.to_ascii_lowercase().contains(bad), "{bad}");
     }
-    for bad in [
-        "/api/auth",
-        "/api/remote",
-        "/api/phone/approve",
-        "/api/phone/deny",
-        "/api/settings",
-        "/api/quit",
-        "/api/login",
-        "/api/cli-setup",
-    ] {
+    for bad in "/api/auth|/api/remote|/api/phone/approve|/api/phone/deny|/api/settings|/api/quit|/api/login|/api/cli-setup".split('|') {
         assert!(!pages["/assets/phone.js"].contains(bad));
     }
     let dashboard = &pages["/"];
@@ -248,45 +199,7 @@ fn embedded_pages_assets_and_controls() {
     for theme in ["graphite", "tide", "ember", "custom1", "custom8"] {
         assert!(dashboard.contains(&format!("value=\"{theme}\"")));
     }
-    for id in [
-        "refresh",
-        "groups",
-        "quit",
-        "confirm",
-        "settings",
-        "skill",
-        "autostart",
-        "awake",
-        "awake-duration",
-        "awake-battery",
-        "awake-display",
-        "awake-lid",
-        "pin-scope",
-        "pin-account",
-        "pin-conversation",
-        "pins",
-        "claude-sync",
-        "pairing",
-        "pairing-code",
-        "tailnet",
-        "connect",
-        "host-address",
-        "host-code",
-        "host-name",
-        "disconnect",
-        "use-host",
-        "health-check",
-        "devices",
-        "phone-devices",
-        "phone-decision",
-        "security",
-        "set-password",
-        "disable-password",
-        "rotate-device-token",
-        "update",
-        "reserve",
-        "end-date",
-    ] {
+    for id in "refresh|groups|quit|confirm|settings|skill|autostart|awake|awake-duration|awake-battery|awake-display|awake-lid|pin-scope|pin-account|pin-conversation|pins|claude-sync|pairing|pairing-code|tailnet|connect|host-address|host-code|host-name|disconnect|use-host|health-check|devices|phone-devices|phone-decision|security|set-password|disable-password|rotate-device-token|update|reserve|end-date".split('|') {
         assert!(dashboard.contains(&format!("id=\"{id}\"")));
     }
     assert!(pages["/login"].contains("id=\"unlock\""));

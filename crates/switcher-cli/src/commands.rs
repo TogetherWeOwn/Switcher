@@ -95,20 +95,20 @@ const COMMANDS: &[(&str, &str)] = &[
         "Switch to local work while away",
     ),
     (
-        "phone [on|off|request|approve|deny|revoke]",
+        "phone [on|off|request|approve|deny|revoke ID --yes]",
         "Manage phone access",
     ),
     (
-        "desktop [connect|disconnect|restart|sync]",
+        "desktop [connect|disconnect|restart --yes|sync --yes]",
         "Configure Desktop routing",
     ),
     (
-        "setup [codex [--undo|--test|--reselect]]",
+        "setup [codex [--undo|--remove-legacy|--test|--reselect]]",
         "Configure managed launches",
     ),
     ("hand-back [on --yes|off]", "Restore native CLI management"),
     (
-        "antigravity [local on|off|sync|mode]",
+        "antigravity [local on|off|sync|mode MODE [--yes]]",
         "Manage local/multi modes",
     ),
     (
@@ -395,9 +395,11 @@ pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value
                     ("forecast", "--burn") => "burn",
                     _ => return Err(usage("invalid report option")),
                 };
-                let value = options
-                    .next()
-                    .ok_or_else(|| usage("missing report option value"))?;
+                let value = plain(
+                    options
+                        .next()
+                        .ok_or_else(|| usage("missing report option value"))?,
+                )?;
                 query.push(format!("{name}={}", component(value)))
             }
             let route = if cmd == "forecast" {
@@ -476,7 +478,8 @@ pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value
         ),
         ("antigravity", [] | ["local"]) => get("antigravity/local"),
         ("antigravity", ["mode", mode] | ["mode", mode, "--yes"]) => {
-            let mode = if *mode == "oauth" { "multi" } else { mode };
+            let mode = plain(mode)?;
+            let mode = if mode == "oauth" { "multi" } else { mode };
             post(
                 "antigravity/local/mode",
                 json!({"mode":mode,"confirmed":args.contains(&"--yes")}),

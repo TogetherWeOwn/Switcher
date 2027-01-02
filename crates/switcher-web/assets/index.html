@@ -1,22 +1,16 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Dashboard · Switcher</title>
-  <link rel="stylesheet" href="/assets/themes.css">
-  <link rel="stylesheet" href="/assets/app.css">
+  <link rel="stylesheet" href="/assets/themes.css"><link rel="stylesheet" href="/assets/app.css">
   <script type="module" src="/assets/app.js"></script>
 </head>
 <body class="dashboard">
 <header>
   <a class="brand" href="/">Switcher</a>
   <span id="connection" role="status">Connecting</span>
-  <div class="actions">
-    <button id="refresh">↻ Refresh</button>
-    <a id="compact-link" class="button" href="/compact" target="_blank" rel="noopener">Compact ↗</a>
-    <button id="open-settings">Settings</button>
-  </div>
+  <div class="actions"><button id="refresh">↻ Refresh</button><a id="compact-link" class="button" href="/compact" target="_blank" rel="noopener">Compact ↗</a><button id="open-settings">Settings</button></div>
 </header>
 <main>
   <nav role="tablist" aria-label="Dashboard">
@@ -27,10 +21,7 @@
   </nav>
   <div id="notifications"><p id="banner" role="status" hidden></p></div>
   <section id="accounts" role="tabpanel" aria-labelledby="tab-accounts" tabindex="0">
-    <div class="heading">
-      <div><h1>Accounts</h1><p id="summary">Loading local accounts…</p></div>
-      <div class="actions"><button id="manage-providers">Providers</button><button id="add-account" class="primary">+ Add account</button></div>
-    </div>
+    <div class="heading"><div><h1>Accounts</h1><p id="summary">Loading local accounts…</p></div><div class="actions"><button id="manage-providers">Providers</button><button id="add-account" class="primary">+ Add account</button></div></div>
     <div id="groups"></div>
   </section>
   <section id="usage" role="tabpanel" aria-labelledby="tab-usage" tabindex="0" hidden>
@@ -56,10 +47,7 @@
     <div id="history" class="grid"></div>
   </section>
   <section id="load" role="tabpanel" aria-labelledby="tab-load" tabindex="0" hidden>
-    <div class="heading">
-      <h1>System load</h1>
-      <label>Layout<select id="layout"><option value="auto">Auto</option><option value="rings">Rings</option><option value="rows">Rows</option><option value="peak">Peak</option></select></label>
-    </div>
+    <div class="heading"><h1>System load</h1><label>Layout<select id="layout"><option value="auto">Auto</option><option value="rings">Rings</option><option value="rows">Rows</option><option value="peak">Peak</option></select></label></div>
     <div id="machines" class="grid"></div>
     <details class="card" id="apps"><summary>Per-app load</summary><div id="programs"></div></details>
   </section>
@@ -71,18 +59,12 @@
 </dialog>
 <dialog id="policy" aria-labelledby="policy-title">
   <form id="edit">
-    <h2 id="policy-title">Account settings</h2>
-    <p class="address"></p>
+    <h2 id="policy-title">Account settings</h2><p class="address"></p>
     <div class="fields">
-      <label>Reserve<select id="reserve">
-        <option value="0">Off</option><option value="10">10%</option><option value="20">20%</option><option value="30">30%</option><option value="50">50%</option><option value="custom">Custom</option>
-      </select></label>
+      <label>Reserve<select id="reserve"><option value="0">Off</option><option value="10">10%</option><option value="20">20%</option><option value="30">30%</option><option value="50">50%</option><option value="custom">Custom</option></select></label>
       <label hidden>Custom %<input type="number" id="custom-reserve" min="1" max="95" required disabled></label>
     </div>
-    <div class="fields">
-      <label>End date<input type="date" id="end-date"></label>
-      <button type="button" id="clear-date">Clear date</button>
-    </div>
+    <div class="fields"><label>End date<input type="date" id="end-date"></label><button type="button" id="clear-date">Clear date</button></div>
     <label>Auto-use reset<select id="override"><option value="null">Use global setting</option><option value="true">On</option><option value="false">Off</option></select></label>
     <label><input id="fable" type="checkbox"> Auto-use Fable reset</label>
     <div class="actions"><button type="button" data-close>Cancel</button><button class="primary">Save changes</button></div>
@@ -110,13 +92,7 @@
     <h3>Appearance</h3>
     <div class="fields">
       <label>Mode<select id="mode"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
-      <label>Theme<select id="theme">
-        <option value="graphite">Graphite</option><option value="tide">Tide</option><option value="ember">Ember</option>
-        <optgroup label="Custom colors">
-          <option value="custom1">Custom 1</option><option value="custom2">Custom 2</option><option value="custom3">Custom 3</option><option value="custom4">Custom 4</option>
-          <option value="custom5">Custom 5</option><option value="custom6">Custom 6</option><option value="custom7">Custom 7</option><option value="custom8">Custom 8</option>
-        </optgroup>
-      </select></label>
+      <label>Theme<select id="theme"><option value="graphite">Graphite</option><option value="tide">Tide</option><option value="ember">Ember</option><optgroup label="Custom colors"><option value="custom1">Custom 1</option><option value="custom2">Custom 2</option><option value="custom3">Custom 3</option><option value="custom4">Custom 4</option><option value="custom5">Custom 5</option><option value="custom6">Custom 6</option><option value="custom7">Custom 7</option><option value="custom8">Custom 8</option></optgroup></select></label>
       <label hidden>Accent<input type="color" id="accent"></label>
     </div>
     <label><input type="checkbox" id="blur"> Blur addresses</label>
@@ -136,12 +112,7 @@
     <form id="power">
       <label><input type="checkbox" id="awake"> Keep awake</label>
       <div class="fields">
-        <label>Duration<select id="awake-duration">
-          <option value="indefinite">Indefinite</option>
-          <option value="30m">30 minutes</option><option value="1h">1 hour</option>
-          <option value="2h">2 hours</option><option value="4h">4 hours</option>
-          <option value="until" hidden>Keep current end time</option>
-        </select></label>
+        <label>Duration<select id="awake-duration"><option value="indefinite">Indefinite</option><option value="30m">30 minutes</option><option value="1h">1 hour</option><option value="2h">2 hours</option><option value="4h">4 hours</option><option value="until" hidden>Keep current end time</option></select></label>
         <label>Battery cutoff (%)<input type="number" id="awake-battery" min="0" max="100" placeholder="Off"></label>
       </div>
       <label><input type="checkbox" id="awake-display"> Prevent display sleep</label>
@@ -151,33 +122,22 @@
     <label><input type="checkbox" id="autostart"> Start on login</label>
     <output id="startup-status"></output>
     <p id="update">Update status unavailable</p>
-    <div class="actions">
-      <button id="check-update">Check signed bundle</button>
-      <button id="install-update">Install update</button>
-    </div>
+    <div class="actions"><button id="check-update">Check signed bundle</button><button id="install-update">Install update</button></div>
     <output id="release"></output>
   </section>
   <section>
     <h3>Desktop pins</h3>
-    <p id="relay-status"></p>
-    <div id="pins"></div>
+    <p id="relay-status"></p><div id="pins"></div>
     <form id="pin">
-      <div class="fields">
-        <label>Scope<input id="pin-scope" required></label>
-        <label>Conversation ID<input id="pin-conversation" required></label>
-      </div>
-      <label>Account ID<input id="pin-account" list="pin-accounts" required></label>
-      <datalist id="pin-accounts"></datalist>
+      <div class="fields"><label>Scope<input id="pin-scope" required></label><label>Conversation ID<input id="pin-conversation" required></label></div>
+      <label>Account ID<input id="pin-account" list="pin-accounts" required></label><datalist id="pin-accounts"></datalist>
       <div class="actions"><button>Pin conversation</button></div>
     </form>
     <details>
       <summary>Claude session sync</summary>
       <form id="claude-sync">
         <p>Enter a session and its local reference to add it to the index. Leave both blank for automatic discovery where supported.</p>
-        <div class="fields">
-          <label>Session ID<input id="sync-session"></label>
-          <label>Local reference<input id="sync-reference"></label>
-        </div>
+        <div class="fields"><label>Session ID<input id="sync-session"></label><label>Local reference<input id="sync-reference"></label></div>
         <div class="actions"><button>Sync Claude sessions</button></div>
         <output id="sync-status"></output>
       </form>
@@ -186,19 +146,9 @@
   <section>
     <h3>Harness management</h3>
     <p id="setup-status"></p>
-    <div class="actions">
-      <button id="enable-codex">Use selected profile</button>
-      <button id="test-codex">Check Codex identity</button>
-      <button id="restore-codex">Use native Codex</button>
-      <button id="handback">Hand back</button>
-    </div>
+    <div class="actions"><button id="enable-codex">Use selected profile</button><button id="test-codex">Check Codex identity</button><button id="restore-codex">Use native Codex</button><button id="handback">Hand back</button></div>
     <p id="agy-status"></p>
-    <div class="actions">
-      <button id="agy-local">Use local mode</button>
-      <button id="agy-multi">Use multiple profiles</button>
-      <button id="agy-sync">Sync Antigravity</button>
-      <button id="agy-off">Disable</button>
-    </div>
+    <div class="actions"><button id="agy-local">Use local mode</button><button id="agy-multi">Use multiple profiles</button><button id="agy-sync">Sync Antigravity</button><button id="agy-off">Disable</button></div>
   </section>
   <section>
     <h3>Local access</h3>
@@ -206,40 +156,25 @@
     <label><input id="tailnet" type="checkbox"> Share over tailnet</label>
     <button id="pairing">Generate one-time pairing code</button>
     <output id="pairing-code" hidden></output>
-    <h4>Paired devices</h4>
-    <div id="devices"></div>
-    <h4>Host connection</h4>
-    <p id="host-status"></p>
-    <div class="actions">
-      <button id="use-host">Work locally</button>
-      <button id="health-check">Check health</button>
-      <button id="disconnect">Disconnect</button>
-    </div>
+    <h4>Paired devices</h4><div id="devices"></div>
+    <h4>Host connection</h4><p id="host-status"></p>
+    <div class="actions"><button id="use-host">Work locally</button><button id="health-check">Check health</button><button id="disconnect">Disconnect</button></div>
     <output id="health-status"></output>
     <form id="connect" method="post" autocomplete="off">
       <label>Host address<input id="host-address" required placeholder="localhost"></label>
-      <div class="fields">
-        <label>Pairing code<input id="host-code" required></label>
-        <label>Device name<input id="host-name" required></label>
-      </div>
+      <div class="fields"><label>Pairing code<input id="host-code" required></label><label>Device name<input id="host-name" required></label></div>
       <div class="actions"><button>Connect to host</button></div>
     </form>
     <div class="heading"><h4>Phone sessions</h4><a href="/phone">Open phone app ↗</a></div>
     <label><input id="phone-access" type="checkbox"> Allow phone sessions</label>
     <div id="phone-devices"></div>
-    <template id="phone-decision">
-      <button data-action="approve">Approve</button>
-      <button data-action="deny" class="danger">Deny</button>
-    </template>
+    <template id="phone-decision"><button data-action="approve">Approve</button><button data-action="deny" class="danger">Deny</button></template>
     <details id="security">
       <summary>Security</summary>
       <form id="set-password" method="post">
         <label>Current password (if set)<input id="current-password" type="password" autocomplete="current-password"></label>
         <label>New password<input id="new-password" type="password" autocomplete="new-password" required></label>
-        <div class="actions">
-          <button type="button" class="danger" id="disable-password">Disable password</button>
-          <button>Set or change password</button>
-        </div>
+        <div class="actions"><button type="button" class="danger" id="disable-password">Disable password</button><button>Set or change password</button></div>
       </form>
       <div class="actions"><button id="rotate-device-token">Rotate management token</button></div>
     </details>
@@ -248,8 +183,7 @@
   </section>
 </dialog>
 <dialog id="confirm" aria-labelledby="question">
-  <h2 id="question"></h2>
-  <p id="consequence"></p>
+  <h2 id="question"></h2><p id="consequence"></p>
   <div class="actions"><button data-close autofocus>Cancel</button><button id="proceed" class="danger">Confirm</button></div>
 </dialog>
 </body>
