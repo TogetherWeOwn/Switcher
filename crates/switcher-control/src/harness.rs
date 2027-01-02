@@ -1,22 +1,23 @@
 use super::*;
 use crate::adapters::{
     self, agy_env_patch, claude_env_patch, parse_agy_login, parse_claude_auth,
-    parse_claude_windows, parse_provider_usage, provider_env_patch, AgyQuota, AgyUsage,
-    CLAUDE_CONFIG_DIR,
+    parse_claude_windows, parse_provider_usage, provider_env_patch, AgyUsage, CLAUDE_CONFIG_DIR,
 };
-use crate::codex::{self, AppServer, CodexError, ObservedAccount, RateLimits, ResetOutcome};
-use crate::usage::{QuotaEvent, QuotaEventKind, QuotaKey};
+use crate::codex::{self, AppServer, CodexError, ResetOutcome};
+use crate::usage::QuotaKey;
 use std::env;
 use std::ffi::OsString;
+use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::{
-    io::Read,
-    process::Command,
-    time::{Duration, Instant},
-};
-use switcher_core::launch::{EnvPatch, HarnessName, ResolvedTarget, TargetResolver};
+use std::process::Command;
+use std::time::{Duration, Instant};
+use switcher_core::launch::{resolve_target, EnvPatch};
 use switcher_core::SnapshotReader;
+
+const RESET_JOURNAL: &str = "continuity.reset_attempts.v1";
+const TIMEOUT: Duration = Duration::from_secs(10);
+const CAPTURE: usize = 64 * 1024;
 
 pub(super) fn profile_root(db: &Path) -> PathBuf {
     env::var_os("SWITCHER_PROFILE_ROOT")
@@ -54,18 +55,9 @@ pub(super) fn checked_profile(path: PathBuf) -> Option<PathBuf> {
 /// Read one committed selection. Never initialize a missing DB or create a profile on launch.
 pub fn launch_env(
     db: &Path,
-    name: HarnessName,
+    p: Provider,
     args: &[OsString],
 ) -> std::result::Result<Option<EnvPatch>, String> {
-    let p = match name {
-        HarnessName::Codex => Provider::Codex,
-        HarnessName::Claude => Provider::Claude,
-        HarnessName::Grok => Provider::Grok,
-        HarnessName::Antigravity => Provider::Antigravity,
-        HarnessName::OpenCode => Provider::OpenCode,
-        HarnessName::Gemini => Provider::Gemini,
-        HarnessName::Copilot => Provider::Copilot,
-    };
     match db.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("cannot inspect Switcher database: {e}")),
@@ -108,28 +100,22 @@ fn profile_patch(
     Ok(match p {
         Provider::Codex => codex::env_patch(
             home,
-            if caller {
-                env::var_os("CODEX_HOME")
-            } else {
-                None
-            }
-            .as_deref()
-            .map(Path::new),
+            caller
+                .then(|| env::var_os("CODEX_HOME"))
+                .flatten()
+                .as_deref()
+                .map(Path::new),
             home,
         )?,
         Provider::Claude => claude_env_patch(
             home,
-            if caller {
-                env::var_os(CLAUDE_CONFIG_DIR)
-            } else {
-                None
-            }
-            .as_deref(),
+            caller
+                .then(|| env::var_os(CLAUDE_CONFIG_DIR))
+                .flatten()
+                .as_deref(),
         )?,
         Provider::Antigravity => agy_env_patch(home, args),
-        Provider::Grok | Provider::Gemini | Provider::OpenCode | Provider::Copilot => {
-            provider_env_patch(p, home)
-        }
+        _ => provider_env_patch(p, home),
     })
 }
 
@@ -140,117 +126,38 @@ fn unavailable() -> Error {
     )
 }
 
-fn executable(p: Provider) -> Result<ResolvedTarget> {
+fn executable(p: Provider) -> Result<PathBuf> {
     let configured = env::var_os(format!("SWITCHER_{}_BIN", p.as_str().to_ascii_uppercase()))
         .or_else(|| {
-            if p == Provider::Antigravity {
-                env::var_os("SWITCHER_AGY_BIN")
-            } else {
-                None
-            }
+            (p == Provider::Antigravity)
+                .then(|| env::var_os("SWITCHER_AGY_BIN"))
+                .flatten()
         });
     let path = env::var_os("PATH");
     if configured.is_none() && path.is_none() {
         return Err(unavailable());
     }
-    TargetResolver::for_current_process()
-        .and_then(|r| {
-            r.resolve_target(
-                if p == Provider::Antigravity {
-                    "agy"
-                } else {
-                    p.as_str()
-                }
-                .as_ref(),
-                configured.as_deref().map(Path::new),
-                path.as_deref(),
-            )
-        })
-        .map_err(|_| unavailable())
+    let name = if p == Provider::Antigravity {
+        "agy"
+    } else {
+        p.as_str()
+    };
+    resolve_target(
+        name.as_ref(),
+        configured.as_deref().map(Path::new),
+        path.as_deref(),
+    )
+    .map_err(|_| unavailable())
 }
 
-struct Codex {
-    native_account_id: Option<String>,
-    server: AppServer,
-}
-
-impl Codex {
-    fn open(db: &Path, a: &AccountRecord, binding: &str) -> Result<Self> {
-        let home = directory(db, Provider::Codex, &a.id, binding).ok_or_else(unavailable)?;
-        let server = AppServer::spawn(
-            executable(Provider::Codex)?.path(),
-            home,
-            a.native_account_id.clone(),
-            TIMEOUT / 4,
-        )?;
-        Ok(Self {
-            native_account_id: a.native_account_id.clone(),
-            server,
-        })
-    }
-
-    fn observe(&mut self) -> Result<(ObservedAccount, RateLimits)> {
-        let (account, limits) = self.server.identity_and_limits()?;
-        let account = account.ok_or(CodexError::IdentityMismatch)?;
-        if account.id.is_none()
-            || (self.native_account_id.is_some() && self.native_account_id != account.id)
-        {
-            return Err(CodexError::IdentityMismatch.into());
-        }
-        Ok((account, limits))
-    }
-}
-
-impl Codex {
-    fn consume_reset(&mut self, credit_id: &str, idempotency_key: &str) -> ResetReceipt {
-        let result = self.server.consume_reset_credit(
-            self.native_account_id.as_deref().unwrap_or_default(),
-            credit_id,
-            idempotency_key,
-        );
-        match result {
-            Ok(ResetOutcome::Reset) => ResetReceipt::Redeemed,
-            Ok(ResetOutcome::AlreadyRedeemed) => ResetReceipt::AlreadyRedeemed,
-            Ok(ResetOutcome::NoCredit | ResetOutcome::NothingToReset)
-            | Err(
-                CodexError::UnauthorizedReset
-                | CodexError::IdentityMismatch
-                | CodexError::Rpc(-32601 | -32602),
-            ) => ResetReceipt::Rejected,
-            Err(_) => ResetReceipt::Unknown,
-        }
-    }
-}
-
-const RESET_JOURNAL: &str = "continuity.reset_attempts.v1";
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ResetReceipt {
-    Unknown,
-    Redeemed,
-    AlreadyRedeemed,
-    Rejected,
-}
-
-impl ResetReceipt {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Unknown => "pending",
-            Self::Redeemed => "redeemed",
-            Self::AlreadyRedeemed => "already_redeemed",
-            Self::Rejected => "rejected",
-        }
-    }
-
-    fn read(v: &Value) -> Result<Self> {
-        match v["receipt"].as_str() {
-            Some("pending") => Ok(Self::Unknown),
-            Some("redeemed") => Ok(Self::Redeemed),
-            Some("already_redeemed") => Ok(Self::AlreadyRedeemed),
-            Some("rejected") => Ok(Self::Rejected),
-            _ => Err("invalid reset receipt".into()),
-        }
-    }
+fn open_codex(db: &Path, a: &AccountRecord, binding: &str) -> Result<AppServer> {
+    let home = directory(db, Provider::Codex, &a.id, binding).ok_or_else(unavailable)?;
+    Ok(AppServer::spawn(
+        &executable(Provider::Codex)?,
+        home,
+        a.native_account_id.clone(),
+        TIMEOUT / 4,
+    )?)
 }
 
 fn read_reset_journal(store: &StateStore) -> Result<Vec<Value>> {
@@ -265,21 +172,20 @@ fn reserve_reset(
     a: &AccountRecord,
     credit_id: &str,
     key: &str,
-) -> Result<(ResetReceipt, bool)> {
+) -> Result<(String, bool)> {
     let mut entries = read_reset_journal(store)?;
     for entry in &entries {
         let b = &entry["binding"];
-        let receipt = ResetReceipt::read(entry)?;
+        let receipt = entry["receipt"].as_str().ok_or("invalid reset receipt")?;
         if b == binding {
-            return Ok((receipt, false));
+            return Ok((receipt.into(), false));
         }
         if b["attempt"] == key || b["key"] == key {
             return Err("reset attempt or key conflict".into());
         }
         if b["provider"] == "codex"
             && b["account"] == a.id.as_str()
-            && (receipt == ResetReceipt::Unknown
-                || (receipt != ResetReceipt::Rejected && b["credit"] == credit_id))
+            && (receipt == "pending" || (receipt != "rejected" && b["credit"] == credit_id))
         {
             return Err("pending reset or spent credit".into());
         }
@@ -296,42 +202,37 @@ fn reserve_reset(
     {
         return Err("stale or ineligible reset".into());
     }
-    entries
-        .push(json!({"binding": binding, "receipt": ResetReceipt::Unknown.label(), "at": now().0}));
+    entries.push(json!({"binding": binding, "receipt": "pending", "at": now().0}));
     store.set_setting(RESET_JOURNAL, Value::Array(entries))?;
-    Ok((ResetReceipt::Unknown, true))
+    Ok(("pending".into(), true))
 }
 
-fn acknowledge_reset(
-    store: &mut StateStore,
-    binding: &Value,
-    receipt: ResetReceipt,
-) -> Result<ResetReceipt> {
+fn acknowledge_reset(store: &mut StateStore, binding: &Value, receipt: &str) -> Result<String> {
     let mut entries = read_reset_journal(store)?;
     let entry = entries
         .iter_mut()
         .find(|e| &e["binding"] == binding)
         .ok_or("unmatched reset receipt")?;
-    let existing = ResetReceipt::read(entry)?;
-    if existing != ResetReceipt::Unknown || receipt == ResetReceipt::Unknown {
+    let existing = entry["receipt"]
+        .as_str()
+        .ok_or("invalid reset receipt")?
+        .to_owned();
+    if existing != "pending" || receipt == "pending" {
         return Ok(existing);
     }
-    entry["receipt"] = json!(receipt.label());
+    entry["receipt"] = json!(receipt);
     store.set_setting(RESET_JOURNAL, Value::Array(entries))?;
-    Ok(receipt)
+    Ok(receipt.into())
 }
 
-const TIMEOUT: Duration = Duration::from_secs(10);
-const CAPTURE: usize = 64 * 1024;
-
-// A nonblocking pipe avoids a blocking wait on a descendant that inherited
-// stdout. Login also merges stderr because some CLIs prompt there.
+// Nonblocking pipe avoids blocking on a descendant that inherited stdout.
 pub(super) struct Process {
     child: Option<std::process::Child>,
     pipe: std::os::unix::net::UnixStream,
     pub output: Vec<u8>,
     login: bool,
 }
+
 impl Process {
     pub fn spawn(mut command: Command, login: bool) -> Result<Self> {
         use std::os::{fd::OwnedFd, unix::process::CommandExt};
@@ -355,6 +256,7 @@ impl Process {
             login,
         })
     }
+
     fn drain(&mut self) -> io::Result<()> {
         let mut buf = [0; 4096];
         for _ in 0..32 {
@@ -373,6 +275,7 @@ impl Process {
         }
         Ok(())
     }
+
     pub fn poll(&mut self) -> io::Result<Option<bool>> {
         self.drain()?;
         let Some(status) = self.child.as_mut().unwrap().try_wait()? else {
@@ -382,12 +285,14 @@ impl Process {
         self.drain()?;
         Ok(Some(status.success()))
     }
+
     fn signal(child: &std::process::Child, signal: i32) {
         // SAFETY: process_group(0) gave this unreaped child its own group.
         unsafe {
             libc::kill(-(child.id() as i32), signal);
         }
     }
+
     pub fn cancel(mut self) {
         if let Some(mut child) = self.child.take() {
             Self::signal(&child, libc::SIGTERM);
@@ -397,6 +302,7 @@ impl Process {
         }
     }
 }
+
 impl Drop for Process {
     fn drop(&mut self) {
         if let Some(child) = self.child.as_mut() {
@@ -407,7 +313,7 @@ impl Drop for Process {
 }
 
 pub(super) fn command(p: Provider, home: &Path) -> Result<Command> {
-    let mut cmd = Command::new(executable(p)?.path());
+    let mut cmd = Command::new(executable(p)?);
     cmd.current_dir(home);
     for key in [
         "ANTHROPIC_API_KEY",
@@ -429,9 +335,6 @@ pub(super) fn command(p: Provider, home: &Path) -> Result<Command> {
 }
 
 fn report(mut cmd: Command, args: &[&str], deadline: Instant) -> Result<Vec<u8>> {
-    if Instant::now() >= deadline {
-        return Err(Error::new(409, "official harness report timed out"));
-    }
     cmd.args(args);
     let mut process = Process::spawn(cmd, false)?;
     while Instant::now() < deadline {
@@ -469,11 +372,10 @@ fn claude_windows(home: &Path, report: &mut Report) -> Result<()> {
         ".switcher-windows.json",
         "switcher-claude-statusline",
     ] {
-        let path = home.join(name);
         let file = match std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
+            .open(home.join(name))
         {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -501,13 +403,12 @@ fn agy_report(
     let deadline = Instant::now() + TIMEOUT;
     let cmd = || match home {
         Some(dir) => command(Provider::Antigravity, dir),
-        None => Ok(Command::new(executable(Provider::Antigravity)?.path())),
+        None => Ok(Command::new(executable(Provider::Antigravity)?)),
     };
-    let login = report(cmd()?, &["login", "--status"], deadline)?;
-    let id = parse_agy_login(&login)
+    let id = parse_agy_login(&report(cmd()?, &["login", "--status"], deadline)?)
         .map_err(|_| unavailable())?
         .ok_or_else(unavailable)?;
-    if expected.is_some_and(|expected| expected != id.as_str()) {
+    if expected.is_some_and(|e| e != id.as_str()) {
         return Err(Error::new(409, "Antigravity login identity changed"));
     }
     let bytes = report(cmd()?, &["usage", "--json"], deadline)?;
@@ -515,27 +416,6 @@ fn agy_report(
         id,
         AgyUsage::parse(&bytes, now(), other).map_err(|_| unavailable())?,
     ))
-}
-
-fn grouped(usage: AgyUsage) -> Vec<UsageWindow> {
-    let mut windows = Vec::new();
-    let mut add = |name: String, obs: Observation<AgyQuota>| {
-        if let Some((q, _)) = obs.parts() {
-            windows.push(UsageWindow {
-                kind: WindowKind::ModelSpecific(name),
-                used_percent: q.used_percent,
-                resets_at: q.resets_at,
-            });
-        }
-    };
-    for (name, g) in [("Gemini", usage.gemini), ("Claude/GPT", usage.claude_gpt)] {
-        add(format!("{name} 5h"), g.five_hour);
-        add(format!("{name} weekly"), g.weekly);
-    }
-    for (name, q) in usage.other {
-        add(name, q);
-    }
-    windows
 }
 
 impl Probe {
@@ -564,22 +444,11 @@ impl Probe {
         let mut r = Report::default();
         match self.p {
             Provider::Codex => {
-                let (account, limits) = Codex::open(&self.db, &self.a, &self.binding)?.observe()?;
-                r.native = account.id;
-                r.plan = account.plan;
-                r.windows = limits.windows().cloned().collect();
-                r.credit = limits
-                    .resets
-                    .credits
-                    .iter()
-                    .flatten()
-                    .find(|c| {
-                        c.status == "available"
-                            && c.kind == "codexRateLimits"
-                            && limits.resets.available_count != Some(0)
-                            && c.expires_at.is_none_or(|t| t > now())
-                    })
-                    .map(|c| c.id.clone());
+                let limits = open_codex(&self.db, &self.a, &self.binding)?.identity_and_limits()?;
+                r.native = limits.account_id;
+                r.plan = limits.plan;
+                r.windows = limits.windows;
+                r.credit = limits.available_credits.into_iter().next();
             }
             Provider::Claude => {
                 let bytes = report(
@@ -605,41 +474,31 @@ impl Probe {
                 let (id, usage) =
                     agy_report(Some(&home), self.a.native_account_id.as_deref(), self.other)?;
                 r.native = Some(id.as_str().to_owned());
-                r.windows = grouped(usage);
+                r.windows = usage.into_windows();
             }
             _ => {
                 let bytes = report(command(self.p, &home)?, &["usage", "--json"], deadline)?;
-                self.parse_meters(&bytes, &mut r)?;
+                let (native, windows) = parse_provider_usage(self.p, &bytes, now())?;
+                r.native = native;
+                r.windows = windows;
             }
         }
-        self.verify(r.native.as_deref())?;
-        if r.windows.is_empty() && self.p != Provider::Claude {
-            return Err(Error::new(409, "official harness returned no windows"));
-        }
-        Ok(r)
-    }
-
-    fn verify(&self, native: Option<&str>) -> Result<()> {
-        if native.is_none()
+        if r.native.is_none()
             || self
                 .a
                 .native_account_id
                 .as_deref()
-                .is_some_and(|id| Some(id) != native)
+                .is_some_and(|id| Some(id) != r.native.as_deref())
         {
             return Err(Error::new(
                 409,
                 "official harness account identity not verified",
             ));
         }
-        Ok(())
-    }
-
-    fn parse_meters(&self, bytes: &[u8], r: &mut Report) -> Result<()> {
-        let (native, windows) = parse_provider_usage(self.p, bytes, now())?;
-        r.native = native;
-        r.windows = windows;
-        Ok(())
+        if r.windows.is_empty() && self.p != Provider::Claude {
+            return Err(Error::new(409, "official harness returned no windows"));
+        }
+        Ok(r)
     }
 
     fn refresh(self, access: &mut Access<'_>) -> Result<Value> {
@@ -693,13 +552,9 @@ impl Service {
             .ok_or_else(unavailable)?;
         let probe = self.probe(&state, a)?;
         self.submit(move |mut access| {
-            Codex::open(&probe.db, &probe.a, &probe.binding)?.observe()?;
+            open_codex(&probe.db, &probe.a, &probe.binding)?.identity_and_limits()?;
             access.with(|s| probe.check(s))?;
-            Ok(json!({
-                "account_id": probe.a.id.as_str(),
-                "identity_verified": true,
-                "probe": "account and rate limits"
-            }))
+            Ok(json!({"account_id": probe.a.id.as_str(), "identity_verified": true, "probe": "account and rate limits"}))
         })
     }
 
@@ -717,11 +572,8 @@ impl Service {
             }
         }
         self.submit(move |mut access| {
-            let mut refreshed = vec![];
-            let mut failures = vec![];
+            let (mut refreshed, mut failures) = (vec![], vec![]);
             for (p, id) in accounts {
-                // Earlier observations can change the provider revision and
-                // active selection. Snapshot each account just before its probe.
                 let probe = access.with(|s| {
                     s.ensure_running()?;
                     let state = s.store.load_provider_state(p)?;
@@ -787,17 +639,15 @@ impl Service {
         }
         if recorded {
             for w in report.windows {
-                self.archive()?
-                    .record_quota(
-                        &QuotaKey {
-                            provider: p,
-                            account: a.id.clone(),
-                            window: w.kind.clone(),
-                        },
-                        at,
-                        Some(&w),
-                    )
-                    .map_err(|_| Error::new(500, "usage archive operation failed"))?;
+                self.archive()?.record_quota(
+                    &QuotaKey {
+                        provider: p,
+                        account: a.id.clone(),
+                        window: w.kind.clone(),
+                    },
+                    at,
+                    Some(&w),
+                )?;
             }
             let state = self.store.load_provider_state(p)?;
             let time = now();
@@ -810,14 +660,7 @@ impl Service {
                 self.store
                     .commit_auto_switch(p, state.revision, &next, cooldown_until)?;
                 if let Some(from) = state.active {
-                    self.archive()?
-                        .record_event(&QuotaEvent {
-                            provider: p,
-                            at: time,
-                            account: from,
-                            kind: QuotaEventKind::Switch { to: next },
-                        })
-                        .map_err(|_| Error::new(500, "usage archive operation failed"))?;
+                    self.archive()?.record_switch(p, &from, &next, time)?;
                 }
             }
         }
@@ -826,6 +669,7 @@ impl Service {
         view["usage_refreshed"] = json!(recorded);
         Ok(view)
     }
+
     pub(super) fn reset(
         &mut self,
         state: &ProviderPolicyState,
@@ -843,31 +687,28 @@ impl Service {
         let requested = body
             .get("credit_id")
             .ok_or("credit_id required for reset confirmation")?;
-        let Some(quota_rev) = body.get("quota_revision").and_then(Value::as_u64) else {
-            return Err("quota_revision required for reset confirmation".into());
-        };
-        let Some(account_rev) = body.get("account_revision").and_then(Value::as_u64) else {
-            return Err("account_revision required for reset confirmation".into());
-        };
+        let quota_rev = body
+            .get("quota_revision")
+            .and_then(Value::as_u64)
+            .ok_or("quota_revision required for reset confirmation")?;
+        let account_rev = body
+            .get("account_revision")
+            .and_then(Value::as_u64)
+            .ok_or("account_revision required for reset confirmation")?;
         if quota_rev != a.quota_revision.0 || account_rev != a.account_revision.0 {
             return Err(Error::new(409, "stale reset confirmation"));
         }
         if a.inactive || a.health.needs_relogin {
             return Err(Error::new(409, "account unavailable for reset"));
         }
-
         a.native_account_id.as_deref().ok_or_else(unavailable)?;
-        let settings = self.store.get_settings()?;
-        let credit = settings
-            .get(&format!("credit.{}", a.id.as_str()))
+        let credit = self
+            .store
+            .get_settings()?
+            .remove(&format!("credit.{}", a.id.as_str()))
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                Error::new(
-                    409,
-                    "refresh with the official harness to observe an available Codex reset credit first",
-                )
-            })?;
-        if requested != credit
+            .ok_or_else(|| Error::new(409, "refresh with the official harness to observe an available Codex reset credit first"))?;
+        if requested != &credit
             || body
                 .get("kind")
                 .is_some_and(|v| v != "codexRateLimits" && v != "weekly")
@@ -882,48 +723,41 @@ impl Service {
         if key.len() > 256 || credit.len() > 256 {
             return Err("unconfirmed or invalid reset".into());
         }
-        let credit_id = credit.clone();
         let binding = json!({
-            "attempt": key,
-            "key": key,
-            "provider": p.as_str(),
-            "account": a.id.as_str(),
-            "credit": credit_id,
-            "kind": "weekly",
-            "account_revision": a.account_revision.0,
-            "quota_revision": a.quota_revision.0,
-            "automatic": false,
+            "attempt": key, "key": key, "provider": p.as_str(), "account": a.id.as_str(),
+            "credit": credit, "kind": "weekly", "account_revision": a.account_revision.0,
+            "quota_revision": a.quota_revision.0, "automatic": false,
         });
         let probe = self.probe(state, a)?;
         self.submit(move |mut access| {
-            let mut codex = Codex::open(&probe.db, &probe.a, &probe.binding)?;
+            let mut codex = open_codex(&probe.db, &probe.a, &probe.binding)?;
             let (mut receipt, reserved) = access.with(|s| {
                 probe.check(s)?;
-                let credit_key = format!("credit.{}", probe.a.id.as_str());
-                if s.store.get_settings()?.get(&credit_key) != Some(&credit_id) {
+                if s.store.get_settings()?.get(&format!("credit.{}", probe.a.id.as_str())) != Some(&credit) {
                     return Err(Error::new(409, "credit changed"));
                 }
-                reserve_reset(&mut s.store, &binding, &probe.a, &credit_id, &key)
+                reserve_reset(&mut s.store, &binding, &probe.a, &credit, &key)
             })?;
             if reserved {
-                receipt = codex.consume_reset(&credit_id, &key);
-                receipt = access.with(|s| acknowledge_reset(&mut s.store, &binding, receipt))?;
+                let outcome = codex.consume_reset_credit(probe.a.native_account_id.as_deref().unwrap_or_default(), &credit, &key);
+                let label = match outcome {
+                    Ok(ResetOutcome::Reset) => "redeemed",
+                    Ok(ResetOutcome::AlreadyRedeemed) => "already_redeemed",
+                    Ok(ResetOutcome::NoCredit | ResetOutcome::NothingToReset)
+                    | Err(CodexError::UnauthorizedReset | CodexError::IdentityMismatch | CodexError::Rpc(-32601 | -32602)) => "rejected",
+                    Err(_) => "pending",
+                };
+                receipt = access.with(|s| acknowledge_reset(&mut s.store, &binding, label))?;
             }
-            match receipt {
-                ResetReceipt::Unknown => Err(Error::new(
-                    409,
-                    "official reset receipt unknown, further spending blocked",
-                )),
-                ResetReceipt::Rejected => Err(Error::new(409, "official harness rejected reset")),
-                _ => Ok(json!({
-                    "account_id": probe.a.id.as_str(),
-                    "receipt": format!("{receipt:?}"),
-                    "windows_verified": false,
-                    "idempotency_key": key,
-                })),
+            match receipt.as_str() {
+                "pending" => Err(Error::new(409, "official reset receipt unknown, further spending blocked")),
+                "rejected" => Err(Error::new(409, "official harness rejected reset")),
+                "redeemed" => Ok(json!({"account_id": probe.a.id.as_str(), "receipt": "Redeemed", "windows_verified": false, "idempotency_key": key})),
+                _ => Ok(json!({"account_id": probe.a.id.as_str(), "receipt": "AlreadyRedeemed", "windows_verified": false, "idempotency_key": key})),
             }
         })
     }
+
     pub(super) fn hub(&mut self, method: &str, path: &str, body: &Value) -> Result<Value> {
         let mut request = body.clone();
         let path = if method == "POST" && path == "/v0/management/quota" {
@@ -940,9 +774,7 @@ impl Service {
                     .store
                     .account_identities()?
                     .into_iter()
-                    .map(|(p, id, email)| {
-                        json!({"provider": p.as_str(), "id": id.as_str(), "email": email})
-                    })
+                    .map(|(p, id, email)| json!({"provider": p.as_str(), "id": id.as_str(), "email": email}))
                     .collect();
                 return Ok(json!({"files": files}));
             }
@@ -982,7 +814,7 @@ impl Service {
         self.submit(move |mut access| {
             let report = probe.observe()?;
             access.with(|s| probe.check(s))?;
-            let windows = report
+            let windows: Vec<_> = report
                 .windows
                 .iter()
                 .map(|w| {
@@ -993,7 +825,7 @@ impl Service {
                     }
                     value
                 })
-                .collect::<Vec<_>>();
+                .collect();
             Ok(json!({"windows": windows}))
         })
     }
@@ -1037,10 +869,8 @@ impl Service {
                 let sync = rest == ["sync"];
                 let revision = self.store.revision()?;
                 let other = self.settings()?["antigravity_other_models"] == true;
-                let multi = mode == "multi";
-                let enabled = matches!(mode, "local" | "multi");
-                let mut home = None;
-                let mut native = None;
+                let (multi, enabled) = (mode == "multi", matches!(mode, "local" | "multi"));
+                let (mut home, mut native) = (None, None);
                 if sync && multi {
                     let state = self.store.load_provider_state(Provider::Antigravity)?;
                     if let Some(a) = state.active.as_ref().and_then(|id| state.account(id)) {
@@ -1054,17 +884,12 @@ impl Service {
                             return Err(Error::new(409, "Antigravity local mode is disabled"));
                         }
                         let (id, report) = agy_report(home.as_deref(), native.as_deref(), other)?;
-                        let observed = json!({
-                            "account_id": id.as_str(),
-                            "status_line": report.status_line(),
-                            "observed_at": now().0,
-                        });
+                        let observed = json!({"account_id": id.as_str(), "status_line": report.status_line(), "observed_at": now().0});
                         (if multi { "multi" } else { "local" }, observed.to_string())
                     } else {
-                        let cmd = Command::new(executable(Provider::Antigravity)?.path());
+                        let cmd = Command::new(executable(Provider::Antigravity)?);
                         let bytes = report(cmd, &["login", "--status"], Instant::now() + TIMEOUT)?;
-                        let found = adapters::parse_agy_login(&bytes).map_err(|_| unavailable())?;
-                        if mode != "unprompted" || found.is_none() {
+                        if mode != "unprompted" || adapters::parse_agy_login(&bytes).map_err(|_| unavailable())?.is_none() {
                             return Err(Error::new(409, "no Antigravity offer to dismiss"));
                         }
                         ("dismissed", String::new())
@@ -1074,10 +899,7 @@ impl Service {
                         if s.store.revision()? != revision {
                             return Err(Error::new(409, "Antigravity state changed"));
                         }
-                        s.store.set_settings(&[
-                            ("agy.usage", usage),
-                            ("agy.mode", state.to_owned()),
-                        ])?;
+                        s.store.set_settings(&[("agy.usage", usage), ("agy.mode", state.to_owned())])?;
                         s.antigravity("GET", &[], &Value::Null)
                     })
                 });

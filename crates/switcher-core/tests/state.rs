@@ -105,14 +105,11 @@ fn private_database_single_writer_and_read_only_open() {
         StateStore::open(f.path()),
         Err(StateError::WriterBusy)
     ));
-    let all = f.reader().read_all_selections().unwrap();
-    assert_eq!(
-        all.iter().map(|s| s.provider).collect::<Vec<_>>(),
-        Provider::ALL
-    );
-    assert!(all
-        .iter()
-        .all(|s| s.active.is_none() && s.revision == Revision(0)));
+    let mut reader = f.reader();
+    for p in Provider::ALL {
+        let s = reader.read_selection(p).unwrap();
+        assert!(s.active.is_none() && s.revision == Revision(0));
+    }
     drop(writer);
     drop(f.open());
 }
@@ -208,46 +205,14 @@ fn stale_cas_and_duplicate_pick_change_nothing() {
     let (mut w, rev) = f.pair();
     let prior = w.load_provider_state(P).unwrap();
     let stale = Revision(rev.0 - 1);
-    for result in [
-        w.commit_selection(P, stale, &id("a"), true, None),
-        w.commit_exhaustion_and_failover(P, &id("a"), NOW, stale, &id("b")),
-    ] {
-        assert!(
-            matches!(result,Err(StateError::Conflict{expected,actual}) if expected==stale && actual==rev)
-        );
-    }
+    assert!(
+        matches!(w.commit_selection(P, stale, &id("a"), true, None), Err(StateError::Conflict{expected,actual}) if expected==stale && actual==rev)
+    );
     assert_eq!(
         w.commit_selection(P, rev, &id("a"), true, None).unwrap(),
         rev
     );
     assert_eq!(w.load_provider_state(P).unwrap(), prior);
-}
-
-#[test]
-fn failed_failover_rolls_back_exhaustion_and_success_commits_both() {
-    let f = Fixture::new();
-    let (mut w, rev) = f.pair();
-    let mut reader = f.reader();
-    let prior = reader.read_selection(P).unwrap();
-    let until = Timestamp(2000);
-    assert!(w
-        .commit_exhaustion_and_failover(P, &id("a"), until, rev, &id("missing"))
-        .is_err());
-    assert_eq!(reader.read_selection(P).unwrap(), prior);
-    assert_eq!(
-        w.load_provider_state(P).unwrap().accounts[0].exhausted_until,
-        None
-    );
-    let next = w
-        .commit_exhaustion_and_failover(P, &id("a"), until, rev, &id("b"))
-        .unwrap();
-    assert_eq!(next, Revision(rev.0 + 1));
-    drop(w);
-    let state = f.open().load_provider_state(P).unwrap();
-    assert_eq!(state.accounts[0].exhausted_until, Some(until));
-    assert_eq!(state.hand_picked, None);
-    assert_eq!(state.active, Some(id("b")));
-    assert_eq!(reader.read_selection(P).unwrap().revision, next);
 }
 
 #[test]
@@ -298,11 +263,12 @@ fn deactivation_keeps_policy_removal_clears_selection_and_policy() {
     let (mut w, _) = f.pair();
     let today: EndDate = "2026-01-03".parse().unwrap();
     let reserve = Some(ReserveLimit::new(20).unwrap());
-    w.set_reserve_limit(&id("a"), reserve).unwrap();
-    assert!(w
-        .set_end_date(&id("a"), Some("2026-01-02".parse().unwrap()), today)
-        .is_err());
-    w.set_end_date(&id("a"), Some(today), today).unwrap();
+    let mut a = w.load_provider_state(P).unwrap().accounts[0].clone();
+    a.reserve = reserve;
+    a.end_date = Some("2026-01-02".parse().unwrap());
+    assert!(w.save_account_policy(&a, today).is_err());
+    a.end_date = Some(today);
+    w.save_account_policy(&a, today).unwrap();
     let ends = LocalDayEnds::new();
     w.set_inactive(&id("a"), true, NOW, &ends).unwrap();
     let state = w.load_provider_state(P).unwrap();
@@ -421,8 +387,8 @@ fn successful_observation_clears_health_and_pending_reset_and_invalidates_old_po
     let mut w = f.open();
     let mut a = account("a");
     a.reset_state.pending_reset = true;
-    a.observe_health(HealthSignal::Transient, Timestamp(500));
-    a.observe_health(HealthSignal::NeedsRelogin, Timestamp(600));
+    a.health.transient_error_until = Some(Timestamp(4100));
+    a.health.needs_relogin = true;
     let generation = w.upsert_account(P, &a, Some("binding")).unwrap();
     let before = w.load_provider_state(P).unwrap();
     assert!(w

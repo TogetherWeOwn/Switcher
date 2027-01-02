@@ -310,6 +310,40 @@ impl Read for Incoming<'_> {
     }
 }
 
+fn parse_headers<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    strict_unique: bool,
+) -> std::result::Result<HashMap<String, &'a str>, &'static str> {
+    let mut fields = HashMap::new();
+    for line in lines {
+        let (key, value) = line.split_once(':').ok_or("invalid header")?;
+        if key.is_empty()
+            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || value.contains(['\n', '\r', '\0'])
+        {
+            return Err("invalid header");
+        }
+        let lower = key.to_ascii_lowercase();
+        let unique = strict_unique
+            || matches!(
+                lower.as_str(),
+                "content-length"
+                    | "transfer-encoding"
+                    | "content-type"
+                    | "host"
+                    | "location"
+                    | "authorization"
+            );
+        if fields.insert(lower, value.trim()).is_some() && unique {
+            return Err("duplicate header");
+        }
+    }
+    if fields.contains_key("transfer-encoding") {
+        return Err("unsupported transfer encoding");
+    }
+    Ok(fields)
+}
+
 // One request per connection. Never interpret a second framing or pipeline a mutation.
 fn receive(socket: &TcpStream, server: &Server) -> Result<Response> {
     let addr = socket.local_addr()?;
@@ -345,19 +379,7 @@ fn receive(socket: &TcpStream, server: &Server) -> Result<Response> {
     {
         return Err("invalid request".into());
     }
-    let mut fields = HashMap::new();
-    for line in lines {
-        let (key, value) = line.split_once(':').ok_or("invalid header")?;
-        if key.is_empty()
-            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            || value.contains(['\n', '\r', '\0'])
-            || fields
-                .insert(key.to_ascii_lowercase(), value.trim())
-                .is_some()
-        {
-            return Err("invalid or duplicate header".into());
-        }
-    }
+    let fields = parse_headers(lines, true)?;
     let host = fields.get("host").copied().unwrap_or_default();
     if host != addr.to_string() && !host.eq_ignore_ascii_case(&format!("localhost:{}", addr.port()))
     {
@@ -377,9 +399,6 @@ fn receive(socket: &TcpStream, server: &Server) -> Result<Response> {
         || (method != "GET" && origin.is_none() && (!json || site.is_some()))
     {
         return Err(Error::new(403, "same origin or local JSON required"));
-    }
-    if fields.contains_key("transfer-encoding") {
-        return Err("unsupported transfer encoding".into());
     }
     let length: usize = fields
         .get("content-length")
@@ -606,6 +625,128 @@ fn accept_connection<T>(mut accept: impl FnMut() -> io::Result<T>) -> io::Result
     }
 }
 
+pub(super) fn send_json(
+    addr: SocketAddr,
+    method: &str,
+    target: &str,
+    bearer: &str,
+    payload: &str,
+    peer: bool,
+) -> Result<Value> {
+    let write_timeout = if peer {
+        Duration::from_secs(2)
+    } else {
+        TIMEOUT
+    };
+    let read_timeout = if peer {
+        Duration::from_secs(2)
+    } else if method == "POST" {
+        Duration::from_secs(60)
+    } else {
+        TIMEOUT
+    };
+    let max_bytes = if peer {
+        4 * 1024 * 1024
+    } else {
+        MAX_RESPONSE as usize
+    };
+    let unavailable = || {
+        Error::new(
+            503,
+            if peer {
+                "peer unavailable".into()
+            } else {
+                format!("service unavailable at {addr}")
+            },
+        )
+    };
+    let invalid = || {
+        Error::new(
+            502,
+            if peer {
+                "invalid peer response"
+            } else {
+                "invalid management response"
+            },
+        )
+    };
+    let mut socket = TcpStream::connect_timeout(&addr, write_timeout).map_err(|_| unavailable())?;
+    socket
+        .set_write_timeout(Some(write_timeout))
+        .map_err(|_| unavailable())?;
+    write!(
+        socket,
+        "{method} {target} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+         Authorization: Bearer {bearer}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    )
+    .map_err(|_| unavailable())?;
+    let deadline = Instant::now() + read_timeout;
+    let mut response = Vec::new();
+    let mut buf = [0; 8192];
+    loop {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(unavailable)?;
+        socket
+            .set_read_timeout(Some(left))
+            .map_err(|_| unavailable())?;
+        let n = socket.read(&mut buf).map_err(|_| unavailable())?;
+        if n == 0 {
+            break;
+        }
+        if response.len() + n > max_bytes {
+            return Err(invalid());
+        }
+        response.extend_from_slice(&buf[..n]);
+    }
+    let end = response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| if peer { invalid() } else { unavailable() })?;
+    let headers = std::str::from_utf8(&response[..end]).map_err(|_| invalid())?;
+    let body = &response[end + 4..];
+    let mut lines = headers.split("\r\n");
+    let status = lines
+        .next()
+        .and_then(|s| s.strip_prefix("HTTP/1.1 "))
+        .and_then(|s| s.split_once(' '))
+        .filter(|(s, r)| s.len() == 3 && !r.contains(char::is_control))
+        .and_then(|(s, _)| s.parse::<u16>().ok())
+        .filter(|s| (100..600).contains(s))
+        .ok_or_else(invalid)?;
+    let fields = parse_headers(lines, false).map_err(|_| invalid())?;
+    let length = fields
+        .get("content-length")
+        .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|v| v.parse::<usize>().ok())
+        .ok_or_else(invalid)?;
+    if body.len() < length {
+        return Err(if peer { invalid() } else { unavailable() });
+    }
+    if body.len() > length {
+        return Err(invalid());
+    }
+    if peer && status != 200 {
+        return Err(if (400..=599).contains(&status) {
+            Error::new(status, "peer rejected request")
+        } else {
+            invalid()
+        });
+    }
+    let value: Value = serde_json::from_slice(body).map_err(|_| invalid())?;
+    if status != 200 {
+        return Err(Error::new(
+            status,
+            value["error"].as_str().unwrap_or("request failed"),
+        ));
+    }
+    if peer && !value.is_object() {
+        return Err(invalid());
+    }
+    Ok(value)
+}
+
 pub fn request(
     addr: SocketAddr,
     db: &Path,
@@ -617,76 +758,20 @@ pub fn request(
     if method.contains(char::is_whitespace) || target.contains(char::is_whitespace) {
         return Err("invalid request target".into());
     }
-    let unavailable = || Error::new(503, format!("service unavailable at {addr}"));
     let token = LocalToken::read(&db.with_added_extension("token")).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
-            unavailable()
+            Error::new(503, format!("service unavailable at {addr}"))
         } else {
             error.into()
         }
     })?;
-    let mut socket = TcpStream::connect_timeout(&addr, TIMEOUT).map_err(|_| unavailable())?;
-    socket_options(&socket).map_err(|_| unavailable())?;
     // A harness round-trip or signed installation can outlast the HTTP header timeout.
-    if method == "POST" {
-        socket
-            .set_read_timeout(Some(Duration::from_secs(60)))
-            .map_err(|_| unavailable())?;
-    }
-    let body = if method == "GET" {
+    let payload = if method == "GET" {
         String::new()
     } else {
         body.to_string()
     };
-    write!(
-        socket,
-        "{method} {target} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
-         Authorization: Bearer {}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-        token.0,
-        body.len()
-    )
-    .map_err(|_| unavailable())?;
-    let mut response = Vec::new();
-    socket
-        .take(MAX_RESPONSE + 1)
-        .read_to_end(&mut response)
-        .map_err(|_| unavailable())?;
-    let invalid = || Error::new(502, "invalid management response");
-    if response.len() as u64 > MAX_RESPONSE {
-        return Err(invalid());
-    }
-    let end = response
-        .windows(4)
-        .position(|bytes| bytes == b"\r\n\r\n")
-        .ok_or_else(unavailable)?;
-    let headers = std::str::from_utf8(&response[..end]).map_err(|_| invalid())?;
-    let body = &response[end + 4..];
-    let status = headers
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(invalid)?;
-    let length: usize = headers
-        .split("\r\n")
-        .skip(1)
-        .filter_map(|line| line.split_once(':'))
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, value)| value.trim().parse().ok())
-        .ok_or_else(invalid)?;
-    if body.len() < length {
-        return Err(unavailable());
-    }
-    if body.len() > length {
-        return Err(invalid());
-    }
-    let value: Value = serde_json::from_slice(body).map_err(|_| invalid())?;
-    if status != 200 {
-        return Err(Error::new(
-            status,
-            value["error"].as_str().unwrap_or("request failed"),
-        ));
-    }
-    Ok(value)
+    send_json(addr, method, target, &token.0, &payload, false)
 }
 
 #[cfg(test)]

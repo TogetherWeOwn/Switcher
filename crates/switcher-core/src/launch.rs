@@ -1,0 +1,208 @@
+use crate::Provider;
+use std::collections::BTreeMap;
+use std::env;
+use std::ffi::{c_char, c_int, CString, OsStr, OsString};
+use std::fs::{self, Metadata, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{self, Path, PathBuf};
+use std::process::Command;
+
+const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+unsafe extern "C" {
+    fn faccessat(dirfd: c_int, pathname: *const c_char, mode: c_int, flags: c_int) -> c_int;
+}
+
+#[derive(Debug, Default)]
+pub struct EnvPatch(BTreeMap<OsString, Option<OsString>>);
+
+impl EnvPatch {
+    pub fn apply(&self, command: &mut Command) {
+        for (key, value) in &self.0 {
+            match value {
+                Some(value) => command.env(key, value),
+                None => command.env_remove(key),
+            };
+        }
+    }
+
+    pub fn set(&mut self, key: impl Into<OsString>, value: impl Into<OsString>) {
+        self.0.insert(key.into(), Some(value.into()));
+    }
+
+    pub fn unset(&mut self, key: impl Into<OsString>) {
+        self.0.insert(key.into(), None);
+    }
+}
+
+pub fn replace_process(
+    target: &Path,
+    args: &[OsString],
+    arg0: &OsStr,
+    env: &EnvPatch,
+) -> io::Error {
+    let mut command = Command::new(target);
+    command.args(args).arg0(arg0);
+    env.apply(&mut command);
+    command.exec()
+}
+
+fn id(m: &Metadata) -> (u64, u64) {
+    (m.dev(), m.ino())
+}
+
+pub fn resolve_target(
+    argv0: &OsStr,
+    configured: Option<&Path>,
+    path: Option<&OsStr>,
+) -> Result<PathBuf, String> {
+    let launcher = id(&fs::metadata("/proc/self/exe").map_err(|e| format!("/proc/self/exe: {e}"))?);
+    if let Some(configured) = configured {
+        if !configured.is_absolute() {
+            return Err(format!("target path must be absolute: {configured:?}"));
+        }
+        return validate(launcher, configured.to_owned(), path);
+    }
+    if Provider::from_argv0(argv0).is_none() {
+        return Err(format!("unknown harness entry point {argv0:?}"));
+    }
+    let name = Path::new(argv0).file_name().unwrap();
+    let alias = match name.as_bytes() {
+        b"antigravity" => Some(OsStr::new("agy")),
+        b"agy" => Some(OsStr::new("antigravity")),
+        _ => None,
+    };
+    search(launcher, name, alias, path)
+}
+
+fn search(
+    launcher: (u64, u64),
+    name: &OsStr,
+    alias: Option<&OsStr>,
+    path: Option<&OsStr>,
+) -> Result<PathBuf, String> {
+    let (mut self_ref, mut unusable) = (None, None);
+    for basename in std::iter::once(name).chain(alias) {
+        for dir in search_path(path) {
+            let Ok(candidate) = path::absolute(dir.join(basename)) else {
+                continue;
+            };
+            match validate(launcher, candidate, path) {
+                Ok(target) => return Ok(target),
+                Err(e) if e.contains("resolves to the shim") => {
+                    self_ref.get_or_insert(e);
+                }
+                Err(e) if e.contains("not a regular file") || e.contains("not executable") => {
+                    unusable.get_or_insert(e);
+                }
+                Err(_) => (),
+            }
+        }
+    }
+    Err(unusable
+        .or(self_ref)
+        .unwrap_or_else(|| format!("harness target not found: {name:?}")))
+}
+
+fn validate(
+    launcher: (u64, u64),
+    path: PathBuf,
+    search: Option<&OsStr>,
+) -> Result<PathBuf, String> {
+    let meta = fs::metadata(&path).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            format!("harness target not found: {path:?}")
+        } else {
+            format!("{path:?}: {e}")
+        }
+    })?;
+    if id(&meta) == launcher {
+        return Err(format!("harness target resolves to the shim: {path:?}"));
+    }
+    if !meta.is_file() {
+        return Err(format!("harness target is not a regular file: {path:?}"));
+    }
+    if let Err(e) = check_executable(&path) {
+        return Err(if e.kind() == io::ErrorKind::PermissionDenied {
+            format!("harness target is not executable: {path:?}")
+        } else {
+            format!("{path:?}: {e}")
+        });
+    }
+    if script_interpreter(&path, search, launcher) == Some(launcher) {
+        return Err(format!("harness target resolves to the shim: {path:?}"));
+    }
+    Ok(path)
+}
+
+fn search_path(path: Option<&OsStr>) -> env::SplitPaths<'_> {
+    env::split_paths(path.unwrap_or(OsStr::new(DEFAULT_PATH)))
+}
+
+fn check_executable(path: &Path) -> io::Result<()> {
+    let name = CString::new(path.as_os_str().as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: name is a live NUL-terminated path; AT_FDCWD=-100, X_OK=1, AT_EACCESS=0x200.
+    if unsafe { faccessat(-100, name.as_ptr(), 1, 0x200) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn script_interpreter(
+    path: &Path,
+    search: Option<&OsStr>,
+    launcher: (u64, u64),
+) -> Option<(u64, u64)> {
+    let mut prefix = Vec::new();
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(0o4000)
+        .open(path)
+        .ok()?
+        .take(256)
+        .read_to_end(&mut prefix)
+        .ok()?;
+    let line = prefix.strip_prefix(b"#!")?.split(|&b| b == b'\n').next()?;
+    let space = |b: &u8| matches!(b, b' ' | b'\t');
+    let line = &line[line.iter().position(|b| !space(b))?..];
+    let end = line.iter().position(space).unwrap_or(line.len());
+    let interp = Path::new(OsStr::from_bytes(&line[..end]));
+    let ident = id(&fs::metadata(interp).ok()?);
+    if ident == launcher || !matches!(interp.as_os_str().as_bytes(), b"/usr/bin/env" | b"/bin/env")
+    {
+        return Some(ident);
+    }
+    let arg = &line[end..];
+    let arg = &arg[arg.iter().position(|b| !space(b))?..=arg.iter().rposition(|b| !space(b))?];
+    if arg.iter().any(space) || arg.starts_with(b"-") || arg.contains(&b'=') {
+        return None;
+    }
+    let command = Path::new(OsStr::from_bytes(arg));
+    let exec = |p: &Path| {
+        let m = fs::metadata(p).ok()?;
+        (m.is_file() && check_executable(p).is_ok()).then(|| id(&m))
+    };
+    if arg.contains(&b'/') {
+        return exec(command);
+    }
+    search_path(search).find_map(|dir| exec(&dir.join(command)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unset_path_searches_standard_linux_directories() {
+        let launcher = id(&fs::metadata("/proc/self/exe").unwrap());
+        let resolved = search(launcher, OsStr::new("sh"), None, None).unwrap();
+        assert!(DEFAULT_PATH
+            .split(':')
+            .any(|dir| resolved == Path::new(dir).join("sh")));
+    }
+}

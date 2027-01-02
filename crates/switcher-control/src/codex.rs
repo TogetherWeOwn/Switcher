@@ -1,118 +1,30 @@
-//! Official Codex app-server JSON-RPC client, profile env patch, and TOML setup.
-use crate::{Error, Result};
+//! Official Codex app-server JSON-RPC client, profile env patch, and config.toml helpers.
+use crate::{local_file, Error, Result};
 use serde_json::{json, Value};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::ops::Range;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use switcher_core::launch::EnvPatch;
 use switcher_core::{AccountId, Percent, PlanTier, Timestamp, UsageWindow, WindowKind};
 
 const MAX_FRAME: u64 = 1024 * 1024;
-const RESET_JOURNAL: &str = ".switcher-resets.json";
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ObservedAccount {
-    pub id: Option<String>,
-    pub plan: PlanTier,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RateLimitBucket {
-    pub limit_id: String,
-    pub primary: Option<UsageWindow>,
-    pub secondary: Option<UsageWindow>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ResetCredit {
-    pub id: String,
-    pub kind: String,
-    pub status: String,
-    pub expires_at: Option<Timestamp>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ResetCreditState {
-    pub available_count: Option<u64>,
-    pub credits: Option<Vec<ResetCredit>>,
-}
+const SELECT: &str = "model_provider = \"switcher\"\n";
+const HEADER: &str = "[model_providers.switcher]";
+const MARK: &str = "# switcher-codex-v1 ";
+const LEGACY_BACKUP: &str = ".switcher-legacy.json";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RateLimits {
     pub account_id: Option<String>,
-    pub plan: Option<PlanTier>,
-    pub buckets: Option<Vec<RateLimitBucket>>,
-    pub resets: ResetCreditState,
-}
-
-impl RateLimits {
-    pub(crate) fn windows(&self) -> impl Iterator<Item = &UsageWindow> {
-        self.buckets
-            .iter()
-            .flatten()
-            .flat_map(|b| b.primary.iter().chain(&b.secondary))
-    }
-
-    fn parse(v: &Value) -> std::result::Result<Self, CodexError> {
-        if !v.is_object() {
-            return Err(CodexError::Protocol);
-        }
-        let mut buckets = None;
-        let mut label = None;
-        if let Some(map) = v["rateLimitsByLimitId"].as_object() {
-            buckets = Some(
-                map.iter()
-                    .map(|(id, b)| parse_bucket(b, id))
-                    .collect::<std::result::Result<Vec<_>, _>>()?,
-            );
-            label = v["rateLimitsByLimitId"]["codex"]["planType"].as_str();
-        }
-        let single = &v["rateLimits"];
-        if !single.is_null() {
-            let id = single["limitId"].as_str().unwrap_or("codex");
-            let list = buckets.get_or_insert_default();
-            let legacy = parse_bucket(single, id)?;
-            if let Some(known) = list.iter_mut().find(|b| b.limit_id == id) {
-                known.primary = known.primary.take().or(legacy.primary);
-                known.secondary = known.secondary.take().or(legacy.secondary);
-            } else {
-                list.push(legacy);
-            }
-            label = label.or_else(|| single["planType"].as_str());
-        }
-        let summary = &v["rateLimitResetCredits"];
-        let credits = summary["credits"]
-            .as_array()
-            .map(|rows| {
-                rows.iter()
-                    .map(|row| {
-                        Ok(ResetCredit {
-                            id: non_empty(&row["id"]).ok_or(CodexError::Protocol)?,
-                            kind: non_empty(&row["resetType"]).ok_or(CodexError::Protocol)?,
-                            status: non_empty(&row["status"]).ok_or(CodexError::Protocol)?,
-                            expires_at: row["expiresAt"].as_i64().map(Timestamp),
-                        })
-                    })
-                    .collect::<std::result::Result<Vec<_>, CodexError>>()
-            })
-            .transpose()?;
-        Ok(Self {
-            account_id: non_empty(&v["accountId"]),
-            plan: label.map(parse_plan),
-            buckets,
-            resets: ResetCreditState {
-                available_count: summary["availableCount"].as_u64(),
-                credits,
-            },
-        })
-    }
+    pub plan: PlanTier,
+    pub windows: Vec<UsageWindow>,
+    pub available_credits: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -125,7 +37,6 @@ pub(crate) enum CodexError {
     Rpc(i64),
     IdentityMismatch,
     UnauthorizedReset,
-    AttemptConflict,
     ReceiptUnknown,
     ConfigConflict,
 }
@@ -165,11 +76,10 @@ pub(crate) enum ResetOutcome {
 
 pub(crate) struct AppServer {
     child: Child,
-    requests: SyncSender<Value>,
+    stdin: ChildStdin,
     messages: Receiver<std::result::Result<Value, CodexError>>,
     timeout: Duration,
     next_id: u64,
-    home: PathBuf,
     native_account_id: Option<String>,
 }
 
@@ -197,40 +107,29 @@ impl AppServer {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let mut stdin = child.stdin.take().unwrap();
+        let stdin = child.stdin.take().unwrap();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let (requests, rx) = sync_channel::<Value>(2);
         let (tx, messages) = sync_channel(8);
         let mut server = Self {
             child,
-            requests,
+            stdin,
             messages,
             timeout,
             next_id: 1,
-            home,
             native_account_id,
         };
-        thread::Builder::new().spawn(move || {
-            for message in rx {
-                if writeln!(stdin, "{message}").is_err() {
-                    break;
-                }
-            }
-        })?;
         thread::Builder::new().spawn(move || loop {
             let mut line = Vec::new();
             let frame = stdout.by_ref().take(MAX_FRAME).read_until(b'\n', &mut line);
             if !matches!(frame, Ok(n) if n > 0) {
                 break;
             }
-            if !line.ends_with(b"\n") {
-                let _ = tx.send(Err(CodexError::Protocol));
-                break;
-            }
-            if tx
-                .send(serde_json::from_slice(&line).map_err(|_| CodexError::Protocol))
-                .is_err()
-            {
+            let item = if line.ends_with(b"\n") {
+                serde_json::from_slice(&line).map_err(|_| CodexError::Protocol)
+            } else {
+                Err(CodexError::Protocol)
+            };
+            if tx.send(item).is_err() {
                 break;
             }
         })?;
@@ -241,40 +140,34 @@ impl AppServer {
         if !init.is_object() {
             return Err(CodexError::Protocol);
         }
-        server.send(json!({"jsonrpc":"2.0","method":"initialized"}))?;
+        writeln!(
+            server.stdin,
+            r#"{{"jsonrpc":"2.0","method":"initialized"}}"#
+        )
+        .map_err(|_| CodexError::Disconnected)?;
         Ok(server)
-    }
-
-    fn send(&self, msg: Value) -> std::result::Result<(), CodexError> {
-        self.requests
-            .try_send(msg)
-            .map_err(|_| CodexError::Disconnected)
-    }
-
-    fn receive(&self, start: Instant) -> std::result::Result<Value, CodexError> {
-        let left = self
-            .timeout
-            .checked_sub(start.elapsed())
-            .ok_or(CodexError::Timeout)?;
-        let msg = self.messages.recv_timeout(left).map_err(|e| match e {
-            RecvTimeoutError::Disconnected => CodexError::Disconnected,
-            RecvTimeoutError::Timeout => CodexError::Timeout,
-        })??;
-        if !msg.is_object() || msg.get("jsonrpc").is_some_and(|v| v != "2.0") {
-            return Err(CodexError::Protocol);
-        }
-        Ok(msg)
     }
 
     fn call(&mut self, method: &str, params: Value) -> std::result::Result<Value, CodexError> {
         let id = self.next_id;
         self.next_id += 1;
         let start = Instant::now();
-        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
+        writeln!(
+            self.stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+        )
+        .map_err(|_| CodexError::Disconnected)?;
         let response = loop {
-            let msg = match self.receive(start) {
-                Ok(m) => m,
-                Err(e) => break Err(e),
+            let Some(left) = self.timeout.checked_sub(start.elapsed()) else {
+                break Err(CodexError::Timeout);
+            };
+            let msg = match self.messages.recv_timeout(left) {
+                Ok(Ok(m)) if m.is_object() && m.get("jsonrpc").is_none_or(|v| v == "2.0") => m,
+                Ok(Ok(_)) => break Err(CodexError::Protocol),
+                Ok(Err(e)) => break Err(e),
+                Err(RecvTimeoutError::Disconnected) => break Err(CodexError::Disconnected),
+                Err(RecvTimeoutError::Timeout) => break Err(CodexError::Timeout),
             };
             if msg.get("id").is_none() {
                 continue;
@@ -286,10 +179,9 @@ impl AppServer {
                 break Err(CodexError::Protocol);
             }
             if let Some(error) = msg.get("error") {
-                break Err(match error["code"].as_i64() {
-                    Some(c) => CodexError::Rpc(c),
-                    None => CodexError::Protocol,
-                });
+                break Err(error["code"]
+                    .as_i64()
+                    .map_or(CodexError::Protocol, CodexError::Rpc));
             }
             break msg.get("result").cloned().ok_or(CodexError::Protocol);
         };
@@ -303,28 +195,94 @@ impl AppServer {
         response
     }
 
-    pub(crate) fn identity_and_limits(
-        &mut self,
-    ) -> std::result::Result<(Option<ObservedAccount>, RateLimits), CodexError> {
-        let mut account =
-            parse_account(&self.call("account/read", json!({"refreshToken":false}))?)?;
-        let limits = RateLimits::parse(&self.call("account/rateLimits/read", json!({}))?)?;
-        if let Some(a) = account.as_mut() {
-            if a.id
-                .as_ref()
-                .zip(limits.account_id.as_ref())
-                .is_some_and(|(x, y)| x != y)
-            {
-                return Err(CodexError::IdentityMismatch);
-            }
-            if a.id.is_none() {
-                a.id.clone_from(&limits.account_id);
-            }
-            if let Some(tier) = &limits.plan {
-                a.plan = tier.clone();
-            }
+    pub(crate) fn identity_and_limits(&mut self) -> std::result::Result<RateLimits, CodexError> {
+        let acct_res = self.call("account/read", json!({"refreshToken":false}))?;
+        let acct = acct_res.get("account").ok_or(CodexError::Protocol)?;
+        if acct.is_null() {
+            return Err(CodexError::IdentityMismatch);
         }
-        Ok((account, limits))
+        if !acct.is_object() {
+            return Err(CodexError::Protocol);
+        }
+        let mut account_id = non_empty(&acct["accountId"])
+            .or_else(|| non_empty(&acct["id"]))
+            .or_else(|| non_empty(&acct_res["accountId"]));
+        let mut plan = acct["planType"]
+            .as_str()
+            .map(PlanTier::from_label)
+            .unwrap_or_default();
+
+        let lim = self.call("account/rateLimits/read", json!({}))?;
+        if !lim.is_object() {
+            return Err(CodexError::Protocol);
+        }
+        let lim_id = non_empty(&lim["accountId"]);
+        if account_id
+            .as_ref()
+            .zip(lim_id.as_ref())
+            .is_some_and(|(a, b)| a != b)
+        {
+            return Err(CodexError::IdentityMismatch);
+        }
+        account_id = account_id.or(lim_id);
+        if account_id.is_none()
+            || (self.native_account_id.is_some() && self.native_account_id != account_id)
+        {
+            return Err(CodexError::IdentityMismatch);
+        }
+
+        let mut buckets: Vec<(String, Option<UsageWindow>, Option<UsageWindow>)> = Vec::new();
+        let mut label = None;
+        if let Some(map) = lim["rateLimitsByLimitId"].as_object() {
+            for (id, b) in map {
+                buckets.push(parse_bucket(b, id)?);
+            }
+            label = lim["rateLimitsByLimitId"]["codex"]["planType"].as_str();
+        }
+        let single = &lim["rateLimits"];
+        if !single.is_null() {
+            let id = single["limitId"].as_str().unwrap_or("codex");
+            let (_, p, s) = parse_bucket(single, id)?;
+            if let Some(known) = buckets.iter_mut().find(|(bid, _, _)| bid == id) {
+                known.1 = known.1.take().or(p);
+                known.2 = known.2.take().or(s);
+            } else {
+                buckets.push((id.into(), p, s));
+            }
+            label = label.or_else(|| single["planType"].as_str());
+        }
+        if let Some(l) = label {
+            plan = PlanTier::from_label(l);
+        }
+        let windows = buckets
+            .into_iter()
+            .flat_map(|(_, p, s)| p.into_iter().chain(s))
+            .collect();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let summary = &lim["rateLimitResetCredits"];
+        let available_credits = if summary["availableCount"].as_u64() == Some(0) {
+            Vec::new()
+        } else {
+            summary["credits"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|row| {
+                    row["status"] == "available"
+                        && row["resetType"] == "codexRateLimits"
+                        && row["expiresAt"].as_i64().is_none_or(|t| t > now)
+                })
+                .filter_map(|row| non_empty(&row["id"]))
+                .collect()
+        };
+        Ok(RateLimits {
+            account_id,
+            plan,
+            windows,
+            available_credits,
+        })
     }
 
     pub(crate) fn consume_reset_credit(
@@ -333,97 +291,36 @@ impl AppServer {
         credit_id: &str,
         idempotency_key: &str,
     ) -> std::result::Result<ResetOutcome, CodexError> {
-        let key = idempotency_key;
-        if key.trim().is_empty()
-            || key.len() > 256
+        if idempotency_key.trim().is_empty()
+            || idempotency_key.len() > 256
             || credit_id.trim().is_empty()
             || self.native_account_id.as_deref() != Some(native_account_id)
         {
             return Err(CodexError::UnauthorizedReset);
         }
-        let _guard = lock_dir(&self.home)?;
-        let path = self.home.join(RESET_JOURNAL);
-        let mut saved = read_regular(&path)?;
-        let mut journal: Value = serde_json::from_str(saved.as_deref().unwrap_or("{}"))
-            .map_err(|_| CodexError::AttemptConflict)?;
-        let entries = journal.as_object().ok_or(CodexError::AttemptConflict)?;
-        let retry = if let Some(entry) = entries.get(key) {
-            if entry["account"] != native_account_id
-                || entry["credit"] != credit_id
-                || entry["kind"] != "codexRateLimits"
-            {
-                return Err(CodexError::AttemptConflict);
-            }
-            if !entry["outcome"].is_null() {
-                return parse_outcome(&entry["outcome"]);
-            }
-            true
-        } else {
-            if entries.values().any(|e| {
-                e["outcome"].is_null()
-                    || (e["credit"] == credit_id
-                        && matches!(e["outcome"].as_str(), Some("reset" | "alreadyRedeemed")))
-            }) {
-                return Err(CodexError::AttemptConflict);
-            }
-            false
-        };
-        let (account, limits) = self.identity_and_limits()?;
-        if account.and_then(|a| a.id).as_deref() != Some(native_account_id) {
+        let limits = self.identity_and_limits()?;
+        if limits.account_id.as_deref() != Some(native_account_id) {
             return Err(CodexError::IdentityMismatch);
         }
-        if !retry {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| CodexError::UnauthorizedReset)?
-                .as_secs() as i64;
-            if limits.resets.available_count == Some(0)
-                || !limits.resets.credits.iter().flatten().any(|c| {
-                    c.id == credit_id
-                        && c.kind == "codexRateLimits"
-                        && c.status == "available"
-                        && c.expires_at.is_none_or(|t| t.0 > now)
-                })
-            {
-                return Err(CodexError::UnauthorizedReset);
-            }
-            journal[key] = json!({
-                "account": native_account_id,
-                "credit": credit_id,
-                "kind": "codexRateLimits",
-                "outcome": null,
-            });
-            let pending = journal.to_string();
-            replace_file(&path, saved.as_deref(), Some(&pending))?;
-            saved = Some(pending);
+        if !limits.available_credits.iter().any(|id| id == credit_id) {
+            return Err(CodexError::UnauthorizedReset);
         }
-        let reply = match self.call(
-            "account/rateLimitResetCredit/consume",
-            json!({"idempotencyKey": key, "creditId": credit_id}),
-        ) {
-            Ok(reply) => reply,
-            Err(e @ CodexError::Rpc(-32601 | -32602)) if !retry => {
-                journal.as_object_mut().unwrap().remove(key);
-                replace_file(&path, saved.as_deref(), Some(&journal.to_string()))?;
-                return Err(e);
-            }
-            Err(_) => return Err(CodexError::ReceiptUnknown),
-        };
-        journal[key]["outcome"] = reply["outcome"].clone();
-        let outcome = parse_outcome(&journal[key]["outcome"])?;
-        replace_file(&path, saved.as_deref(), Some(&journal.to_string()))
-            .map_err(|_| CodexError::ReceiptUnknown)?;
-        Ok(outcome)
-    }
-}
-
-fn parse_outcome(v: &Value) -> std::result::Result<ResetOutcome, CodexError> {
-    match v.as_str() {
-        Some("reset") => Ok(ResetOutcome::Reset),
-        Some("alreadyRedeemed") => Ok(ResetOutcome::AlreadyRedeemed),
-        Some("noCredit") => Ok(ResetOutcome::NoCredit),
-        Some("nothingToReset") => Ok(ResetOutcome::NothingToReset),
-        _ => Err(CodexError::ReceiptUnknown),
+        let reply = self
+            .call(
+                "account/rateLimitResetCredit/consume",
+                json!({"idempotencyKey": idempotency_key, "creditId": credit_id}),
+            )
+            .map_err(|e| match e {
+                CodexError::Rpc(-32601 | -32602) => e,
+                _ => CodexError::ReceiptUnknown,
+            })?;
+        match reply["outcome"].as_str() {
+            Some("reset") => Ok(ResetOutcome::Reset),
+            Some("alreadyRedeemed") => Ok(ResetOutcome::AlreadyRedeemed),
+            Some("noCredit") => Ok(ResetOutcome::NoCredit),
+            Some("nothingToReset") => Ok(ResetOutcome::NothingToReset),
+            _ => Err(CodexError::ReceiptUnknown),
+        }
     }
 }
 
@@ -431,50 +328,6 @@ fn non_empty(v: &Value) -> Option<String> {
     v.as_str()
         .filter(|s| !s.trim().is_empty())
         .map(String::from)
-}
-
-fn parse_plan(label: &str) -> PlanTier {
-    match label.to_ascii_lowercase().as_str() {
-        "free" => PlanTier::Free,
-        "plus"
-        | "pro"
-        | "team"
-        | "business"
-        | "enterprise"
-        | "edu"
-        | "go"
-        | "prolite"
-        | "promax"
-        | "self_serve_business_prolite"
-        | "self_serve_business_usage_based"
-        | "ent26"
-        | "hc_consumption"
-        | "law"
-        | "finserv"
-        | "enterprise_cbp_automation"
-        | "enterprise_cbp_usage_based"
-        | "edu_plus"
-        | "edu_pro"
-        | "sci"
-        | "sci_plus" => PlanTier::Paid(label.to_owned()),
-        _ => PlanTier::Unknown,
-    }
-}
-
-fn parse_account(v: &Value) -> std::result::Result<Option<ObservedAccount>, CodexError> {
-    let a = v.get("account").ok_or(CodexError::Protocol)?;
-    if a.is_null() {
-        return Ok(None);
-    }
-    if !a.is_object() {
-        return Err(CodexError::Protocol);
-    }
-    Ok(Some(ObservedAccount {
-        id: non_empty(&a["accountId"])
-            .or_else(|| non_empty(&a["id"]))
-            .or_else(|| non_empty(&v["accountId"])),
-        plan: a["planType"].as_str().map(parse_plan).unwrap_or_default(),
-    }))
 }
 
 fn parse_window(
@@ -508,21 +361,18 @@ fn parse_window(
     }))
 }
 
-fn parse_bucket(v: &Value, id: &str) -> std::result::Result<RateLimitBucket, CodexError> {
+fn parse_bucket(
+    v: &Value,
+    id: &str,
+) -> std::result::Result<(String, Option<UsageWindow>, Option<UsageWindow>), CodexError> {
     if !v.is_object() {
         return Err(CodexError::Protocol);
     }
-    Ok(RateLimitBucket {
-        limit_id: id.to_owned(),
-        primary: parse_window(&v["primary"], id, WindowKind::Session)?,
-        secondary: parse_window(&v["secondary"], id, WindowKind::Weekly)?,
-    })
-}
-
-fn lock_dir(dir: &Path) -> std::result::Result<File, CodexError> {
-    let f = File::open(dir)?;
-    f.lock()?;
-    Ok(f)
+    Ok((
+        id.to_owned(),
+        parse_window(&v["primary"], id, WindowKind::Session)?,
+        parse_window(&v["secondary"], id, WindowKind::Weekly)?,
+    ))
 }
 
 fn is_regular(path: &Path) -> std::result::Result<bool, CodexError> {
@@ -535,11 +385,11 @@ fn is_regular(path: &Path) -> std::result::Result<bool, CodexError> {
 }
 
 fn read_regular(path: &Path) -> std::result::Result<Option<String>, CodexError> {
-    if is_regular(path)? {
-        Ok(Some(fs::read_to_string(path)?))
+    Ok(if is_regular(path)? {
+        Some(fs::read_to_string(path)?)
     } else {
-        Ok(None)
-    }
+        None
+    })
 }
 
 fn replace_file(
@@ -547,65 +397,24 @@ fn replace_file(
     old: Option<&str>,
     new: Option<&str>,
 ) -> std::result::Result<(), CodexError> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
     if old == new {
         return Ok(());
     }
     let dir = path.parent().ok_or(CodexError::UnsafePath)?;
     if let Some(data) = new {
-        let (temp, mut file) = loop {
-            let name = dir.join(format!(
-                ".switcher-{}-{}.tmp",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            match OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&name)
-            {
-                Ok(f) => break (name, f),
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e.into()),
-            }
-        };
-        let commit = (|| -> std::result::Result<(), CodexError> {
-            file.write_all(data.as_bytes())?;
-            file.sync_all()?;
-            if read_regular(path)?.as_deref() != old {
-                return Err(CodexError::ConfigConflict);
-            }
-            fs::rename(&temp, path)?;
-            Ok(())
-        })();
-        if let Err(e) = commit {
-            let _ = fs::remove_file(temp);
-            return Err(e);
+        let staged = local_file::StagedFile::write(dir, data.as_bytes(), 0o600)?;
+        if read_regular(path)?.as_deref() != old {
+            return Err(CodexError::ConfigConflict);
         }
+        staged.replace(path)?;
     } else {
         if read_regular(path)?.as_deref() != old {
             return Err(CodexError::ConfigConflict);
         }
         fs::remove_file(path)?;
+        File::open(dir)?.sync_all()?;
     }
-    File::open(dir)?.sync_all()?;
     Ok(())
-}
-
-// --- Native Codex config.toml inspection, legacy removal, restore, hand-back ---
-
-const SELECT: &str = "model_provider = \"switcher\"\n";
-const HEADER: &str = "[model_providers.switcher]";
-const MARK: &str = "# switcher-codex-v1 ";
-const LEGACY_BACKUP: &str = ".switcher-legacy.json";
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AuthStore {
-    File,
-    Keyring,
-    Auto,
-    Unknown,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -614,7 +423,7 @@ pub(crate) enum HandBack {
     Eligible(AccountId),
     NoSelection,
     NoInstallation,
-    Ineligible(AuthStore),
+    Ineligible,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -633,9 +442,8 @@ pub(crate) fn hand_back(home: &Path, selected: Option<&AccountId>) -> Result<Han
         return Ok(HandBack::PreserveExisting);
     }
     let text = read_regular(&home.join("config.toml"))?.unwrap_or_default();
-    let store = Layout::parse(&text)?.store;
-    if store != AuthStore::File {
-        return Ok(HandBack::Ineligible(store));
+    if !Layout::parse(&text)?.file_store {
+        return Ok(HandBack::Ineligible);
     }
     Ok(selected
         .cloned()
@@ -653,6 +461,43 @@ pub(crate) fn inspect_config(home: &Path) -> Result<ConfigStatus> {
         Some(p) => ConfigStatus::AlternateProviderSelected(p.to_owned()),
         None => ConfigStatus::Clean,
     })
+}
+
+pub(crate) fn install_config(home: &Path) -> Result<()> {
+    let lock = File::open(home)?;
+    lock.lock()?;
+    let path = home.join("config.toml");
+    let old = read_regular(&path)?;
+    let mut text = old.clone().unwrap_or_default();
+    let layout = Layout::parse(&text)?;
+    if layout.block.is_some() {
+        let _ = layout.backup.ok_or(CodexError::ConfigConflict)?;
+        if layout
+            .selector
+            .clone()
+            .is_some_and(|r| &text[r] == "\"switcher\"")
+        {
+            return Ok(());
+        }
+        return Err(CodexError::ConfigConflict.into());
+    }
+    let previous_selector = if let Some(range) = layout.selector {
+        let token = text[range.clone()].to_owned();
+        text.replace_range(range, "\"switcher\"");
+        Some(token)
+    } else {
+        text.insert_str(0, SELECT);
+        None
+    };
+    let backup = ConfigBackup {
+        previous_selector,
+        created_file: old.is_none(),
+    };
+    text.push('\n');
+    text.push_str(&backup.marker());
+    text.push_str(&provider_block(8787));
+    Layout::parse(&text)?;
+    replace_file(&path, old.as_deref(), Some(&text)).map_err(Into::into)
 }
 
 pub(crate) fn restore_config(home: &Path) -> Result<()> {
@@ -681,11 +526,11 @@ impl ConfigBackup {
     }
 
     fn parse(line: &str) -> std::result::Result<Self, CodexError> {
-        let value: Value =
+        let v: Value =
             serde_json::from_str(&line[MARK.len()..]).map_err(|_| CodexError::ConfigConflict)?;
         let backup = Self {
-            previous_selector: value[0].as_str().map(String::from),
-            created_file: value[1].as_bool().ok_or(CodexError::ConfigConflict)?,
+            previous_selector: v[0].as_str().map(String::from),
+            created_file: v[1].as_bool().ok_or(CodexError::ConfigConflict)?,
         };
         if backup.marker() != line {
             return Err(CodexError::ConfigConflict);
@@ -699,20 +544,20 @@ impl ConfigBackup {
 
 struct Layout {
     selector: Option<Range<usize>>,
-    store: AuthStore,
+    file_store: bool,
     block: Option<Range<usize>>,
     backup: Option<ConfigBackup>,
 }
 
 fn toml_literal(s: &str) -> std::result::Result<&str, CodexError> {
-    let quote = s
+    let q = s
         .chars()
         .next()
         .filter(|c| matches!(c, '"' | '\''))
         .ok_or(CodexError::ConfigConflict)?;
     s[1..]
-        .strip_suffix(quote)
-        .filter(|v| !v.contains([quote, '\\', '\n', '\r']))
+        .strip_suffix(q)
+        .filter(|v| !v.contains([q, '\\', '\n', '\r']))
         .ok_or(CodexError::ConfigConflict)
 }
 
@@ -784,10 +629,10 @@ impl Layout {
     }
 
     fn parse(text: &str) -> std::result::Result<Self, CodexError> {
-        let conflict = CodexError::ConfigConflict;
+        let conflict = || CodexError::ConfigConflict;
         let mut layout = Self {
             selector: None,
-            store: AuthStore::File,
+            file_store: true,
             block: None,
             backup: None,
         };
@@ -799,7 +644,7 @@ impl Layout {
             let trimmed = line.trim();
             if line.starts_with(MARK) {
                 if marker.replace(start).is_some() {
-                    return Err(conflict);
+                    return Err(conflict());
                 }
                 layout.backup = Some(ConfigBackup::parse(line)?);
             }
@@ -814,25 +659,23 @@ impl Layout {
                 let header = trimmed.split('#').next().unwrap().trim();
                 if header == HEADER {
                     if layout.block.is_some() {
-                        return Err(conflict);
+                        return Err(conflict());
                     }
                     table = Some(start);
                 } else if header.contains("model_providers")
                     && (header.contains("switcher") || header.contains('\\'))
                 {
-                    return Err(conflict);
+                    return Err(conflict());
                 }
                 continue;
             }
             if !root {
                 continue;
             }
-            let Some((key, value)) = line.split_once('=') else {
-                return Err(conflict);
-            };
+            let (key, value) = line.split_once('=').ok_or_else(conflict)?;
             let key = key.trim();
             if key.contains('\\') || key.starts_with("model_providers") {
-                return Err(conflict);
+                return Err(conflict());
             }
             let key = key.trim_matches(['"', '\'']);
             if !matches!(key, "model_provider" | "cli_auth_credentials_store") {
@@ -843,19 +686,14 @@ impl Layout {
             if key == "model_provider" {
                 let at = offset - value.trim_start().len();
                 if layout.selector.replace(at..at + token.len()).is_some() {
-                    return Err(conflict);
+                    return Err(conflict());
                 }
             } else {
                 if store_seen {
-                    return Err(conflict);
+                    return Err(conflict());
                 }
                 store_seen = true;
-                layout.store = match name {
-                    "file" => AuthStore::File,
-                    "keyring" => AuthStore::Keyring,
-                    "auto" => AuthStore::Auto,
-                    _ => AuthStore::Unknown,
-                };
+                layout.file_store = name == "file";
             }
         }
         if let Some(at) = table {
@@ -868,19 +706,17 @@ impl Layout {
                 .and_then(|(_, s)| s.split_once('/'))
                 .and_then(|(p, _)| p.parse::<u16>().ok())
                 .filter(|p| *p > 0)
-                .ok_or(CodexError::ConfigConflict)?;
+                .ok_or_else(conflict)?;
             let mut expected = provider_block(port);
             if block.starts_with(&format!("{HEADER}\r\n")) {
                 expected = expected.replace('\n', "\r\n");
             }
-            let tail = block
-                .strip_prefix(&expected)
-                .ok_or(CodexError::ConfigConflict)?;
+            let tail = block.strip_prefix(&expected).ok_or_else(conflict)?;
             if tail
                 .lines()
                 .any(|s| !s.trim().is_empty() && !s.trim_start().starts_with('#'))
             {
-                return Err(conflict);
+                return Err(conflict());
             }
             range.end = range.start + expected.len();
             if let Some(at) = marker {
@@ -890,7 +726,7 @@ impl Layout {
                     || !text[..at].ends_with('\n')
                     || text[at..range.start] != layout.backup.as_ref().unwrap().marker()
                 {
-                    return Err(conflict);
+                    return Err(conflict());
                 }
                 range.start = if !text[..at - 1].ends_with('\n')
                     && range.end < text.len()
@@ -902,7 +738,7 @@ impl Layout {
                 };
             }
         } else if marker.is_some() || layout.selected(text) == Some("switcher") {
-            return Err(conflict);
+            return Err(conflict());
         }
         Ok(layout)
     }
@@ -912,7 +748,8 @@ fn remove_config(home: &Path, legacy: bool) -> std::result::Result<(), CodexErro
     if !home.try_exists()? {
         return Ok(());
     }
-    let _guard = lock_dir(home)?;
+    let lock = File::open(home)?;
+    lock.lock()?;
     let path = home.join("config.toml");
     let Some(old) = read_regular(&path)? else {
         return Ok(());
@@ -931,22 +768,22 @@ fn remove_config(home: &Path, legacy: bool) -> std::result::Result<(), CodexErro
     text.replace_range(range, "");
     if layout.selected(&old) == Some("switcher") {
         let selector = layout.selector.unwrap();
-        if let Some(previous) = layout
+        if let Some(prev) = layout
             .backup
             .as_ref()
             .and_then(|b| b.previous_selector.as_ref())
         {
-            text.replace_range(selector, previous);
+            text.replace_range(selector, prev);
         } else {
             let start = text[..selector.start].rfind('\n').map_or(0, |i| i + 1);
-            let selection_line = if text[start..].starts_with(SELECT) {
+            let sel = if text[start..].starts_with(SELECT) {
                 SELECT
             } else if legacy && text[start..].starts_with("model_provider = \"switcher\"\r\n") {
                 "model_provider = \"switcher\"\r\n"
             } else {
                 return Err(CodexError::ConfigConflict);
             };
-            text.replace_range(start..start + selection_line.len(), "");
+            text.replace_range(start..start + sel.len(), "");
         }
     }
     Layout::parse(&text)?;
@@ -961,4 +798,34 @@ fn remove_config(home: &Path, legacy: bool) -> std::result::Result<(), CodexErro
     }
     let delete = text.is_empty() && layout.backup.is_some_and(|b| b.created_file);
     replace_file(&path, Some(&old), (!delete).then_some(text.as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multiline_toml_preserves_keyring_and_rejects_modified_provider() {
+        let dir = std::env::temp_dir().join(format!(
+            "switcher-codex-reg-{}",
+            local_file::random_hex::<8>().unwrap()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let cfg = "note = \"\"\"\n[model_providers.switcher]\n\"\"\"\ncli_auth_credentials_store = \"keyring\"\n";
+        fs::write(dir.join("config.toml"), cfg).unwrap();
+        assert_eq!(inspect_config(&dir).unwrap(), ConfigStatus::Clean);
+        assert_eq!(
+            hand_back(&dir, Some(&AccountId::new("a").unwrap())).unwrap(),
+            HandBack::Ineligible
+        );
+        // Modified provider block must error instead of deleting user config.
+        let modified = "[model_providers.switcher]\nname = \"Custom\"\n";
+        fs::write(dir.join("config.toml"), modified).unwrap();
+        assert!(restore_config(&dir).is_err());
+        assert_eq!(
+            fs::read_to_string(dir.join("config.toml")).unwrap(),
+            modified
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

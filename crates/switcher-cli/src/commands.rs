@@ -10,47 +10,38 @@ const COMMANDS: &[(&str, &str)] = &[
     ("licenses", "List component licenses"),
     ("help", "Show usage and commands"),
     ("status", "Inspect local state and active accounts"),
-    (
-        "accounts [--provider P]",
-        "List accounts and their policies",
-    ),
+    ("accounts [--provider P]", "List accounts and policies"),
     ("use ACCOUNT", "Select an account manually"),
     (
         "add-key PROVIDER [--key K]",
-        "Store an OpenCode Go key (prefer stdin). Other providers are simulated",
+        "Store OpenCode Go key (prefer stdin)",
     ),
     (
         "login PROVIDER [--harness] [--wait]",
-        "Start local enrollment or run the official harness",
+        "Start login or official harness",
     ),
     (
         "login finish|cancel|status STATE",
-        "Complete, cancel or poll a local login",
+        "Finish, cancel or poll a login",
     ),
     (
-        "login import PROVIDER [--native|--profile DIR [--native-id ID]]",
-        "Bind an existing harness profile or import a simulated account",
+        "login import PROVIDER [--native|--profile DIR]",
+        "Bind or import profile",
     ),
     ("remove ACCOUNT --yes", "Remove a local account"),
     (
         "limit ACCOUNT [1..95|off]",
-        "Inspect or change the reserve percentage",
+        "Inspect or set reserve percent",
     ),
-    (
-        "ends ACCOUNT [YYYY-MM-DD|off]",
-        "Inspect or change the subscription end date",
-    ),
-    (
-        "inactive ACCOUNT [on|off]",
-        "Inspect or change account inactivity",
-    ),
+    ("ends ACCOUNT [YYYY-MM-DD|off]", "Inspect or set end date"),
+    ("inactive ACCOUNT [on|off]", "Inspect or toggle inactivity"),
     (
         "auto-reset ACCOUNT [on|off|global]",
-        "Set the weekly reset override",
+        "Set weekly reset override",
     ),
     (
         "fable-reset ACCOUNT [fable|weekly|both|off]",
-        "Choose automatic reset windows",
+        "Set automatic reset windows",
     ),
     (
         "settings [set KEY=BOOL ...]",
@@ -58,24 +49,21 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "providers [hide P|show P|order P...]",
-        "List, hide, show or reorder providers",
+        "Hide, show or reorder providers",
     ),
     (
         "skill [install|remove] [--dir DIR]",
-        "Inspect or manage the bundled agent skill",
+        "Manage the bundled agent skill",
     ),
     ("quit --yes", "Stop the local service"),
-    (
-        "install [--files-only]",
-        "Install Switcher and the shim links",
-    ),
+    ("install [--files-only]", "Install Switcher and shim links"),
     (
         "uninstall --yes [--files-only]",
         "Remove owned installation files",
     ),
     (
         "antigravity-statusline [--other-models]",
-        "Format official agy status input",
+        "Format official agy status",
     ),
     ("tray", "Open the compact panel"),
     ("refresh [ACCOUNT]", "Refresh account usage"),
@@ -107,7 +95,7 @@ const COMMANDS: &[(&str, &str)] = &[
         "Switch to local work while away",
     ),
     (
-        "phone [on|off|request|approve ID|deny ID|revoke ID --yes]",
+        "phone [on|off|request|approve|deny|revoke ID --yes]",
         "Manage phone access",
     ),
     (
@@ -115,16 +103,13 @@ const COMMANDS: &[(&str, &str)] = &[
         "Configure Desktop routing",
     ),
     (
-        "setup [codex [--undo|--test|--reselect|--remove-legacy]]",
-        "Configure managed CLI launches",
+        "setup [codex [--undo|--remove-legacy|--test|--reselect]]",
+        "Configure managed launches",
     ),
+    ("hand-back [on --yes|off]", "Restore native CLI management"),
     (
-        "hand-back [on --yes|off]",
-        "Restore native CLI account management",
-    ),
-    (
-        "antigravity [local on|off|sync|dismiss|mode local|multi --yes]",
-        "Manage local and multi-account modes",
+        "antigravity [local on|off|sync|mode MODE [--yes]]",
+        "Manage local/multi modes",
     ),
     (
         "awake [on [DURATION]|off] [--battery N]",
@@ -220,46 +205,17 @@ fn patch(cmd: &str, value: &str) -> Result<Value> {
 pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value> {
     let cmd = if cmd == "use-reset" { "reset" } else { cmd };
     for &arg in args {
-        let allowed = matches!(
-            (cmd, arg),
-            (
-                "remove"
-                    | "reset"
-                    | "quit"
-                    | "share"
-                    | "connect"
-                    | "disconnect"
-                    | "update-host"
-                    | "away"
-                    | "phone"
-                    | "desktop"
-                    | "hand-back"
-                    | "antigravity"
-                    | "update",
-                "--yes"
-            ) | (
-                "setup",
-                "--install" | "--undo" | "--test" | "--restore" | "--reselect" | "--remove-legacy"
-            ) | ("connect", "--code")
-                | ("awake", "--battery" | "--display-sleep" | "--lid")
-                | ("reset", "--kind")
-                | ("load", "--apps")
-                | ("insights", "--range" | "--full")
-                | ("forecast", "--days" | "--burn" | "--full")
-                | (
-                    "login",
-                    "--profile" | "--native-id" | "--native" | "--harness"
-                )
-                | ("accounts", "--provider")
-                | ("add-key", "--key")
-                | ("skill", "--dir")
-        );
-        if arg.starts_with('-') && (!allowed || args.iter().filter(|&&s| s == arg).count() != 1) {
+        if arg.starts_with('-') && args.iter().filter(|&&s| s == arg).count() != 1 {
             return Err(usage("invalid flag"));
         }
     }
     if matches!(cmd, "remove" | "reset" | "quit") && !args.contains(&"--yes") {
         return Err(usage("confirmation required with --yes"));
+    }
+    fn plain(s: &str) -> Result<&str> {
+        (!s.starts_with('-'))
+            .then_some(s)
+            .ok_or_else(|| usage("invalid flag"))
     }
     let call = |method: &str, path: &str, body: Value| -> Result<Value> {
         let db =
@@ -285,7 +241,8 @@ pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value
         }
         ("add-key", [p] | [p, "--key", _]) => {
             let p = provider(p)?;
-            let input = key(args.get(2).copied())?;
+            let val = args.get(2).copied().map(plain).transpose()?;
+            let input = key(val)?;
             call("POST", "accounts", json!({"provider":p,"key":input}))
         }
         ("login", [p, "--harness"]) => {
@@ -298,30 +255,38 @@ pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value
         ("login", [p]) => call("POST", "login", json!({"provider":provider(p)?})),
         ("login", ["import", p]) => call("POST", "login/import", json!({"provider":provider(p)?})),
         ("login", ["import", p, "--profile", dir, tail @ ..]) => {
-            let mut data = json!({"provider":provider(p)?,"profile":std::path::absolute(dir).map_err(failure)?});
+            let mut data = json!({"provider":provider(p)?,"profile":std::path::absolute(plain(dir)?).map_err(failure)?});
             match tail {
                 [] => (),
-                ["--native-id", id] => data["native_id"] = json!(id),
+                ["--native-id", id] => data["native_id"] = json!(plain(id)?),
                 _ => return Err(usage("expected --native-id ID")),
             }
             post("login/import", data)
         }
-        ("login", ["status", state]) => get(&format!("login/{}", component(state))),
-        ("login", [action @ ("finish" | "cancel"), state]) => {
-            call("POST", "login", json!({"action":action,"state":state}))
+        ("login", ["status", state]) => get(&format!("login/{}", component(plain(state)?))),
+        ("login", [action @ ("finish" | "cancel"), state]) => call(
+            "POST",
+            "login",
+            json!({"action":action,"state":plain(state)?}),
+        ),
+        ("use", [id]) => call(
+            "POST",
+            &format!("{}/activate", account(plain(id)?)),
+            json!({}),
+        ),
+        ("remove", [id, "--yes"] | ["--yes", id]) => {
+            call("DELETE", &account(plain(id)?), json!({}))
         }
-        ("use", [id]) => call("POST", &format!("{}/activate", account(id)), json!({})),
-        ("remove", [id, "--yes"] | ["--yes", id]) if *id != "--yes" => {
-            call("DELETE", &account(id), json!({}))
+        ("limit" | "ends" | "inactive" | "auto-reset" | "fable-reset", [id]) => {
+            get(&account(plain(id)?))
         }
-        ("limit" | "ends" | "inactive" | "auto-reset" | "fable-reset", [id]) => get(&account(id)),
         ("inactive", [id, value]) => call(
             "POST",
-            &format!("{}/inactive", account(id)),
+            &format!("{}/inactive", account(plain(id)?)),
             json!({"inactive":toggle(value)?}),
         ),
         ("limit" | "ends" | "auto-reset" | "fable-reset", [id, value]) => {
-            call("PATCH", &account(id), patch(cmd, value)?)
+            call("PATCH", &account(plain(id)?), patch(cmd, value)?)
         }
         ("settings", []) => get("settings"),
         ("settings", ["set", pairs @ ..]) if !pairs.is_empty() => {
@@ -351,9 +316,11 @@ pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value
         }
         ("skill", _) => {
             let (action, dir) = match args {
-                [action, "--dir", dir] | ["--dir", dir, action] => (Some(*action), Some(*dir)),
-                ["--dir", dir] => (None, Some(*dir)),
-                [action] => (Some(*action), None),
+                [action, "--dir", dir] | ["--dir", dir, action] => {
+                    (Some(plain(action)?), Some(plain(dir)?))
+                }
+                ["--dir", dir] => (None, Some(plain(dir)?)),
+                [action] => (Some(plain(action)?), None),
                 [] => (None, None),
                 _ => return Err(usage("invalid skill arguments")),
             };
@@ -377,7 +344,7 @@ pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value
             }
         }
         ("refresh", []) => post("usage/refresh", json!({})),
-        ("refresh", [id]) => post(&format!("{}/refresh", account(id)), json!({})),
+        ("refresh", [id]) => post(&format!("{}/refresh", account(plain(id)?)), json!({})),
         ("reset", _) => {
             let args = args
                 .iter()
@@ -385,8 +352,8 @@ pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value
                 .filter(|a| *a != "--yes")
                 .collect::<Vec<_>>();
             let (selector, kind) = match args.as_slice() {
-                [id] => (*id, "weekly"),
-                [id, "--kind", kind] => (*id, *kind),
+                [id] => (plain(id)?, "weekly"),
+                [id, "--kind", kind] => (plain(id)?, plain(kind)?),
                 _ => return Err(usage("expected reset ACCOUNT [--kind KIND] --yes")),
             };
             let target = if let Ok(provider) = selector.parse::<Provider>() {
@@ -428,9 +395,11 @@ pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value
                     ("forecast", "--burn") => "burn",
                     _ => return Err(usage("invalid report option")),
                 };
-                let value = options
-                    .next()
-                    .ok_or_else(|| usage("missing report option value"))?;
+                let value = plain(
+                    options
+                        .next()
+                        .ok_or_else(|| usage("missing report option value"))?,
+                )?;
                 query.push(format!("{name}={}", component(value)))
             }
             let route = if cmd == "forecast" {
@@ -452,7 +421,7 @@ pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value
             };
             call(
                 "DELETE",
-                &format!("{base}/devices/{}", component(id)),
+                &format!("{base}/devices/{}", component(plain(id)?)),
                 json!({}),
             )
         }
@@ -465,7 +434,7 @@ pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value
                 .collect::<Vec<_>>();
             match rest.as_slice() {
                 [] => (),
-                ["--code", code] => data["code"] = json!(code),
+                ["--code", code] => data["code"] = json!(plain(code)?),
                 _ => return Err(usage("expected connect HOST [--code CODE] [--yes]")),
             }
             post("remote/connect", data)
@@ -481,7 +450,7 @@ pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value
         ("phone", ["request"]) => post("phone/access", json!({"request":true})),
         ("phone", [value]) => set("phone/access", value),
         ("phone", [action @ ("approve" | "deny"), id]) => {
-            post(&format!("phone/{action}"), json!({"id":id}))
+            post(&format!("phone/{action}"), json!({"id":plain(id)?}))
         }
         ("desktop", []) => get("desktop-relay"),
         ("desktop", ["connect"]) => post("desktop-relay/configure", json!({"confirmed":true})),
@@ -509,7 +478,8 @@ pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value
         ),
         ("antigravity", [] | ["local"]) => get("antigravity/local"),
         ("antigravity", ["mode", mode] | ["mode", mode, "--yes"]) => {
-            let mode = if *mode == "oauth" { "multi" } else { mode };
+            let mode = plain(mode)?;
+            let mode = if mode == "oauth" { "multi" } else { mode };
             post(
                 "antigravity/local/mode",
                 json!({"mode":mode,"confirmed":args.contains(&"--yes")}),

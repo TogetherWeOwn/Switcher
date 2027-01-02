@@ -2,54 +2,36 @@
 use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 const SHARING: &str = "remote.sharing_v1";
 const PHONE: &str = "remote.phone_v1";
 const FALLBACK_DELAY: Duration = Duration::from_secs(30);
 const PEER_TIMEOUT: Duration = Duration::from_secs(2);
-const PEER_MAX_RESPONSE: usize = 4 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AccessError {
-    Disabled,
-    InvalidCode,
-    InvalidSnapshot,
-    UnknownDevice,
-    Pending,
-    Denied,
-    Revoked,
-    Forbidden,
-    Stale,
+fn denied(reason: &str) -> Error {
+    Error::new(403, format!("access denied: {reason}"))
 }
-
-impl From<AccessError> for Error {
-    fn from(e: AccessError) -> Self {
-        if e == AccessError::InvalidSnapshot {
-            return Self::new(500, "invalid remote registry");
-        }
-        Self::new(403, format!("access denied: {e:?}"))
-    }
+fn bad_snap() -> Error {
+    Error::new(500, "invalid remote registry")
 }
-
+fn no_host() -> Error {
+    Error::new(409, "no paired host")
+}
 fn sha256(s: &str) -> [u8; 32] {
     Sha256::digest(s).into()
 }
-
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
-
-fn parse_digest(value: &str) -> std::result::Result<[u8; 32], AccessError> {
+fn parse_digest(value: &str) -> Result<[u8; 32]> {
     if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(AccessError::InvalidSnapshot);
+        return Err(bad_snap());
     }
     let mut digest = [0; 32];
     for (i, byte) in digest.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&value[2 * i..2 * i + 2], 16)
-            .map_err(|_| AccessError::InvalidSnapshot)?;
+        *byte = u8::from_str_radix(&value[2 * i..2 * i + 2], 16).map_err(|_| bad_snap())?;
     }
     Ok(digest)
 }
@@ -66,10 +48,6 @@ fn requested_network(body: &Value) -> Result<Network> {
         Some(Value::Bool(true)) => Ok(Network::Tailnet),
         _ => Err("expected a boolean".into()),
     }
-}
-
-fn no_host() -> Error {
-    Error::new(409, "no paired host")
 }
 
 struct Pairing {
@@ -100,39 +78,28 @@ impl SharingManager {
             .map(|(digest, d)| {
                 (
                     d.id.as_str(),
-                    json!({
-                        "token_sha256_hex": hex(digest),
-                        "id": d.id,
-                        "name": d.name,
-                        "revoked": d.revoked,
-                    }),
+                    json!({"token_sha256_hex": hex(digest), "id": d.id, "name": d.name, "revoked": d.revoked}),
                 )
             })
             .collect();
         devices.sort_unstable_by_key(|(id, _)| *id);
-        json!({
-            "enabled": self.enabled,
-            "tailnet": self.tailnet,
-            "devices": devices.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
-        })
+        json!({"enabled": self.enabled, "tailnet": self.tailnet, "devices": devices.into_iter().map(|(_, v)| v).collect::<Vec<_>>()})
     }
 
-    fn from_json(value: &Value) -> std::result::Result<Self, AccessError> {
-        let invalid = AccessError::InvalidSnapshot;
-        let enabled = value["enabled"].as_bool().ok_or(invalid)?;
-        let tailnet = value["tailnet"].as_bool().ok_or(invalid)?;
+    fn from_json(value: &Value) -> Result<Self> {
+        let enabled = value["enabled"].as_bool().ok_or_else(bad_snap)?;
+        let tailnet = value["tailnet"].as_bool().ok_or_else(bad_snap)?;
         if tailnet && !enabled {
-            return Err(invalid);
+            return Err(bad_snap());
         }
-        let mut devices = HashMap::new();
-        let mut ids = HashSet::new();
-        for d in value["devices"].as_array().ok_or(invalid)? {
-            let digest = parse_digest(d["token_sha256_hex"].as_str().ok_or(invalid)?)?;
-            let id = d["id"].as_str().ok_or(invalid)?;
-            let name = d["name"].as_str().ok_or(invalid)?;
-            let revoked = d["revoked"].as_bool().ok_or(invalid)?;
+        let (mut devices, mut ids) = (HashMap::new(), HashSet::new());
+        for d in value["devices"].as_array().ok_or_else(bad_snap)? {
+            let digest = parse_digest(d["token_sha256_hex"].as_str().ok_or_else(bad_snap)?)?;
+            let id = d["id"].as_str().ok_or_else(bad_snap)?;
+            let name = d["name"].as_str().ok_or_else(bad_snap)?;
+            let revoked = d["revoked"].as_bool().ok_or_else(bad_snap)?;
             if id.is_empty() || !ids.insert(id.to_owned()) || devices.contains_key(&digest) {
-                return Err(invalid);
+                return Err(bad_snap());
             }
             devices.insert(
                 digest,
@@ -151,29 +118,13 @@ impl SharingManager {
         })
     }
 
-    fn set_enabled(&mut self, enabled: bool) {
-        self.enabled = enabled;
-        if !enabled {
-            self.pairing = None;
-            self.tailnet = false;
-        }
-    }
-
-    fn set_tailnet(&mut self, enabled: bool) -> Result<()> {
-        if !self.enabled {
-            return Err(AccessError::Disabled.into());
-        }
-        self.tailnet = enabled;
-        Ok(())
-    }
-
     fn discoverable(&self, network: Network) -> bool {
         self.enabled && (network == Network::Local || self.tailnet)
     }
 
     fn issue_code(&mut self, now: Duration) -> Result<String> {
         if !self.enabled {
-            return Err(AccessError::Disabled.into());
+            return Err(denied("Disabled"));
         }
         let code = local_file::random_hex::<6>()?;
         self.pairing = Some(Pairing {
@@ -186,16 +137,16 @@ impl SharingManager {
 
     fn pair(&mut self, network: Network, code: &str, name: &str, now: Duration) -> Result<String> {
         if !self.discoverable(network) {
-            return Err(AccessError::Disabled.into());
+            return Err(denied("Disabled"));
         }
         let invite = self
             .pairing
             .as_mut()
             .filter(|p| p.expires > now && p.remaining > 0)
-            .ok_or(AccessError::InvalidCode)?;
+            .ok_or_else(|| denied("InvalidCode"))?;
         invite.remaining -= 1;
         if invite.digest != sha256(code) {
-            return Err(AccessError::InvalidCode.into());
+            return Err(denied("InvalidCode"));
         }
         let token = local_file::random_hex::<32>()?;
         let id = local_file::random_hex::<16>()?;
@@ -211,25 +162,16 @@ impl SharingManager {
         Ok(token)
     }
 
-    fn revoke(&mut self, id: &str) -> Result<()> {
-        self.devices
-            .values_mut()
-            .find(|d| d.id == id)
-            .ok_or(AccessError::UnknownDevice)?
-            .revoked = true;
-        Ok(())
-    }
-
-    fn authorize(&self, network: Network, token: &str) -> std::result::Result<(), AccessError> {
+    fn authorize(&self, network: Network, token: &str) -> Result<()> {
         if !self.discoverable(network) {
-            return Err(AccessError::Disabled);
+            return Err(denied("Disabled"));
         }
         let device = self
             .devices
             .get(&sha256(token))
-            .ok_or(AccessError::UnknownDevice)?;
+            .ok_or_else(|| denied("UnknownDevice"))?;
         if device.revoked {
-            return Err(AccessError::Revoked);
+            return Err(denied("Revoked"));
         }
         Ok(())
     }
@@ -254,15 +196,10 @@ impl SessionState {
     }
 }
 
-struct PhoneSession {
-    id: String,
-    state: SessionState,
-}
-
 #[derive(Default)]
 struct PhoneHandler {
     enabled: bool,
-    sessions: HashMap<[u8; 32], PhoneSession>,
+    sessions: HashMap<[u8; 32], (String, SessionState)>,
 }
 
 impl PhoneHandler {
@@ -270,120 +207,89 @@ impl PhoneHandler {
         let mut sessions: Vec<_> = self
             .sessions
             .iter()
-            .map(|(digest, s)| {
+            .map(|(digest, (id, st))| {
                 (
-                    s.id.as_str(),
-                    json!({
-                        "token_sha256_hex": hex(digest),
-                        "id": s.id,
-                        "state": s.state.as_str(),
-                    }),
+                    id.as_str(),
+                    json!({"token_sha256_hex": hex(digest), "id": id, "state": st.as_str()}),
                 )
             })
             .collect();
         sessions.sort_unstable_by_key(|(id, _)| *id);
-        json!({
-            "enabled": self.enabled,
-            "sessions": sessions.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
-        })
+        json!({"enabled": self.enabled, "sessions": sessions.into_iter().map(|(_, v)| v).collect::<Vec<_>>()})
     }
 
-    fn from_json(value: &Value) -> std::result::Result<Self, AccessError> {
-        let invalid = AccessError::InvalidSnapshot;
-        let enabled = value["enabled"].as_bool().ok_or(invalid)?;
-        let mut sessions = HashMap::new();
-        let mut ids = HashSet::new();
-        for s in value["sessions"].as_array().ok_or(invalid)? {
-            let digest = parse_digest(s["token_sha256_hex"].as_str().ok_or(invalid)?)?;
-            let id = s["id"].as_str().ok_or(invalid)?;
+    fn from_json(value: &Value) -> Result<Self> {
+        let enabled = value["enabled"].as_bool().ok_or_else(bad_snap)?;
+        let (mut sessions, mut ids) = (HashMap::new(), HashSet::new());
+        for s in value["sessions"].as_array().ok_or_else(bad_snap)? {
+            let digest = parse_digest(s["token_sha256_hex"].as_str().ok_or_else(bad_snap)?)?;
+            let id = s["id"].as_str().ok_or_else(bad_snap)?;
             let state = match s["state"].as_str() {
                 Some("pending") => SessionState::Pending,
                 Some("approved") => SessionState::Approved,
                 Some("denied") => SessionState::Denied,
                 Some("revoked") => SessionState::Revoked,
-                _ => return Err(invalid),
+                _ => return Err(bad_snap()),
             };
             if id.is_empty()
                 || !ids.insert(id.to_owned())
                 || sessions.contains_key(&digest)
                 || (!enabled && state != SessionState::Revoked)
             {
-                return Err(invalid);
+                return Err(bad_snap());
             }
-            sessions.insert(
-                digest,
-                PhoneSession {
-                    id: id.into(),
-                    state,
-                },
-            );
+            sessions.insert(digest, (id.into(), state));
         }
         Ok(Self { enabled, sessions })
     }
 
-    fn set_enabled(&mut self, enabled: bool) {
-        self.enabled = enabled;
-        if !enabled {
-            for s in self.sessions.values_mut() {
-                s.state = SessionState::Revoked;
-            }
-        }
-    }
-
     fn request_access(&mut self) -> Result<(String, String)> {
         if !self.enabled {
-            return Err(AccessError::Disabled.into());
+            return Err(denied("Disabled"));
         }
-        let token = local_file::random_hex::<32>()?;
-        let id = local_file::random_hex::<16>()?;
-        self.sessions.insert(
-            sha256(&token),
-            PhoneSession {
-                id: id.clone(),
-                state: SessionState::Pending,
-            },
+        let (token, id) = (
+            local_file::random_hex::<32>()?,
+            local_file::random_hex::<16>()?,
         );
+        self.sessions
+            .insert(sha256(&token), (id.clone(), SessionState::Pending));
         Ok((id, token))
     }
 
     fn decide(&mut self, id: &str, decision: SessionState) -> Result<()> {
-        let session = self
+        let (_, state) = self
             .sessions
             .values_mut()
-            .find(|s| s.id == id)
-            .ok_or(AccessError::UnknownDevice)?;
-        match (session.state, decision) {
+            .find(|(sid, _)| sid == id)
+            .ok_or_else(|| denied("UnknownDevice"))?;
+        match (*state, decision) {
             (SessionState::Pending, SessionState::Approved | SessionState::Denied)
-            | (_, SessionState::Revoked) => session.state = decision,
-            _ => return Err(AccessError::Forbidden.into()),
+            | (_, SessionState::Revoked) => *state = decision,
+            _ => return Err(denied("Forbidden")),
         }
         Ok(())
     }
 
-    fn check(&self, token: &str) -> std::result::Result<(), AccessError> {
+    fn check(&self, token: &str) -> Result<()> {
         if !self.enabled {
-            return Err(AccessError::Disabled);
+            return Err(denied("Disabled"));
         }
         match self
             .sessions
             .get(&sha256(token))
-            .ok_or(AccessError::UnknownDevice)?
-            .state
+            .ok_or_else(|| denied("UnknownDevice"))?
+            .1
         {
-            SessionState::Pending => Err(AccessError::Pending),
+            SessionState::Pending => Err(denied("Pending")),
             SessionState::Approved => Ok(()),
-            SessionState::Denied => Err(AccessError::Denied),
-            SessionState::Revoked => Err(AccessError::Revoked),
+            SessionState::Denied => Err(denied("Denied")),
+            SessionState::Revoked => Err(denied("Revoked")),
         }
     }
 }
 
-/// Validates the closed 13-route phone allowlist and returns the targeted
-/// AccountId (if any) plus whether this is `GET /api/state`.
-fn parse_phone_route(
-    method: &str,
-    path: &str,
-) -> std::result::Result<(bool, Option<AccountId>), AccessError> {
+/// Validates the closed 13-route phone allowlist and returns (is_state, targeted_account).
+fn parse_phone_route(method: &str, path: &str) -> Result<(bool, Option<AccountId>)> {
     match (method, path) {
         ("GET", "/api/state") => Ok((true, None)),
         (
@@ -398,23 +304,25 @@ fn parse_phone_route(
         _ => {
             let parts: Vec<_> = path
                 .strip_prefix("/api/accounts/")
-                .ok_or(AccessError::Forbidden)?
+                .ok_or_else(|| denied("Forbidden"))?
                 .split('/')
                 .collect();
             let raw = match (method, parts.as_slice()) {
                 ("PATCH", [id])
                 | ("POST", [id, "activate" | "refresh" | "use-reset" | "inactive"]) => *id,
-                _ => return Err(AccessError::Forbidden),
+                _ => return Err(denied("Forbidden")),
             };
             if matches!(raw, "." | "..")
                 || !raw
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-_.~".contains(&b))
             {
-                return Err(AccessError::Forbidden);
+                return Err(denied("Forbidden"));
             }
-            let id = AccountId::new(raw).map_err(|_| AccessError::Forbidden)?;
-            Ok((false, Some(id)))
+            Ok((
+                false,
+                Some(AccountId::new(raw).map_err(|_| denied("Forbidden"))?),
+            ))
         }
     }
 }
@@ -433,13 +341,6 @@ struct ClientState {
 }
 
 impl ClientState {
-    fn connected() -> Self {
-        Self {
-            mode: Mode::Host,
-            last_check: None,
-        }
-    }
-
     fn health(&mut self, now: Duration, healthy: bool) {
         if self.last_check.is_some_and(|last| last >= now) {
             return;
@@ -493,10 +394,9 @@ fn resolve_peer(address: &str, network: Network) -> Result<SocketAddr> {
         return Ok(SocketAddr::from(([127, 0, 0, 1], port)));
     }
     if let Ok(addr) = address.parse::<SocketAddr>() {
-        if addr.ip().is_loopback() || (network == Network::Tailnet && tailnet_ip(addr.ip())) {
-            return Ok(addr);
-        }
-        return Err(bad());
+        return (addr.ip().is_loopback() || (network == Network::Tailnet && tailnet_ip(addr.ip())))
+            .then_some(addr)
+            .ok_or_else(bad);
     }
     if network != Network::Tailnet
         || host.is_empty()
@@ -511,11 +411,12 @@ fn resolve_peer(address: &str, network: Network) -> Result<SocketAddr> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
         .spawn(move || {
-            let addr = (host.as_str(), port)
-                .to_socket_addrs()
-                .ok()
-                .and_then(|mut ips| ips.find(|a| tailnet_ip(a.ip())));
-            let _ = tx.send(addr);
+            let _ = tx.send(
+                (host.as_str(), port)
+                    .to_socket_addrs()
+                    .ok()
+                    .and_then(|mut ips| ips.find(|a| tailnet_ip(a.ip()))),
+            );
         })
         .map_err(|_| Error::new(503, "peer unavailable"))?;
     rx.recv_timeout(PEER_TIMEOUT)
@@ -527,15 +428,26 @@ impl PeerClient {
     fn pair(address: &str, network: Network, code: &str, name: &str) -> Result<Self> {
         let address = resolve_peer(address, network)?;
         if code.len() != 12 || !code.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(AccessError::InvalidCode.into());
+            return Err(denied("InvalidCode"));
         }
-        let body = json!({"code":code, "name":name, "tailnet":network == Network::Tailnet});
-        let send = |prefix| peer_http(address, prefix, code, "/api/remote/host/pair", Some(&body));
+        let payload =
+            json!({"code":code, "name":name, "tailnet":network == Network::Tailnet}).to_string();
+        let send = |prefix| {
+            http::send_json(
+                address,
+                "POST",
+                &format!("{prefix}/api/remote/host/pair"),
+                code,
+                &payload,
+                true,
+            )
+        };
         let (prefix, reply) = match send("") {
             Err(e) if e.status == 401 => {
-                let prefix = match network {
-                    Network::Local => "/phone/api/peer/local",
-                    Network::Tailnet => "/phone/api/peer/tailnet",
+                let prefix = if network == Network::Local {
+                    "/phone/api/peer/local"
+                } else {
+                    "/phone/api/peer/tailnet"
                 };
                 (prefix, send(prefix)?)
             }
@@ -553,97 +465,19 @@ impl PeerClient {
     }
 
     fn send(&self, path: &str, body: Option<&Value>) -> Result<Value> {
-        peer_http(self.address, self.prefix, &self.token, path, body)
+        let (method, payload) = match body {
+            Some(v) => ("POST", v.to_string()),
+            None => ("GET", String::new()),
+        };
+        http::send_json(
+            self.address,
+            method,
+            &format!("{}{path}", self.prefix),
+            &self.token,
+            &payload,
+            true,
+        )
     }
-}
-
-fn peer_http(
-    address: SocketAddr,
-    prefix: &str,
-    bearer: &str,
-    path: &str,
-    body: Option<&Value>,
-) -> Result<Value> {
-    let unavailable = || Error::new(503, "peer unavailable");
-    let invalid = || Error::new(502, "invalid peer response");
-    let mut socket =
-        TcpStream::connect_timeout(&address, PEER_TIMEOUT).map_err(|_| unavailable())?;
-    socket
-        .set_write_timeout(Some(PEER_TIMEOUT))
-        .map_err(|_| unavailable())?;
-    let method = if body.is_some() { "POST" } else { "GET" };
-    let payload = body.map(Value::to_string).unwrap_or_default();
-    write!(
-        socket,
-        "{method} {prefix}{path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\n\
-         Authorization: Bearer {bearer}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{payload}",
-        payload.len()
-    )
-    .map_err(|_| unavailable())?;
-    let deadline = Instant::now() + PEER_TIMEOUT;
-    let mut response = Vec::new();
-    let mut buf = [0; 8192];
-    loop {
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .ok_or_else(unavailable)?;
-        socket
-            .set_read_timeout(Some(remaining))
-            .map_err(|_| unavailable())?;
-        let n = socket.read(&mut buf).map_err(|_| unavailable())?;
-        if n == 0 {
-            break;
-        }
-        if response.len() + n > PEER_MAX_RESPONSE {
-            return Err(invalid());
-        }
-        response.extend_from_slice(&buf[..n]);
-    }
-    let end = response
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(invalid)?;
-    let headers = std::str::from_utf8(&response[..end]).map_err(|_| invalid())?;
-    let body = &response[end + 4..];
-    let mut lines = headers.split("\r\n");
-    let status = lines
-        .next()
-        .and_then(|s| s.strip_prefix("HTTP/1.1 "))
-        .and_then(|s| s.split_once(' '))
-        .filter(|(s, r)| s.len() == 3 && !r.contains(char::is_control))
-        .and_then(|(s, _)| s.parse::<u16>().ok())
-        .filter(|s| (100..600).contains(s))
-        .ok_or_else(invalid)?;
-    let mut length = None;
-    for line in lines {
-        let (key, value) = line.split_once(':').ok_or_else(invalid)?;
-        if key.is_empty()
-            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            || value.contains(['\r', '\n', '\0'])
-            || key.eq_ignore_ascii_case("transfer-encoding")
-        {
-            return Err(invalid());
-        }
-        if key.eq_ignore_ascii_case("content-length") {
-            let v = value.trim();
-            if length.is_some() || !v.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(invalid());
-            }
-            length = Some(v.parse::<usize>().map_err(|_| invalid())?);
-        }
-    }
-    if length != Some(body.len()) {
-        return Err(invalid());
-    }
-    if status != 200 {
-        return Err(if (400..=599).contains(&status) {
-            Error::new(status, "peer rejected request")
-        } else {
-            invalid()
-        });
-    }
-    let value: Value = serde_json::from_slice(body).map_err(|_| invalid())?;
-    value.is_object().then_some(value).ok_or_else(invalid)
 }
 
 enum Target {
@@ -699,7 +533,7 @@ impl Service {
                 .iter()
                 .any(|(_, i, _)| i == &id)
             {
-                return Err(AccessError::Stale.into());
+                return Err(denied("Stale"));
             }
         }
         let mut result = self.handle(method, path, &body)?;
@@ -719,20 +553,20 @@ impl Service {
         if settings.get("handed_back").is_some_and(|v| v == "true") {
             return Ok(());
         }
-        let read = |key: &str| {
+        let read = |key| {
             settings
                 .get(key)
-                .map(|s| serde_json::from_str::<Value>(s).map_err(|_| AccessError::InvalidSnapshot))
+                .map(|s| serde_json::from_str::<Value>(s).map_err(|_| bad_snap()))
                 .transpose()
         };
-        let host = match read(SHARING)? {
-            Some(v) => SharingManager::from_json(&v)?,
-            None => SharingManager::default(),
-        };
-        let phone = match read(PHONE)? {
-            Some(v) => PhoneHandler::from_json(&v)?,
-            None => PhoneHandler::default(),
-        };
+        let host = read(SHARING)?.map_or_else(
+            || Ok(SharingManager::default()),
+            |v| SharingManager::from_json(&v),
+        )?;
+        let phone = read(PHONE)?.map_or_else(
+            || Ok(PhoneHandler::default()),
+            |v| PhoneHandler::from_json(&v),
+        )?;
         self.remote.host = host;
         self.remote.phone = phone;
         self.remote.loaded = true;
@@ -747,10 +581,6 @@ impl Service {
         Ok(())
     }
 
-    fn save_host(&mut self) -> Result<()> {
-        self.save_registry(SHARING, self.remote.host.to_json())
-    }
-
     fn pair_device(&mut self, body: &Value, network: Network) -> Result<String> {
         let name = body.get("name").map(string).transpose()?.unwrap_or("local");
         let token = self.remote.host.pair(
@@ -759,7 +589,7 @@ impl Service {
             name,
             self.remote.start.elapsed(),
         )?;
-        self.save_host()?;
+        self.save_registry(SHARING, self.remote.host.to_json())?;
         Ok(token)
     }
 
@@ -770,23 +600,25 @@ impl Service {
         target: &str,
         body: &Value,
     ) -> Result<Value> {
-        let (network, path) = if let Some(p) = target.strip_prefix("local/") {
-            (Network::Local, p)
-        } else if let Some(p) = target.strip_prefix("tailnet/") {
-            (Network::Tailnet, p)
-        } else {
-            return Err(AccessError::Forbidden.into());
-        };
+        let (network, path) = target
+            .strip_prefix("local/")
+            .map(|p| (Network::Local, p))
+            .or_else(|| {
+                target
+                    .strip_prefix("tailnet/")
+                    .map(|p| (Network::Tailnet, p))
+            })
+            .ok_or_else(|| denied("Forbidden"))?;
         match (method, path) {
             ("POST", "api/remote/host/pair") => {
                 if body["code"] != bearer || network != requested_network(body)? {
-                    return Err(AccessError::Forbidden.into());
+                    return Err(denied("Forbidden"));
                 }
                 return self.handle(method, "/api/remote/host/pair", body);
             }
             ("GET", "api/remote" | "api/system/fleet")
             | ("GET" | "POST", "api/remote/host-update") => (),
-            _ => return Err(AccessError::Forbidden.into()),
+            _ => return Err(denied("Forbidden")),
         }
         self.remote.host.authorize(network, bearer)?;
         match path {
@@ -802,9 +634,16 @@ impl Service {
         match (method, path) {
             ("GET", []) => (),
             ("POST", ["access"]) if body["request"] == true => {
-                pending = Some(phone.request_access()?);
+                pending = Some(phone.request_access()?)
             }
-            ("POST", ["access"]) => phone.set_enabled(boolean(&body["enabled"])?),
+            ("POST", ["access"]) => {
+                phone.enabled = boolean(&body["enabled"])?;
+                if !phone.enabled {
+                    for (_, st) in phone.sessions.values_mut() {
+                        *st = SessionState::Revoked;
+                    }
+                }
+            }
             ("POST", ["approve"]) => phone.decide(string(&body["id"])?, SessionState::Approved)?,
             ("POST", ["deny"]) => phone.decide(string(&body["id"])?, SessionState::Denied)?,
             ("DELETE", ["devices", id]) => phone.decide(id, SessionState::Revoked)?,
@@ -821,33 +660,9 @@ impl Service {
             .phone
             .sessions
             .values()
-            .map(|s| json!({"id":s.id,"state":s.state.as_str()}))
+            .map(|(id, st)| json!({"id":id,"state":st.as_str()}))
             .collect();
         Ok(json!({"enabled":self.remote.phone.enabled,"devices":devices}))
-    }
-
-    fn connect(&mut self, body: &Value) -> Result<()> {
-        if self.remote.client.is_some() {
-            confirmed(body)?;
-        }
-        let address = string(&body["address"])?;
-        let network = requested_network(body)?;
-        let target = match address {
-            "local" | "localhost" | "127.0.0.1" => {
-                Target::Local(self.pair_device(body, network)?, network)
-            }
-            _ => Target::Peer(PeerClient::pair(
-                address,
-                network,
-                string(&body["code"])?,
-                body.get("name").map(string).transpose()?.unwrap_or("peer"),
-            )?),
-        };
-        self.remote.client = Some(Connection {
-            client: ClientState::connected(),
-            target,
-        });
-        Ok(())
     }
 
     fn paired(&mut self, method: &str, fleet: bool, body: &Value) -> Result<Value> {
@@ -866,12 +681,15 @@ impl Service {
             }
             Target::Local(token, network) => {
                 self.remote.host.authorize(*network, token)?;
-                let path = if fleet {
-                    "/api/system/fleet"
-                } else {
-                    "/api/update"
-                };
-                self.handle(method, path, body)
+                self.handle(
+                    method,
+                    if fleet {
+                        "/api/system/fleet"
+                    } else {
+                        "/api/update"
+                    },
+                    body,
+                )
             }
         }
     }
@@ -883,7 +701,7 @@ impl Service {
         }
         let r = &mut self.remote;
         let enabled = || boolean(&body["enabled"]);
-        let mut probe = false;
+        let (mut probe, mut save_host) = (false, false);
         match (method, &path[1..]) {
             ("GET", []) => probe = true,
             ("POST", ["health-check"]) => {
@@ -893,35 +711,73 @@ impl Service {
                 probe = true;
             }
             ("POST", ["host"]) => {
-                r.host.set_enabled(enabled()?);
-                self.save_host()?;
+                r.host.enabled = enabled()?;
+                if !r.host.enabled {
+                    r.host.pairing = None;
+                    r.host.tailnet = false;
+                }
+                save_host = true;
             }
             ("POST", ["host", "pairing"]) => {
                 return Ok(json!({"code":r.host.issue_code(r.start.elapsed())?,"expires_in":300}))
             }
             ("POST", ["host", "pair"]) => {
-                let token = self.pair_device(body, requested_network(body)?)?;
-                return Ok(json!({"token":token}));
+                return Ok(json!({"token":self.pair_device(body, requested_network(body)?)?}));
             }
             ("POST", ["host", "tailnet"] | ["tailnet"]) => {
-                r.host.set_tailnet(enabled()?)?;
-                self.save_host()?;
+                if !r.host.enabled {
+                    return Err(denied("Disabled"));
+                }
+                r.host.tailnet = enabled()?;
+                save_host = true;
             }
             ("POST", ["tailnet", "remove"]) => {
                 confirmed(body)?;
-                r.host.set_tailnet(false)?;
-                self.save_host()?;
+                if !r.host.enabled {
+                    return Err(denied("Disabled"));
+                }
+                r.host.tailnet = false;
+                save_host = true;
             }
             ("DELETE", ["host", "devices", id]) => {
-                r.host.revoke(id)?;
-                self.save_host()?;
+                r.host
+                    .devices
+                    .values_mut()
+                    .find(|d| d.id == *id)
+                    .ok_or_else(|| denied("UnknownDevice"))?
+                    .revoked = true;
+                save_host = true;
             }
             ("GET", ["discover"]) => {
                 return Ok(
                     json!({"hosts":if r.host.discoverable(Network::Local){vec!["local"]}else{vec![]},"scope":"loopback"}),
-                )
+                );
             }
-            ("POST", ["connect"]) => self.connect(body)?,
+            ("POST", ["connect"]) => {
+                if r.client.is_some() {
+                    confirmed(body)?;
+                }
+                let address = string(&body["address"])?;
+                let network = requested_network(body)?;
+                let target = match address {
+                    "local" | "localhost" | "127.0.0.1" => {
+                        Target::Local(self.pair_device(body, network)?, network)
+                    }
+                    _ => Target::Peer(PeerClient::pair(
+                        address,
+                        network,
+                        string(&body["code"])?,
+                        body.get("name").map(string).transpose()?.unwrap_or("peer"),
+                    )?),
+                };
+                self.remote.client = Some(Connection {
+                    client: ClientState {
+                        mode: Mode::Host,
+                        last_check: None,
+                    },
+                    target,
+                });
+            }
             ("POST", ["disconnect"]) => r.client = None,
             ("POST", ["use-host"]) => {
                 let client = &mut r.client.as_mut().ok_or_else(no_host)?.client;
@@ -937,6 +793,9 @@ impl Service {
             ("GET" | "POST", ["host-update"]) => return self.paired(method, false, body),
             ("GET", ["fleet"]) => return self.paired(method, true, body),
             _ => return Err(missing()),
+        }
+        if save_host {
+            self.save_registry(SHARING, self.remote.host.to_json())?;
         }
         let r = &mut self.remote;
         let mut healthy = None;
@@ -988,7 +847,6 @@ mod tests {
     use std::{fs, net::TcpListener, thread};
 
     struct Fixture(PathBuf);
-
     impl Fixture {
         fn new() -> Self {
             let dir = std::env::temp_dir().join(format!(
@@ -998,45 +856,45 @@ mod tests {
             fs::create_dir(&dir).unwrap();
             Self(dir)
         }
-
         fn db(&self) -> PathBuf {
             self.0.join("state.db")
         }
-
         fn open(&self) -> Service {
             Service::new(StateStore::open(self.db()).unwrap())
         }
     }
-
     impl Drop for Fixture {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
     }
-
-    fn post(service: &mut Service, path: &str, body: Value) -> Value {
-        service.handle("POST", path, &body).unwrap()
+    fn post(s: &mut Service, path: &str, body: Value) -> Value {
+        s.handle("POST", path, &body).unwrap()
     }
 
     #[test]
     fn registries_survive_restart_without_bearers_or_invitations() {
         let fixture = Fixture::new();
-        let mut service = fixture.open();
-        let enable = json!({"enabled":true});
-        post(&mut service, "/api/remote/host", enable.clone());
-        post(&mut service, "/api/remote/tailnet", enable.clone());
-        post(&mut service, "/api/phone/access", enable);
-        let mut devices = Vec::new();
-        for name in ["laptop", "desktop"] {
-            let invite = post(&mut service, "/api/remote/host/pairing", json!({}));
-            let device = post(
-                &mut service,
-                "/api/remote/host/pair",
-                json!({"code":invite["code"],"name":name}),
-            );
-            devices.push(device["token"].as_str().unwrap().to_owned());
-        }
-        let id = service
+        let mut s = fixture.open();
+        let on = json!({"enabled":true});
+        post(&mut s, "/api/remote/host", on.clone());
+        post(&mut s, "/api/remote/tailnet", on.clone());
+        post(&mut s, "/api/phone/access", on);
+        let devices: Vec<String> = ["laptop", "desktop"]
+            .into_iter()
+            .map(|name| {
+                let inv = post(&mut s, "/api/remote/host/pairing", json!({}));
+                post(
+                    &mut s,
+                    "/api/remote/host/pair",
+                    json!({"code":inv["code"],"name":name}),
+                )["token"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        let id = s
             .remote
             .host
             .devices
@@ -1045,25 +903,21 @@ mod tests {
             .unwrap()
             .id
             .clone();
-        service
-            .handle(
-                "DELETE",
-                &format!("/api/remote/host/devices/{id}"),
-                &Value::Null,
-            )
-            .unwrap();
-        let phone = post(&mut service, "/api/phone/access", json!({"request":true}));
-        post(
-            &mut service,
-            "/api/phone/approve",
-            json!({"id":phone["id"]}),
-        );
-        let invite = post(&mut service, "/api/remote/host/pairing", json!({}));
+        s.handle(
+            "DELETE",
+            &format!("/api/remote/host/devices/{id}"),
+            &Value::Null,
+        )
+        .unwrap();
+        let phone = post(&mut s, "/api/phone/access", json!({"request":true}));
+        post(&mut s, "/api/phone/approve", json!({"id":phone["id"]}));
+        let invite = post(&mut s, "/api/remote/host/pairing", json!({}));
         let bearer = phone["token"].as_str().unwrap();
-        let settings = service.store.get_settings().unwrap();
-        for key in [SHARING, PHONE] {
-            assert!(settings[key].contains("token_sha256_hex"));
-        }
+        let settings = s.store.get_settings().unwrap();
+        assert!(
+            settings[SHARING].contains("token_sha256_hex")
+                && settings[PHONE].contains("token_sha256_hex")
+        );
         for file in fs::read_dir(&fixture.0).unwrap() {
             let bytes = fs::read(file.unwrap().path()).unwrap();
             for secret in [
@@ -1075,33 +929,32 @@ mod tests {
                 assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()));
             }
         }
-        drop(service);
+        drop(s);
 
         let mut restarted = fixture.open();
-        let state = restarted
+        assert!(restarted
             .phone_request(Some(bearer), "GET", "/api/state", Value::Null)
-            .unwrap();
-        assert!(state.get("settings").is_none());
+            .unwrap()
+            .get("settings")
+            .is_none());
         let status = restarted
             .handle("GET", "/api/remote", &Value::Null)
             .unwrap();
         assert_eq!(status["tailnet"], true);
         assert_eq!(status["devices"].as_array().unwrap().len(), 2);
         assert!(status["mode"].is_null());
-        assert_eq!(
-            restarted
-                .remote
-                .host
-                .authorize(Network::Tailnet, &devices[0]),
-            Ok(())
-        );
-        assert_eq!(
-            restarted
-                .remote
-                .host
-                .authorize(Network::Tailnet, &devices[1]),
-            Err(AccessError::Revoked)
-        );
+        assert!(restarted
+            .remote
+            .host
+            .authorize(Network::Tailnet, &devices[0])
+            .is_ok());
+        assert!(restarted
+            .remote
+            .host
+            .authorize(Network::Tailnet, &devices[1])
+            .unwrap_err()
+            .message
+            .contains("Revoked"));
         assert_eq!(
             restarted
                 .handle("POST", "/api/remote/host/pair", &invite)
@@ -1130,30 +983,26 @@ mod tests {
     #[test]
     fn peer_and_phone_authorizations_remain_separate() {
         let fixture = Fixture::new();
-        let mut service = fixture.open();
-        post(&mut service, "/api/remote/host", json!({"enabled":true}));
-        post(&mut service, "/api/phone/access", json!({"enabled":true}));
-        let phone = post(&mut service, "/api/phone/access", json!({"request":true}));
-        post(
-            &mut service,
-            "/api/phone/approve",
-            json!({"id":phone["id"]}),
-        );
-        let invite = post(&mut service, "/api/remote/host/pairing", json!({}));
-        let pair = |service: &mut Service| {
-            service.phone_request(
+        let mut s = fixture.open();
+        post(&mut s, "/api/remote/host", json!({"enabled":true}));
+        post(&mut s, "/api/phone/access", json!({"enabled":true}));
+        let phone = post(&mut s, "/api/phone/access", json!({"request":true}));
+        post(&mut s, "/api/phone/approve", json!({"id":phone["id"]}));
+        let invite = post(&mut s, "/api/remote/host/pairing", json!({}));
+        let pair = |s: &mut Service| {
+            s.phone_request(
                 invite["code"].as_str(),
                 "POST",
                 "/api/peer/tailnet/api/remote/host/pair",
                 json!({"code":invite["code"],"name":"peer","tailnet":true}),
             )
         };
-        assert_eq!(pair(&mut service).unwrap_err().status, 403);
-        post(&mut service, "/api/remote/tailnet", json!({"enabled":true}));
-        let peer = pair(&mut service).unwrap();
+        assert_eq!(pair(&mut s).unwrap_err().status, 403);
+        post(&mut s, "/api/remote/tailnet", json!({"enabled":true}));
+        let peer = pair(&mut s).unwrap();
         let peer_token = peer["token"].as_str();
         let status = "/api/peer/tailnet/api/remote";
-        assert!(service
+        assert!(s
             .phone_request(peer_token, "GET", status, Value::Null)
             .is_ok());
         for (token, path) in [
@@ -1163,21 +1012,15 @@ mod tests {
             (peer_token, "/api/peer/tailnet/api/remote/host/pairing"),
         ] {
             assert_eq!(
-                service
-                    .phone_request(token, "GET", path, Value::Null)
+                s.phone_request(token, "GET", path, Value::Null)
                     .unwrap_err()
                     .status,
                 403
             );
         }
-        post(
-            &mut service,
-            "/api/remote/tailnet",
-            json!({"enabled":false}),
-        );
+        post(&mut s, "/api/remote/tailnet", json!({"enabled":false}));
         assert_eq!(
-            service
-                .phone_request(peer_token, "GET", status, Value::Null)
+            s.phone_request(peer_token, "GET", status, Value::Null)
                 .unwrap_err()
                 .status,
             403
@@ -1187,29 +1030,22 @@ mod tests {
     #[test]
     fn malformed_registry_is_never_silently_overwritten() {
         let fixture = Fixture::new();
-        let mut service = fixture.open();
-        let bad = json!({"enabled":true,"sessions":[{
-            "token_sha256_hex":"invalid","id":"device","state":"approved"
-        }]});
-        service.store.set_setting(PHONE, &bad).unwrap();
+        let mut s = fixture.open();
+        let bad = json!({"enabled":true,"sessions":[{"token_sha256_hex":"invalid","id":"device","state":"approved"}]});
+        s.store.set_setting(PHONE, &bad).unwrap();
         assert_eq!(
-            service
-                .handle("POST", "/api/phone/access", &json!({"enabled":false}))
+            s.handle("POST", "/api/phone/access", &json!({"enabled":false}))
                 .unwrap_err()
                 .status,
             500
         );
-        assert!(!service.remote.loaded);
-        assert_eq!(
-            service.store.get_settings().unwrap()[PHONE],
-            bad.to_string()
-        );
+        assert!(!s.remote.loaded);
+        assert_eq!(s.store.get_settings().unwrap()[PHONE], bad.to_string());
     }
 
     #[test]
     fn peer_connect_uses_live_host_for_health_fleet_and_revocation() {
-        let host = Fixture::new();
-        let local = Fixture::new();
+        let (host, local) = (Fixture::new(), Fixture::new());
         let mut client = local.open();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1221,8 +1057,7 @@ mod tests {
             })
         };
         let server = start(listener);
-        let admin =
-            |method, path: &str, body| request(addr, &host.db(), method, path, &body).unwrap();
+        let admin = |m, p: &str, b| request(addr, &host.db(), m, p, &b).unwrap();
         admin("POST", "/api/remote/host", json!({"enabled":true}));
         admin("PUT", "/api/system/device", json!({"name":"source"}));
         let code = admin("POST", "/api/remote/host/pairing", json!({}));
@@ -1235,15 +1070,13 @@ mod tests {
                 .handle(
                     "POST",
                     "/api/remote/connect",
-                    &json!({
-                        "address":connect["address"],"code":code["code"],"confirmed":true
-                    })
+                    &json!({"address":connect["address"],"code":code["code"],"confirmed":true})
                 )
                 .unwrap_err()
                 .status,
             403
         );
-        let get = |client: &mut Service, path| client.handle("GET", path, &Value::Null);
+        let get = |c: &mut Service, p| c.handle("GET", p, &Value::Null);
         assert_eq!(get(&mut client, "/api/remote").unwrap()["healthy"], true);
         assert_eq!(
             get(&mut client, "/api/remote/fleet").unwrap()["local"]["name"],
@@ -1289,8 +1122,7 @@ mod tests {
             "Host"
         );
 
-        let status = admin("GET", "/api/remote", Value::Null);
-        let device = &status["devices"][0];
+        let device = &admin("GET", "/api/remote", Value::Null)["devices"][0];
         assert_eq!(device["name"], "client");
         admin(
             "DELETE",
