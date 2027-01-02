@@ -707,13 +707,57 @@ fn launch_cache_tracks_live_wal_fast_switches_and_final_checkpoint() {
 }
 
 #[test]
-fn launch_cache_rejects_external_commits_and_corrupt_database() {
-    use launch_cache::{read_launch_cache, CachedLaunch::Passthrough};
+fn launch_cache_requires_a_clean_checkpoint_on_shutdown() {
+    use launch_cache::{read_launch_cache, CachedLaunch::ProfileDir};
 
     let f = Fixture::new();
     let db = f.path();
-    let store = f.open();
-    assert_eq!(read_launch_cache(&db, P), Some(Passthrough));
+    let cache = db.with_added_extension("launch");
+    let mut store = f.open();
+    let rev = store
+        .upsert_account(P, &account("a"), Some("profile:/tmp/a"))
+        .unwrap();
+    store
+        .commit_selection(P, rev, &id("a"), manual(None))
+        .unwrap();
+    drop(store);
+    assert_eq!(read_launch_cache(&db, P), Some(ProfileDir("/tmp/a".into())));
+
+    let mut store = f.open();
+    store.set_setting("handed_back", true).unwrap();
+    // SnapshotReader finishes each read before returning. Hold its underlying
+    // kind of read-only transaction open so TRUNCATE cannot reset the WAL.
+    let mut reader = sqlite::Connection::open(&db, true).unwrap();
+    reader
+        .transaction(false, |db| {
+            let row = db.one("SELECT value FROM settings WHERE key='handed_back'", &[])?;
+            assert_eq!(row.required(0)?, "true");
+            assert!(cache.is_file());
+            drop(store);
+            assert!(!cache.try_exists().unwrap());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read_launch_cache(&db, P), None);
+}
+
+#[test]
+fn launch_cache_rejects_external_commits_and_corrupt_database() {
+    use launch_cache::{
+        read_launch_cache,
+        CachedLaunch::{Passthrough, ProfileDir},
+    };
+
+    let f = Fixture::new();
+    let db = f.path();
+    let mut store = f.open();
+    let rev = store
+        .upsert_account(P, &account("a"), Some("profile:/tmp/a"))
+        .unwrap();
+    store
+        .commit_selection(P, rev, &id("a"), manual(None))
+        .unwrap();
+    assert_eq!(read_launch_cache(&db, P), Some(ProfileDir("/tmp/a".into())));
     {
         let other = sqlite::Connection::open(&db, false).unwrap();
         other
@@ -722,7 +766,8 @@ fn launch_cache_rejects_external_commits_and_corrupt_database() {
         assert_eq!(read_launch_cache(&db, P), None);
     }
     drop(store);
-    assert_eq!(read_launch_cache(&db, P), None);
+    // Shutdown reloads the external commit after checkpointing it.
+    assert_eq!(read_launch_cache(&db, P), Some(Passthrough));
 
     drop(f.open());
     assert_eq!(read_launch_cache(&db, P), Some(Passthrough));
@@ -734,7 +779,7 @@ fn launch_cache_rejects_external_commits_and_corrupt_database() {
     }
     assert_eq!(read_launch_cache(&db, P), None);
     drop(f.open());
-    assert_eq!(read_launch_cache(&db, P), Some(Passthrough));
+    assert_eq!(read_launch_cache(&db, P), Some(ProfileDir("/tmp/a".into())));
     fs::write(&db, "corrupt").unwrap();
     assert_eq!(read_launch_cache(&db, P), None);
 }

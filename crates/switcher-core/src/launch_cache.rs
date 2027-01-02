@@ -4,10 +4,14 @@ use crate::fs_util::atomic_write_cache;
 use crate::{AccountBinding, AccountId, Provider};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
+use std::ops::Range;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"SWLNCH01";
+const DB_STAMP: Range<usize> = 16..100;
+const WAL_MODE: Range<usize> = 100..104;
+const WAL_SIZE: Range<usize> = 112..120;
 const FLAGS: usize = 176;
 const SLOTS: usize = 180;
 const POOL: usize = SLOTS + 8 * Provider::ALL.len();
@@ -118,9 +122,9 @@ impl StampFiles {
             if !shm_meta.is_file() || shm_meta.len() < 96 || !wal.is_file() {
                 return None;
             }
-            stamp[100..104].copy_from_slice(&1u32.to_le_bytes());
+            stamp[WAL_MODE].copy_from_slice(&1u32.to_le_bytes());
             stamp[104..112].copy_from_slice(&wal.ino().to_le_bytes());
-            stamp[112..120].copy_from_slice(&wal.len().to_le_bytes());
+            stamp[WAL_SIZE].copy_from_slice(&wal.len().to_le_bytes());
             stamp[120..128].copy_from_slice(&shm_meta.ino().to_le_bytes());
             stamp[128..176].copy_from_slice(&shm_header(shm)?);
         } else {
@@ -191,22 +195,26 @@ impl LaunchPayload {
         path: &Path,
         files: &StampFiles,
         load: impl FnOnce() -> Option<Self>,
-    ) -> Option<Self> {
+    ) -> Option<()> {
         files.shm.as_ref()?;
         let stamp = files.capture(path)?;
-        let mut payload = load()?;
-        if payload.write(path, stamp).is_none() {
-            invalidate(path);
-        }
-        Some(payload)
+        load()?.write(path, stamp)
     }
 
-    pub(crate) fn after_close(&mut self, path: &Path, files: &StampFiles) -> Option<()> {
+    pub(crate) fn before_close(mut self, path: &Path, files: &StampFiles) -> Option<Self> {
+        files.shm.as_ref()?;
+        let stamp = files.capture(path)?;
+        if stamp.bytes[WAL_SIZE] != 0u64.to_le_bytes() {
+            return None;
+        }
+        self.0[DB_STAMP].copy_from_slice(&stamp.bytes[DB_STAMP]);
+        Some(self)
+    }
+
+    pub(crate) fn after_close(mut self, path: &Path) -> Option<()> {
         let stamp = capture_stamp(path)?;
-        // The old WAL index is still readable through our descriptor after unlink.
-        if self.0[16..32] != stamp.bytes[16..32]
-            || self.0[128..176] != shm_header(files.shm.as_ref()?)?
-            || (stamp.bytes[100] == 1 && self.0[100..176] != stamp.bytes[100..176])
+        // Closing an empty WAL should leave the checkpointed database untouched.
+        if stamp.bytes[WAL_MODE] != 0u32.to_le_bytes() || stamp.bytes[DB_STAMP] != self.0[DB_STAMP]
         {
             return None;
         }

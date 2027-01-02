@@ -125,11 +125,38 @@ fn bump(db: &Connection, p: Provider) -> Result<()> {
     Ok(())
 }
 
+struct Writer {
+    // Drop the SQLite connection before releasing the stamp descriptors.
+    db: Connection,
+    stamp_files: StampFiles,
+}
+
+impl Writer {
+    fn checkpoint_launch_payload(&mut self, path: &Path) -> Option<LaunchPayload> {
+        // The cache is optional. Never wait for readers during shutdown.
+        self.db.query("PRAGMA busy_timeout=0", &[]).ok()?;
+        let row = self.db.one("PRAGMA wal_checkpoint(TRUNCATE)", &[]).ok()?;
+        let busy = row.number::<u32>(0).ok()?;
+        let log = row.number::<u32>(1).ok()?;
+        let checkpointed = row.number::<u32>(2).ok()?;
+        if busy != 0 || log != checkpointed {
+            return None;
+        }
+
+        // Exclude external SQLite writers while pairing the selection and stamp.
+        // A commit since TRUNCATE must also leave the WAL empty to qualify.
+        self.db
+            .transaction(true, |db| {
+                Ok(launch_payload(db)
+                    .and_then(|payload| payload.before_close(path, &self.stamp_files)))
+            })
+            .ok()?
+    }
+}
+
 pub struct StateStore {
     path: std::path::PathBuf,
-    db: Option<Connection>,
-    stamp_files: StampFiles,
-    last_launch_payload: Option<LaunchPayload>,
+    writer: Option<Writer>,
     _writer_lock: FileLock,
 }
 
@@ -166,10 +193,11 @@ impl StateStore {
         db.transaction(true, migrate)?;
         // A newly migrated user_version may still be visible only in the WAL.
         let _ = db.query("PRAGMA wal_checkpoint(PASSIVE)", &[]);
-        let mut store = Self {
-            db: Some(db),
-            stamp_files: StampFiles::writer(file, path),
-            last_launch_payload: None,
+        let store = Self {
+            writer: Some(Writer {
+                db,
+                stamp_files: StampFiles::writer(file, path),
+            }),
             path: path.into(),
             _writer_lock: lock,
         };
@@ -178,17 +206,28 @@ impl StateStore {
     }
 
     fn db(&self) -> &Connection {
-        self.db.as_ref().expect("connection is present until drop")
+        &self
+            .writer
+            .as_ref()
+            .expect("writer is present until drop")
+            .db
     }
 
     fn db_mut(&mut self) -> &mut Connection {
-        self.db.as_mut().expect("connection is present until drop")
+        &mut self
+            .writer
+            .as_mut()
+            .expect("writer is present until drop")
+            .db
     }
 
-    fn refresh_launch_cache(&mut self) {
-        self.last_launch_payload =
-            LaunchPayload::refresh(&self.path, &self.stamp_files, || launch_payload(self.db()));
-        if self.last_launch_payload.is_none() {
+    fn refresh_launch_cache(&self) {
+        let writer = self.writer.as_ref().expect("writer is present until drop");
+        if LaunchPayload::refresh(&self.path, &writer.stamp_files, || {
+            launch_payload(&writer.db)
+        })
+        .is_none()
+        {
             launch_cache::invalidate(&self.path);
         }
     }
@@ -340,11 +379,16 @@ impl StateStore {
 
 impl Drop for StateStore {
     fn drop(&mut self) {
-        drop(self.db.take());
-        if let Some(payload) = &mut self.last_launch_payload {
-            if payload.after_close(&self.path, &self.stamp_files).is_none() {
-                launch_cache::invalidate(&self.path);
-            }
+        let payload = self
+            .writer
+            .as_mut()
+            .and_then(|writer| writer.checkpoint_launch_payload(&self.path));
+        drop(self.writer.take());
+        if payload
+            .and_then(|payload| payload.after_close(&self.path))
+            .is_none()
+        {
+            launch_cache::invalidate(&self.path);
         }
     }
 }

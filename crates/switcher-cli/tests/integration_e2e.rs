@@ -634,6 +634,47 @@ fn assert_installed_shim_diagnostics(s: &Instance, bin: &Path) {
 }
 
 #[test]
+fn installed_codex_shim_falls_back_to_switcher_for_future_launch_cache() {
+    let mut s = Instance::empty("future-launch-cache");
+    s.seed(&[(Provider::Codex, "alpha")]);
+    s.ok(&["install", "--files-only"]);
+    s.start();
+    s.ok(&["use", "alpha"]);
+    s.stop();
+
+    let db = s.dir.join("state.db");
+    let cache = db.with_added_extension("launch");
+    let switcher = s.dir.join(".local/bin/switcher");
+    let held = s.dir.join("held-switcher");
+    let probe = || {
+        Command::new(s.dir.join(".local/lib/switcher/bin/codex"))
+            .env_clear()
+            .env("SWITCHER_STATE_DB", &db)
+            .env("SWITCHER_SHIM_TARGET", "/usr/bin/printenv")
+            .arg("CODEX_HOME")
+            .output()
+            .unwrap()
+    };
+    let expected = format!("{}\n", s.dir.join("alpha").display());
+    // Prove the magic alone switches the installed shim to the fallback path.
+    fs::rename(&switcher, &held).unwrap();
+    let out = probe();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert_eq!(out.stdout, expected.as_bytes());
+    let mut bytes = fs::read(&cache).unwrap();
+    bytes[..8].copy_from_slice(b"SWLNCH99");
+    fs::write(&cache, bytes).unwrap();
+    let out = probe();
+    assert_eq!(out.status.code(), Some(126), "{out:?}");
+    assert_eq!(out.stderr, b"switcher: cannot exec fallback\n");
+
+    fs::rename(&held, &switcher).unwrap();
+    let out = probe();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert_eq!(out.stdout, expected.as_bytes());
+}
+
+#[test]
 fn installed_codex_shim_preserves_routing_and_fallback_diagnostics() {
     let mut s = Instance::empty("installed-shim");
     s.seed(&[(Provider::Codex, "alpha")]);
