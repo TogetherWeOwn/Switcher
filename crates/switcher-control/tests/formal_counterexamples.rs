@@ -256,10 +256,7 @@ done
         }),
     );
     let first_err = first.unwrap_err();
-    assert_eq!(
-        first_err.status, 409,
-        "expected pending block: {first_err:?}"
-    );
+    assert_eq!(first_err.status, 409, "expected pending block");
 
     // Step 2: retry with a fresh idempotency key is permanently blocked by the stuck Pending entry.
     let second = service.handle(
@@ -280,7 +277,7 @@ done
                 .unwrap_err()
                 .message
                 .contains("pending reset or spent credit"),
-        "account is permanently wedged by unresolved Pending reset journal entry after preflight error: {second:?}"
+        "account is permanently wedged by unresolved Pending reset journal entry after preflight error"
     );
 }
 
@@ -355,7 +352,7 @@ fn s3_concurrent_managed_reauth_spawns_two_writers_on_same_profile() {
     }
     assert!(
         s2.is_err(),
-        "two concurrent managed reauth harnesses were spawned against the same profile: {s2:?}"
+        "two concurrent managed reauth harnesses were spawned against the same profile"
     );
 }
 
@@ -423,7 +420,7 @@ fn s3_failed_simulated_conversion_blocks_retry() {
     );
     assert!(
         retry.is_ok(),
-        "retry of failed simulated-to-managed conversion failed permanently: {retry:?}"
+        "retry of failed simulated-to-managed conversion failed permanently"
     );
 }
 
@@ -479,7 +476,7 @@ fn s4_handback_uninstall_reinstall_leaves_sqlite_split_brain() {
     let mutation = service.handle("POST", "/api/providers/codex/hide", &json!({}));
     assert!(
         mutation.is_ok(),
-        "split-brain: GET /api/handback says false, but mutating API is locked out with: {mutation:?}"
+        "split-brain: GET /api/handback reported false while mutating API rejected with 409"
     );
 }
 
@@ -523,13 +520,13 @@ fn s4_autostart_crash_between_symlink_and_manifest_wedges_modified() {
 
     // Invariant CrashRecoveryConverges: retrying enable or disable must converge out of Modified.
     let retry_enable = service.handle("POST", "/api/autostart", &json!({"enabled": true}));
-    let retry_disable = service.handle("POST", "/api/autostart", &json!({"enabled": false}));
+    let _retry_disable = service.handle("POST", "/api/autostart", &json!({"enabled": false}));
     let after = service
         .handle("GET", "/api/autostart", &Value::Null)
         .unwrap();
     assert!(
         retry_enable.is_ok() || after["status"] != "Modified",
-        "autostart permanently wedged in Modified after crash: enable={retry_enable:?}, disable={retry_disable:?}, after={after}"
+        "autostart remained permanently wedged in Modified after crash"
     );
 }
 
@@ -603,7 +600,7 @@ fn s5_tailnet_disable_bypassed_via_local_peer_path() {
     let status: u16 = resp.split_whitespace().nth(1).unwrap().parse().unwrap();
     assert_ne!(
         status, 200,
-        "tailnet-paired device bypassed disabled tailnet via /phone/api/peer/local/: {resp}"
+        "tailnet-paired device bypassed disabled tailnet via /phone/api/peer/local/"
     );
 }
 
@@ -644,7 +641,7 @@ fn s5_use_host_on_stalls_in_fallback_one() {
     let fleet = service.handle("GET", "/api/remote/fleet", &Value::Null);
     assert!(
         fleet.is_ok(),
-        "use-host on stalled in Fallback(1) and blocked fleet access: {fleet:?}"
+        "use-host on stalled in Fallback(1) and blocked fleet access"
     );
 }
 
@@ -691,7 +688,7 @@ fn s5_self_pair_deadlocks_and_persists_orphaned_peer() {
     let devices = remote["devices"].as_array().unwrap();
     assert!(
         devices.is_empty(),
-        "timed-out self-pair persisted an orphaned active peer device: {devices:?}"
+        "timed-out self-pair persisted an orphaned active peer device"
     );
 }
 
@@ -802,8 +799,7 @@ fn s6_claude_streaming_duplicate_drops_final_usage_and_cost() {
     let total_tokens = totals["totals"]["tokens"].as_u64().unwrap();
     assert_eq!(
         total_tokens, 600,
-        "final Claude streaming usage was dropped by ON CONFLICT DO NOTHING (kept tokens={total_tokens}, cost={})",
-        totals["totals"]["cost"]
+        "final Claude streaming usage was dropped by ON CONFLICT DO NOTHING"
     );
 }
 
@@ -845,9 +841,7 @@ fn s6_limits_forecast_omits_unobserved_active_account() {
     // Invariant PoolForecastRequiresAllActiveObserved: pool remaining must be null when an active bound account has Unknown usage.
     assert!(
         row["remaining"].is_null(),
-        "pool forecast reported partial remaining={} as complete (accounts={}) while active bound pool-2 has Unknown usage",
-        row["remaining"],
-        row["accounts"]
+        "pool forecast reported partial remaining as complete while active bound pool-2 has Unknown usage"
     );
 }
 
@@ -894,8 +888,7 @@ fn s2_aliased_profile_import_creates_duplicate_account() {
     assert_eq!(
         imported_id,
         id.as_str(),
-        "importing the same managed profile directory created alias account {imported_id} alongside {}",
-        id.as_str()
+        "importing the same managed profile directory created a duplicate alias account"
     );
 }
 
@@ -967,7 +960,7 @@ fn s4_truncated_auth_json_preserved_on_handback_retry() {
     // Invariant AuthJsonNeverPartialPreserved: retry must not classify an empty crashed auth.json as "Preserved".
     assert_ne!(
         reply["login"], "Preserved",
-        "hand-back retry classified 0-byte crashed auth.json as Preserved and left empty file: {reply}"
+        "hand-back retry classified 0-byte crashed auth.json as Preserved and left empty file"
     );
 }
 
@@ -1071,7 +1064,7 @@ done
     // Invariant RevokedSessionNeverCommits: revoked session's deferred job must not commit and return 200.
     assert_ne!(
         status, 200,
-        "deferred job for a revoked browser session still committed and returned 200: {deferred_resp}"
+        "deferred job for a revoked browser session still committed and returned 200"
     );
 }
 

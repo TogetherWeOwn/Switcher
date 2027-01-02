@@ -93,7 +93,7 @@ fn f1_stale_upsert_resurrects_deleted_account() {
     let res = store.upsert_account(Provider::Codex, &stale_snapshot, Some("binding-a1"));
     assert!(
         res.is_err(),
-        "stale upsert_account resurrected deleted account a1: {res:?}"
+        "stale upsert_account resurrected deleted account a1"
     );
 }
 
@@ -128,7 +128,7 @@ fn f3_active_account_marked_needs_relogin_remains_selected() {
     assert_ne!(
         snap.selection.active.as_ref(),
         Some(&a1),
-        "launch snapshot kept needs_relogin account a1 active: {snap:?}"
+        "launch snapshot kept needs_relogin account a1 active"
     );
 }
 
