@@ -12,7 +12,6 @@ pub enum Provider {
     Copilot,
 }
 
-/// Authoritative per-provider metadata shared across launcher, lifecycle, enrollment, and adapters.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProviderSpec {
     pub provider: Provider,
@@ -160,7 +159,6 @@ impl FromStr for Provider {
     }
 }
 
-/// Typed persisted account binding parsed at the storage boundary.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AccountBinding {
     ProfileDir(PathBuf),
@@ -231,7 +229,6 @@ impl AntigravityMode {
     }
 }
 
-/// Public boolean settings owned by the management API, CLI, and web UI.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum PublicSetting {
     MergeAccounts,
@@ -281,11 +278,10 @@ impl FromStr for PublicSetting {
     }
 }
 
-/// Explicit selection intent separating manual picks from automatic failover.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SelectionIntent {
     Manual { hold_until: Option<Timestamp> },
-    Automatic { departing_cooldown: Timestamp },
+    Automatic,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]

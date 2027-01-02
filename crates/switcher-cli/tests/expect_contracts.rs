@@ -1,5 +1,3 @@
-//! Expect tests for stable `switcher-cli` contracts: complete CLI help output,
-//! structured JSON error envelopes, and 7-provider launch environment projections.
 mod common;
 use common::{Instance, BIN};
 use expect_test::expect;

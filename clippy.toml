@@ -1,5 +1,3 @@
-# Enforced on all production code (`cargo clippy --workspace --lib --bins --locked -- -D warnings`).
-# Each rule points to the single-owner Switcher API that prevents the recurring mistake class.
 disallowed-methods = [
   { path = "std::fs::write", reason = "use switcher_core::StagedFile::write for atomic explicit-mode publication (immune to restrictive umask)" },
   { path = "std::fs::File::lock", reason = "use switcher_core::FileLock so flock unlocks explicitly on Drop before fork/exec fd inheritance" },

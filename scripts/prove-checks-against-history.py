@@ -1,12 +1,4 @@
 #!/usr/bin/env python3
-"""Empirically prove every new architectural check fails on a real historical mistake
-with exit code 1 and the expected diagnostic location, and passes on HEAD.
-
-Extracts real historical commits via `git archive <sha>` into a temporary directory
-and runs `scripts/check-arch.py --rule <rule> --root <snapshot>` against each broken
-commit and against the current tree. Also validates edge cases and guardrails with
-minimal negative fixtures on disposable copies of HEAD.
-"""
 
 from __future__ import annotations
 
@@ -15,79 +7,88 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 CHECKER = REPO / "scripts/check-arch.py"
 
-# (rule_id, broken_sha, expected_diagnostic_substring, description)
-REAL_HISTORY_REPLAYS = [
-    (
+
+@dataclass(frozen=True)
+class HistoryReplay:
+    rule: str
+    sha: str
+    expected: str
+    description: str
+
+
+REAL_HISTORY_REPLAYS: list[HistoryReplay] = [
+    HistoryReplay(
         "R02-no-raw-sockets-outside-transport",
         "719f5e5",
         "crates/switcher-web/src/server.rs:",
         "PR #10: standalone web server opened TcpListener outside transport owner",
     ),
-    (
+    HistoryReplay(
         "R03-no-raw-flock",
         "c441434",
         "crates/switcher-state/src/lib.rs:",
         "PR #21: StateStore used raw File::try_lock without explicit Drop unlock (fixed in 2857cf6)",
     ),
-    (
+    HistoryReplay(
         "R03-no-raw-flock",
         "8832758",
         "crates/switcher-control/src/adapters.rs:",
         "main before refactor: adapters/codex/skill/lifecycle called raw File::lock() without explicit Drop unlock",
     ),
-    (
+    HistoryReplay(
         "R05-unsafe-boundary",
         "8832758",
         "crates/switcher-control/src/lib.rs:",
         "main before refactor: blanket `unsafe impl Send for Service` and missing `#![forbid(unsafe_code)]` on cli/web",
     ),
-    (
+    HistoryReplay(
         "R07-bounded-subprocess",
         "acb4fca",
         "crates/switcher-harness-claude/src/observe.rs:",
         "PR #16: Claude and Antigravity probes called unbounded Command::output() (fixed in dd55ca5)",
     ),
-    (
+    HistoryReplay(
         "R07-bounded-subprocess",
         "8832758",
         "crates/switcher-control/src/lifecycle.rs:107:",
         "main before refactor: lifecycle.rs called unbounded Command::new(\"systemctl\").status()",
     ),
-    (
+    HistoryReplay(
         "R08-approved-kdf",
         "8e16d3c",
         "crates/switcher-control/src/http.rs:151:",
         "PR #19: production handwritten PBKDF2-SHA256 triggered CodeQL alerts (fixed with Argon2id in 0f20442)",
     ),
-    (
+    HistoryReplay(
         "R09-web-assets",
         "99116b1",
         "crates/switcher-web/assets/app.css:1: web asset appears minified",
         "PR #27 pass 3: minified themes.css/app.css/app.js/index.html to chase LOC target (restored in c78ab13)",
     ),
-    (
+    HistoryReplay(
         "R10-ci-locked",
         "71b3431",
         ".github/workflows/ci.yml:19:",
         "PR #3: CI ran unlocked `cargo clippy` before `cargo test --locked` (fixed in f486d4e)",
     ),
-    (
+    HistoryReplay(
         "R11-no-ambient-test-home",
         "0ce7d03",
         "crates/switcher-control/src/usage.rs:1213:",
         "PR #27 pass 1: usage unit test called import_home(), reading ambient $CODEX_HOME (fixed in 354a310)",
     ),
-    (
+    HistoryReplay(
         "R12-lifecycle-read-safety",
         "c78ab13",
         "crates/switcher-control/src/lifecycle.rs:167:",
         "PR #27 pass 4: `if let Some(layout)` accepted lifecycle records missing layout (fixed in 195b505)",
     ),
-    (
+    HistoryReplay(
         "R12-lifecycle-read-safety",
         "195b505",
         "crates/switcher-control/src/lifecycle.rs:352:",
@@ -148,20 +149,20 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="switcher-prove-history-") as td:
         tmp = pathlib.Path(td)
         print("=== Replaying checks against real historical broken commits ===")
-        for idx, (rule, sha, expected, desc) in enumerate(REAL_HISTORY_REPLAYS, start=1):
-            snap = tmp / f"hist-{idx}-{sha}"
-            extract_commit(sha, snap)
-            broken = run_rule(rule, snap)
-            fixed = run_rule(rule, REPO)
-            matched = expected in broken.stderr
+        for idx, replay in enumerate(REAL_HISTORY_REPLAYS, start=1):
+            snap = tmp / f"hist-{idx}-{replay.sha}"
+            extract_commit(replay.sha, snap)
+            broken = run_rule(replay.rule, snap)
+            fixed = run_rule(replay.rule, REPO)
+            matched = replay.expected in broken.stderr
             ok = broken.returncode == 1 and matched and fixed.returncode == 0
             all_ok &= ok
             diag = next(
-                (l for l in broken.stderr.splitlines() if expected in l),
+                (l for l in broken.stderr.splitlines() if replay.expected in l),
                 (broken.stderr.strip().splitlines() or [""])[0],
             )
             status = "PROVED" if ok else "FAILED"
-            print(f"[{status}] {rule} @ {sha} ({desc})")
+            print(f"[{status}] {replay.rule} @ {replay.sha} ({replay.description})")
             print(f"         broken exit={broken.returncode} expected_match={matched}: {diag}")
             print(f"         HEAD   exit={fixed.returncode}")
 

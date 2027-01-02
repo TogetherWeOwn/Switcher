@@ -1,4 +1,3 @@
-//! Single-writer local management. No provider transports or credentials.
 mod accounts;
 mod adapters;
 mod codex;
@@ -13,7 +12,7 @@ mod skill;
 mod usage;
 use accounts::now;
 pub use adapters::antigravity_statusline;
-pub use harness::launch_env;
+pub use harness::{launch_env, run_bounded_status};
 pub use lifecycle::InstallPlan;
 use std::path::PathBuf;
 
@@ -77,9 +76,6 @@ fn boolean(value: &Value) -> Result<bool> {
     value.as_bool().ok_or_else(|| "expected a boolean".into())
 }
 
-// Both the embedded API and HTTP use the same validated routes, including
-// phone authorization. Dispatch returns either an immediate JSON payload or a
-// deferred job that the HTTP listener runs after dropping the service lock.
 pub(crate) type Job = Box<dyn FnOnce(Access<'_>) -> Result<Value> + Send>;
 
 pub(crate) enum DispatchOutcome {

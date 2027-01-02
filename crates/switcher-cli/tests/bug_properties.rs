@@ -1,4 +1,3 @@
-//! Property tests for fixed `switcher-cli` bugs (BUG-09, BUG-32).
 mod common;
 use common::{Instance, BIN};
 use proptest::prelude::*;
@@ -16,7 +15,6 @@ fn cfg(cases: u32) -> ProptestConfig {
     }
 }
 
-// BUG-09: SWITCHER_SHIM_TARGET must be stripped from the child environment.
 proptest! {
     #![proptest_config(cfg(16))]
 
@@ -61,7 +59,6 @@ proptest! {
     }
 }
 
-// BUG-32: CLI value-taking options must reject flag-like (-*) tokens with exit code 2.
 proptest! {
     #![proptest_config(cfg(24))]
 

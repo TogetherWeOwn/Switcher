@@ -1,4 +1,3 @@
-//! Switcher-owned Linux Desktop pin store and local session index.
 use super::*;
 use std::collections::BTreeMap;
 use std::fs::{DirBuilder, OpenOptions};

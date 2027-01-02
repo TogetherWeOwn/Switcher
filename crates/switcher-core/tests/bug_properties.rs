@@ -1,5 +1,3 @@
-//! Property tests turning every fixed `switcher-core` bug (BUG-01..BUG-08) into a
-//! randomized behavioral invariant.
 use proptest::prelude::*;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -73,7 +71,6 @@ fn make_account(id: &str) -> AccountRecord {
     rec
 }
 
-// BUG-01: Architecture-specific O_NOFOLLOW must reject symlinked lock and DB files on Linux.
 proptest! {
     #![proptest_config(cfg(24))]
 
@@ -92,11 +89,9 @@ proptest! {
         prop_assert!(FileLock::lock_exclusive_file(&link_lock).is_err());
         prop_assert_eq!(fs::read(&real_lock).unwrap(), payload.clone());
 
-        // Control: regular non-symlink lock path succeeds.
         let ok_lock = dir.0.join(format!("{name}.ok.lock"));
         let _guard = FileLock::try_lock_exclusive_file(&ok_lock).unwrap();
 
-        // Symlinked DB lock file must also reject StateStore::open without clobbering target.
         let db_path = dir.0.join(format!("{name}.db"));
         let db_lock = db_path.with_added_extension("lock");
         let lock_target = dir.0.join(format!("{name}.db.target"));
@@ -107,7 +102,6 @@ proptest! {
     }
 }
 
-// BUG-02: commit_auto_switch must record cooldown on the departing account, never the incoming one.
 proptest! {
     #![proptest_config(cfg(24))]
 
@@ -129,7 +123,14 @@ proptest! {
         let from = AccountId::new(&from_id).unwrap();
         let to = AccountId::new(&to_id).unwrap();
         let rev = store.load_provider_state(provider).unwrap().revision;
-        let rev = store.commit_selection(provider, rev, &from, true, None).unwrap();
+        let rev = store
+            .commit_selection(
+                provider,
+                rev,
+                &from,
+                SelectionIntent::Manual { hold_until: None },
+            )
+            .unwrap();
 
         let until = Timestamp(now + cooldown_secs);
         store.commit_auto_switch(provider, rev, &to, until).unwrap();
@@ -142,8 +143,6 @@ proptest! {
     }
 }
 
-// BUG-03: FileLock::drop must explicitly unlock flock before closing fd so a forked child
-// inheriting the open file description cannot retain the lock after Drop.
 proptest! {
     #![proptest_config(cfg(12))]
 
@@ -176,11 +175,9 @@ proptest! {
         // SAFETY: parent closes read end of pipe.
         unsafe { libc::close(pipe_fds[0]) };
 
-        // Drop the FileLock while the forked child still holds the inherited open file description.
         drop(guard);
         let reacquired = FileLock::try_lock_exclusive_file(&lock_path);
 
-        // Release and reap the child before asserting so we never leak a child process on failure.
         // SAFETY: closing write end unblocks child's read; waitpid reaps pid.
         unsafe {
             libc::close(pipe_fds[1]);
@@ -195,7 +192,6 @@ proptest! {
     }
 }
 
-// BUG-04: StagedFile::write must enforce exact requested permissions even under UMask=0077.
 #[test]
 fn prop_bug04_staged_file_mode_immune_to_umask() {
     if std::env::var_os("SWITCHER_PROP_UMASK_ISOLATED").is_none() {
@@ -236,7 +232,6 @@ fn prop_bug04_staged_file_mode_immune_to_umask() {
         .unwrap();
 }
 
-// BUG-05: Core selection SQL must reject needs_relogin, inactive, or unbound accounts.
 proptest! {
     #![proptest_config(cfg(32))]
 
@@ -253,7 +248,14 @@ proptest! {
         let healthy = AccountId::new("healthy").unwrap();
         store.upsert_account(provider, &make_account("healthy"), Some("profile:/tmp/h")).unwrap();
         let rev = store.load_provider_state(provider).unwrap().revision;
-        let rev = store.commit_selection(provider, rev, &healthy, true, None).unwrap();
+        let rev = store
+            .commit_selection(
+                provider,
+                rev,
+                &healthy,
+                SelectionIntent::Manual { hold_until: None },
+            )
+            .unwrap();
 
         let cand_id = AccountId::new(format!("cand-{cand_slug}")).unwrap();
         let mut rec = AccountRecord::new(cand_id.clone());
@@ -266,7 +268,12 @@ proptest! {
 
         let before = store.load_provider_state(provider).unwrap();
         let eligible = !inactive && has_binding && !needs_relogin;
-        let result = store.commit_selection(provider, before.revision, &cand_id, true, None);
+        let result = store.commit_selection(
+            provider,
+            before.revision,
+            &cand_id,
+            SelectionIntent::Manual { hold_until: None },
+        );
         if eligible {
             prop_assert!(result.is_ok());
             prop_assert_eq!(store.load_provider_state(provider).unwrap().active, Some(cand_id));
@@ -279,7 +286,6 @@ proptest! {
     }
 }
 
-// BUG-06: SnapshotReader::read_launch_snapshot must read routing flags and selection atomically.
 proptest! {
     #![proptest_config(cfg(8))]
 
@@ -294,7 +300,12 @@ proptest! {
             .unwrap();
         let rev = writer.load_provider_state(Provider::Antigravity).unwrap().revision;
         writer
-            .commit_selection(Provider::Antigravity, rev, &a, true, None)
+            .commit_selection(
+                Provider::Antigravity,
+                rev,
+                &a,
+                SelectionIntent::Manual { hold_until: None },
+            )
             .unwrap();
         writer
             .set_settings(&[
@@ -370,7 +381,6 @@ proptest! {
                     thread::yield_now();
                 }
             }
-            // Ensure readers observe both committed states before ending.
             let mut extra = 0usize;
             while !(saw_state_a.load(Ordering::Acquire) && saw_state_b.load(Ordering::Acquire))
                 && extra < 200
@@ -400,8 +410,6 @@ proptest! {
     }
 }
 
-// BUG-07: Opening an existing v1 database must reconcile any missing providers or default settings
-// without clobbering existing custom settings or surviving account records.
 proptest! {
     #![proptest_config(cfg(24))]
 
@@ -474,9 +482,6 @@ proptest! {
     }
 }
 
-// BUG-08: resolve_target must reject shebang and /usr/bin/env self-references, search
-// antigravity/agy aliases, prefer NotFile/NotExecutable over SelfReference, and preserve
-// fallback resolution when PATH is unset.
 proptest! {
     #![proptest_config(cfg(24))]
 
@@ -491,7 +496,6 @@ proptest! {
         let dir = TempDir::new("bug08");
         let self_exe = fs::canonicalize("/proc/self/exe").unwrap();
 
-        // (a) Wrapper script whose shebang points to our own executable (directly or via /usr/bin/env).
         let self_dir = dir.0.join("self_dir");
         let bad_dir = dir.0.join("bad_dir");
         let good_dir = dir.0.join("good_dir");
@@ -512,13 +516,10 @@ proptest! {
         fs::write(&wrapper, shebang).unwrap();
         fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
 
-        // With shim ahead of wrapper on PATH, resolve_target must reject the shebang self-reference.
         let loop_path = std::env::join_paths([&self_dir, &wrapper_dir]).unwrap();
         let loop_err = resolve_target(OsStr::new(provider_shim), None, Some(&loop_path)).unwrap_err();
         prop_assert!(loop_err.contains("resolves to the shim"), "err={loop_err}");
 
-        // With a real executable target after the wrapper, resolve_target must skip the wrapper
-        // and resolve the real target.
         let real_bin = good_dir.join(provider_shim);
         fs::write(&real_bin, "#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(&real_bin, fs::Permissions::from_mode(0o700)).unwrap();
@@ -528,7 +529,6 @@ proptest! {
             real_bin
         );
 
-        // (b) Error precedence: unusable (directory or non-executable) must never be shadowed by SelfReference.
         let unusable = bad_dir.join(provider_shim);
         if unusable_is_dir {
             fs::create_dir(&unusable).unwrap();
@@ -553,7 +553,6 @@ proptest! {
             "expected {expected_reason} to beat SelfReference, got: {prec_err}"
         );
 
-        // (c) Antigravity alias fallback: invoking agy finds antigravity and vice versa.
         let alias_dir = dir.0.join("alias_dir");
         fs::create_dir(&alias_dir).unwrap();
         let (invoked, installed) = if agy_primary {

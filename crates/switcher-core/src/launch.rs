@@ -54,6 +54,27 @@ fn id(m: &Metadata) -> (u64, u64) {
     (m.dev(), m.ino())
 }
 
+#[derive(Debug)]
+enum TargetError {
+    NotFound(PathBuf),
+    SelfReference(PathBuf),
+    NotRegularFile(PathBuf),
+    NotExecutable(PathBuf),
+    Io(PathBuf, io::Error),
+}
+
+impl TargetError {
+    fn into_message(self) -> String {
+        match self {
+            Self::NotFound(path) => format!("harness target not found: {path:?}"),
+            Self::SelfReference(path) => format!("harness target resolves to the shim: {path:?}"),
+            Self::NotRegularFile(path) => format!("harness target is not a regular file: {path:?}"),
+            Self::NotExecutable(path) => format!("harness target is not executable: {path:?}"),
+            Self::Io(path, e) => format!("{path:?}: {e}"),
+        }
+    }
+}
+
 pub fn resolve_target(
     argv0: &OsStr,
     configured: Option<&Path>,
@@ -64,7 +85,7 @@ pub fn resolve_target(
         if !configured.is_absolute() {
             return Err(format!("target path must be absolute: {configured:?}"));
         }
-        return validate(launcher, configured.to_owned(), path);
+        return validate(launcher, configured.to_owned(), path).map_err(TargetError::into_message);
     }
     let Some(provider) = Provider::from_argv0(argv0) else {
         return Err(format!("unknown harness entry point {argv0:?}"));
@@ -94,11 +115,11 @@ fn search(
             };
             match validate(launcher, candidate, path) {
                 Ok(target) => return Ok(target),
-                Err(e) if e.contains("resolves to the shim") => {
-                    self_ref.get_or_insert(e);
+                Err(err @ TargetError::SelfReference(_)) => {
+                    self_ref.get_or_insert(err);
                 }
-                Err(e) if e.contains("not a regular file") || e.contains("not executable") => {
-                    unusable.get_or_insert(e);
+                Err(err @ (TargetError::NotRegularFile(_) | TargetError::NotExecutable(_))) => {
+                    unusable.get_or_insert(err);
                 }
                 Err(_) => (),
             }
@@ -106,6 +127,7 @@ fn search(
     }
     Err(unusable
         .or(self_ref)
+        .map(TargetError::into_message)
         .unwrap_or_else(|| format!("harness target not found: {name:?}")))
 }
 
@@ -113,29 +135,29 @@ fn validate(
     launcher: (u64, u64),
     path: PathBuf,
     search: Option<&OsStr>,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, TargetError> {
     let meta = fs::metadata(&path).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
-            format!("harness target not found: {path:?}")
+            TargetError::NotFound(path.clone())
         } else {
-            format!("{path:?}: {e}")
+            TargetError::Io(path.clone(), e)
         }
     })?;
     if id(&meta) == launcher {
-        return Err(format!("harness target resolves to the shim: {path:?}"));
+        return Err(TargetError::SelfReference(path));
     }
     if !meta.is_file() {
-        return Err(format!("harness target is not a regular file: {path:?}"));
+        return Err(TargetError::NotRegularFile(path));
     }
     if let Err(e) = check_executable(&path) {
         return Err(if e.kind() == io::ErrorKind::PermissionDenied {
-            format!("harness target is not executable: {path:?}")
+            TargetError::NotExecutable(path)
         } else {
-            format!("{path:?}: {e}")
+            TargetError::Io(path, e)
         });
     }
     if script_interpreter(&path, search, launcher) == Some(launcher) {
-        return Err(format!("harness target resolves to the shim: {path:?}"));
+        return Err(TargetError::SelfReference(path));
     }
     Ok(path)
 }

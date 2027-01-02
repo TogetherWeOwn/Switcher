@@ -129,7 +129,6 @@ fn cli_to_sqlite_to_stopped_service_shim() {
             .as_str(),
         b
     );
-    // An unverified local:key placeholder selection must fail loudly instead of silently falling back.
     let shim = service.dir.join("codex-unverified");
     symlink(BIN, &shim).unwrap();
     let failed = Command::new(&shim)
@@ -365,7 +364,6 @@ fn disconnect_after_connect_exits_with_service_unavailable() {
 
 #[test]
 fn cli_rejects_unknown_flags_as_option_values_and_matches_help() {
-    // Replays PR #27 (9b67802 -> 0ce7d03 -> 354a310): flags must never be swallowed as values.
     let fixture = Instance::new("strict-flags");
     for bad in [
         &["add-key", "codex", "--key", "--unexpected"][..],

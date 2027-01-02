@@ -1,4 +1,3 @@
-//! Linux keep-awake inhibitor and host/per-app load readings from /proc and /sys.
 use super::*;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
@@ -731,7 +730,10 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    // BUG-31: Per-app metrics report DRM GPU utilization from /proc/<pid>/fdinfo bounded in [0, 100].
+    fn proc_stat_with_rss_pages(pid: u32, comm: &str, rss_pages: u64) -> String {
+        format!("{pid} ({comm}) S 1 1 1 0 -1 0 0 0 0 0 10 5 0 0 20 0 1 0 100 0 {rss_pages} 0\n")
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig {
             cases: 32,
@@ -758,12 +760,8 @@ mod tests {
             let pid_dir = proc_dir.join("4242");
             let fdinfo = pid_dir.join("fdinfo");
             std::fs::create_dir_all(&fdinfo).unwrap();
-            // Minimal valid /proc/<pid>/stat with 24+ fields and rss=100 pages.
-            std::fs::write(
-                pid_dir.join("stat"),
-                "4242 (renderer) S 1 1 1 0 -1 0 0 0 0 0 10 5 0 0 20 0 1 0 100 0 100 0\n",
-            )
-            .unwrap();
+            std::fs::write(pid_dir.join("stat"), proc_stat_with_rss_pages(4242, "renderer", 100))
+                .unwrap();
 
             let format_entry = |ns: u64, cyc: u64, tot: u64| {
                 if use_cycles {

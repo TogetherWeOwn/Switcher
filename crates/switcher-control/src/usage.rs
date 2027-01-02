@@ -1,4 +1,3 @@
-//! Local harness usage archive (Codex, Claude, Grok JSONL), insights, and quota forecasts.
 use super::*;
 use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
@@ -811,12 +810,29 @@ fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> switcher_core::Re
     }
 }
 
+const FORK_REPLAY_WINDOW_MS: i64 = 1_000;
+
 #[derive(Default)]
 struct ScanState {
     model: Option<String>,
     session: Option<String>,
     saw_meta: bool,
     fork_anchor_ms: Option<i64>,
+}
+
+impl ScanState {
+    fn suppress_fork_replay(&mut self, ms: i64) -> bool {
+        let Some(anchor) = self.fork_anchor_ms else {
+            return false;
+        };
+        if ms - anchor < FORK_REPLAY_WINDOW_MS {
+            self.fork_anchor_ms = Some(ms);
+            true
+        } else {
+            self.fork_anchor_ms = None;
+            false
+        }
+    }
 }
 
 struct Record {
@@ -985,8 +1001,10 @@ fn parse_codex(v: &Value, state: &mut ScanState) -> Option<Record> {
         }
         "event_msg" if payload["type"] == "token_count" => {
             let info = payload.get("info").filter(|x| x.is_object())?;
-            let session = state.session.as_deref()?;
-            let model = state.model.as_deref().filter(|m| !m.trim().is_empty())?;
+            if state.session.is_none() || state.model.as_deref().is_none_or(|m| m.trim().is_empty())
+            {
+                return None;
+            }
             let tokens = net_tokens(
                 info.get("last_token_usage").filter(|x| x.is_object())?,
                 CODEX_KEYS,
@@ -994,13 +1012,11 @@ fn parse_codex(v: &Value, state: &mut ScanState) -> Option<Record> {
             if processed(tokens) == 0 {
                 return None;
             }
-            if let Some(anchor) = state.fork_anchor_ms {
-                if ms - anchor < 1000 {
-                    state.fork_anchor_ms = Some(ms);
-                    return None;
-                }
-                state.fork_anchor_ms = None;
+            if state.suppress_fork_replay(ms) {
+                return None;
             }
+            let session = state.session.as_deref()?;
+            let model = state.model.as_deref()?;
             let sig = info
                 .get("total_token_usage")
                 .filter(|t| {
@@ -1198,7 +1214,6 @@ mod tests {
         fs::create_dir_all(dir.join(".codex/sessions")).unwrap();
         fs::create_dir_all(dir.join(".grok/sessions/s1")).unwrap();
         let db_path = dir.join("state.usage");
-        // Pre-populate an independently defined legacy 11-column archive BEFORE Archive::open.
         {
             fs::File::create(&db_path).unwrap();
             let conn = Connection::open(&db_path, false).unwrap();
@@ -1224,7 +1239,6 @@ mod tests {
                 .unwrap(),
             1
         );
-        // Codex duplicate total_token_usage + fork replay + zero-token event at 900ms.
         let dup = concat!(
             r#"{"timestamp":"2026-03-01T10:00:00.000Z","type":"session_meta","payload":{"id":"s1"}}"#,
             "\n",
@@ -1289,7 +1303,6 @@ mod tests {
         assert_eq!(m2["tokens"], 40);
         assert!((m2["cost"].as_f64().unwrap() - 0.00007).abs() < 1e-9);
 
-        // Reopen and re-import must be idempotent (0 new records).
         drop(archive);
         let mut reopened = Archive::open(&db_path).unwrap();
         reopened
@@ -1306,9 +1319,71 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    // BUG-30: Codex zero-token events must not slide fork_anchor_ms, blank model names must be
-    // skipped, duplicate total_token_usage counted once, Grok aggregate costUsdTicks allocated
-    // proportionally to unpriced models, and >8 MiB lines rejected without OOM.
+    fn import_codex_fork_fixture(
+        archive: &mut Archive,
+        dir: &Path,
+        in1: u64,
+        out1: u64,
+        in2: u64,
+        out2: u64,
+        zero_events: usize,
+    ) {
+        let tot1 = in1 + out1;
+        let tot2 = tot1 + in2 + out2;
+        let mut codex_lines = String::new();
+        codex_lines.push_str(r#"{"timestamp":"2026-03-01T10:00:05.000Z","type":"session_meta","payload":{"id":"s2","forked_from_id":"s1"}}"#);
+        codex_lines.push('\n');
+        codex_lines.push_str(r#"{"timestamp":"2026-03-01T10:00:05.050Z","type":"turn_context","payload":{"model":"   "}}"#);
+        codex_lines.push('\n');
+        codex_lines.push_str(r#"{"timestamp":"2026-03-01T10:00:05.075Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":777,"output_tokens":111},"total_token_usage":{"input_tokens":777,"output_tokens":111,"total_tokens":888}}}}"#);
+        codex_lines.push('\n');
+        codex_lines.push_str(r#"{"timestamp":"2026-03-01T10:00:05.100Z","type":"turn_context","payload":{"model":"gpt-5"}}"#);
+        codex_lines.push('\n');
+        codex_lines.push_str(&format!(
+            r#"{{"timestamp":"2026-03-01T10:00:05.200Z","type":"event_msg","payload":{{"type":"token_count","info":{{"last_token_usage":{{"input_tokens":{in1},"output_tokens":{out1}}},"total_token_usage":{{"input_tokens":{in1},"output_tokens":{out1},"total_tokens":{tot1}}}}}}}}}"#
+        ));
+        codex_lines.push('\n');
+        for z in 0..zero_events {
+            let ms = 350 + z * 150;
+            codex_lines.push_str(&format!(
+                r#"{{"timestamp":"2026-03-01T10:00:05.{ms:03}Z","type":"event_msg","payload":{{"type":"token_count","info":{{"last_token_usage":{{"input_tokens":0,"output_tokens":0}},"total_token_usage":{{"input_tokens":{in1},"output_tokens":{out1},"total_tokens":{tot1}}}}}}}}}"#
+            ));
+            codex_lines.push('\n');
+        }
+        let real_turn = format!(
+            r#"{{"timestamp":"2026-03-01T10:00:06.200Z","type":"event_msg","payload":{{"type":"token_count","info":{{"last_token_usage":{{"input_tokens":{in2},"output_tokens":{out2}}},"total_token_usage":{{"input_tokens":{},"output_tokens":{},"total_tokens":{tot2}}}}}}}}}"#,
+            in1 + in2,
+            out1 + out2
+        );
+        codex_lines.push_str(&real_turn);
+        codex_lines.push('\n');
+        codex_lines.push_str(&real_turn.replace("06.200Z", "06.500Z"));
+        codex_lines.push('\n');
+
+        let codex_p = dir.join("fork.jsonl");
+        fs::write(&codex_p, &codex_lines).unwrap();
+        archive
+            .import_file("box", Provider::Codex, &codex_p)
+            .unwrap();
+    }
+
+    fn import_grok_cost_fixture(
+        archive: &mut Archive,
+        dir: &Path,
+        m1_in: u64,
+        m2_in: u64,
+        m3_in: u64,
+        m1_ticks: i64,
+        total_ticks: i64,
+    ) {
+        let grok_line = format!(
+            r#"{{"timestamp":1772359210,"params":{{"sessionId":"g1","update":{{"sessionUpdate":"turn_completed","prompt_id":"p1","usage":{{"costUsdTicks":{total_ticks},"modelUsage":{{"m1":{{"inputTokens":{m1_in},"outputTokens":0,"costUsdTicks":{m1_ticks}}},"m2":{{"inputTokens":{m2_in},"outputTokens":0}},"m3":{{"inputTokens":{m3_in},"outputTokens":0}}}}}}}}}}}}"#
+        );
+        let grok_p = dir.join("grok.jsonl");
+        fs::write(&grok_p, format!("{grok_line}\n")).unwrap();
+        archive.import_file("box", Provider::Grok, &grok_p).unwrap();
+    }
+
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig {
             cases: 20,
@@ -1336,57 +1411,9 @@ mod tests {
             fs::create_dir_all(&dir).unwrap();
             let mut archive = Archive::open(dir.join("usage.db")).unwrap();
 
-            // (a) Codex fork session: anchor at t=5.000s, fork replay at t=5.200s (suppressed),
-            // 1..=4 zero-token events at 5.350s..5.950s (must NOT slide anchor), then a real turn
-            // at t=6.200s (>= 1000ms after 5.000s anchor, < 1000ms after last zero-token event!).
-            let tot1 = in1 + out1;
-            let tot2 = tot1 + in2 + out2;
-            let mut codex_lines = String::new();
-            codex_lines.push_str(r#"{"timestamp":"2026-03-01T10:00:05.000Z","type":"session_meta","payload":{"id":"s2","forked_from_id":"s1"}}"#);
-            codex_lines.push('\n');
-            // Blank/whitespace model token event must be skipped before real model turns.
-            codex_lines.push_str(r#"{"timestamp":"2026-03-01T10:00:05.050Z","type":"turn_context","payload":{"model":"   "}}"#);
-            codex_lines.push('\n');
-            codex_lines.push_str(r#"{"timestamp":"2026-03-01T10:00:05.075Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":777,"output_tokens":111},"total_token_usage":{"input_tokens":777,"output_tokens":111,"total_tokens":888}}}}"#);
-            codex_lines.push('\n');
-            codex_lines.push_str(r#"{"timestamp":"2026-03-01T10:00:05.100Z","type":"turn_context","payload":{"model":"gpt-5"}}"#);
-            codex_lines.push('\n');
-            // Fork replay within 1000ms of anchor -> suppressed.
-            codex_lines.push_str(&format!(
-                r#"{{"timestamp":"2026-03-01T10:00:05.200Z","type":"event_msg","payload":{{"type":"token_count","info":{{"last_token_usage":{{"input_tokens":{in1},"output_tokens":{out1}}},"total_token_usage":{{"input_tokens":{in1},"output_tokens":{out1},"total_tokens":{tot1}}}}}}}}}"#
-            ));
-            codex_lines.push('\n');
-            for z in 0..zero_events {
-                let ms = 350 + z * 150;
-                codex_lines.push_str(&format!(
-                    r#"{{"timestamp":"2026-03-01T10:00:05.{ms:03}Z","type":"event_msg","payload":{{"type":"token_count","info":{{"last_token_usage":{{"input_tokens":0,"output_tokens":0}},"total_token_usage":{{"input_tokens":{in1},"output_tokens":{out1},"total_tokens":{tot1}}}}}}}}}"#
-                ));
-                codex_lines.push('\n');
-            }
-            // Real turn at 6.200s (>= 1000ms after 5.000s anchor, but < 1000ms after zero-token events!).
-            let real_turn = format!(
-                r#"{{"timestamp":"2026-03-01T10:00:06.200Z","type":"event_msg","payload":{{"type":"token_count","info":{{"last_token_usage":{{"input_tokens":{in2},"output_tokens":{out2}}},"total_token_usage":{{"input_tokens":{},"output_tokens":{},"total_tokens":{tot2}}}}}}}}}"#,
-                in1 + in2,
-                out1 + out2
-            );
-            codex_lines.push_str(&real_turn);
-            codex_lines.push('\n');
-            // Duplicate total_token_usage snapshot must be deduplicated.
-            codex_lines.push_str(&real_turn.replace("06.200Z", "06.500Z"));
-            codex_lines.push('\n');
-
-            let codex_p = dir.join("fork.jsonl");
-            fs::write(&codex_p, &codex_lines).unwrap();
-            archive.import_file("box", Provider::Codex, &codex_p).unwrap();
-
-            // (b) Grok aggregate costUsdTicks proportional allocation across priced + unpriced models.
+            import_codex_fork_fixture(&mut archive, &dir, in1, out1, in2, out2, zero_events);
             let total_ticks = m1_ticks + rem_ticks;
-            let grok_line = format!(
-                r#"{{"timestamp":1772359210,"params":{{"sessionId":"g1","update":{{"sessionUpdate":"turn_completed","prompt_id":"p1","usage":{{"costUsdTicks":{total_ticks},"modelUsage":{{"m1":{{"inputTokens":{m1_in},"outputTokens":0,"costUsdTicks":{m1_ticks}}},"m2":{{"inputTokens":{m2_in},"outputTokens":0}},"m3":{{"inputTokens":{m3_in},"outputTokens":0}}}}}}}}}}}}"#
-            );
-            let grok_p = dir.join("grok.jsonl");
-            fs::write(&grok_p, format!("{grok_line}\n")).unwrap();
-            archive.import_file("box", Provider::Grok, &grok_p).unwrap();
+            import_grok_cost_fixture(&mut archive, &dir, m1_in, m2_in, m3_in, m1_ticks, total_ticks);
 
             let at = Timestamp(1_772_400_000);
             let codex_days = archive
@@ -1395,7 +1422,6 @@ mod tests {
             let tokens = archive.insights_json(None, at, &["tokens"]).unwrap();
             let _ = fs::remove_dir_all(&dir);
 
-            // Real turn (in2 + out2) survives zero-token events; blank model and duplicates skipped.
             proptest::prop_assert_eq!(codex_days["days"][0]["tokens"].as_u64(), Some(in2 + out2));
             let grok_row = tokens["provider"]
                 .as_array()
@@ -1412,7 +1438,6 @@ mod tests {
                 got_usd,
                 expected_usd
             );
-            // Verify per-model proportional allocation across priced m1 and unpriced m2/m3.
             let models = tokens["model"].as_array().unwrap();
             let model_cost = |name: &str| -> f64 {
                 models
@@ -1432,7 +1457,6 @@ mod tests {
         }
     }
 
-    // BUG-30b: Usage ingestion drops lines above the 8 MiB cap without losing surrounding events.
     proptest::proptest! {
         #![proptest_config(proptest::test_runner::Config {
             cases: 4,

@@ -247,8 +247,12 @@ impl Service {
                     .manual_hold_until
                     .filter(|&t| t > time)
                     .or_else(|| manual_hold_until(a, time));
-                self.store
-                    .commit_selection(p, s.revision, &id, true, hold)?;
+                self.store.commit_selection(
+                    p,
+                    s.revision,
+                    &id,
+                    SelectionIntent::Manual { hold_until: hold },
+                )?;
                 if let Some(from) = s.active.filter(|from| from != &id) {
                     self.archive()?.record_switch(p, &from, &id, time)?;
                 }

@@ -1,8 +1,10 @@
-//! Property tests turning fixed `switcher-control` bugs into randomized behavioral invariants.
+mod common;
+
 use argon2::PasswordHash;
 use proptest::prelude::*;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs::{self, DirBuilder};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -13,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 use switcher_control::{launch_env, request, serve, LocalToken, Service};
-use switcher_core::{AccountId, AccountRecord, Provider, StateStore};
+use switcher_core::{AccountId, AccountRecord, Provider, SelectionIntent, StateStore};
 
 struct Fixture(PathBuf);
 
@@ -82,7 +84,12 @@ fn select_binding(db: &Path, provider: Provider, id_str: &str, binding: &str) ->
     store.upsert_account(provider, &rec, Some(binding)).unwrap();
     let rev = store.load_provider_state(provider).unwrap().revision;
     store
-        .commit_selection(provider, rev, &id, true, None)
+        .commit_selection(
+            provider,
+            rev,
+            &id,
+            SelectionIntent::Manual { hold_until: None },
+        )
         .unwrap();
     id
 }
@@ -103,27 +110,14 @@ fn stop_server(addr: SocketAddr, db: &Path, server: thread::JoinHandle<()>) {
     server.join().unwrap();
 }
 
-// BUG-10: launch_env returns Ok(None) when handed_back, fails loud on corrupt DB or simulated
-// bindings, and requires owner r+x (0o500) with no group/world write bits.
 #[test]
 fn prop_bug10_launch_env_fail_loud_precedence_and_profile_perms() {
-    if std::env::var_os("SWITCHER_PROP_BUG10_ISOLATED").is_none() {
-        let out = Command::new(std::env::current_exe().unwrap())
-            .env_clear()
-            .env("SWITCHER_PROP_BUG10_ISOLATED", "1")
-            .args([
-                "--exact",
-                "prop_bug10_launch_env_fail_loud_precedence_and_profile_perms",
-                "--nocapture",
-            ])
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && stdout.contains("1 passed"),
-            "isolated bug10 failed:\nstdout={stdout}\nstderr={}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    if common::reexec_isolated::<&str, &str, _>(
+        "SWITCHER_PROP_BUG10_ISOLATED",
+        "prop_bug10_launch_env_fail_loud_precedence_and_profile_perms",
+        true,
+        [],
+    ) {
         return;
     }
 
@@ -197,7 +191,6 @@ fn prop_bug10_launch_env_fail_loud_precedence_and_profile_perms() {
         .unwrap();
 }
 
-// BUG-11: Antigravity switching must be active if and only if agy.mode is explicitly "multi".
 proptest! {
     #![proptest_config(cfg(24))]
 
@@ -243,27 +236,14 @@ proptest! {
     }
 }
 
-// BUG-12: Managed launch must strip every provider auth override var using an independent oracle
-// while preserving unrelated environment variables.
 #[test]
 fn prop_bug12_managed_launch_strips_auth_env_overrides() {
-    if std::env::var_os("SWITCHER_PROP_BUG12_ISOLATED").is_none() {
-        let out = Command::new(std::env::current_exe().unwrap())
-            .env_clear()
-            .env("SWITCHER_PROP_BUG12_ISOLATED", "1")
-            .args([
-                "--exact",
-                "prop_bug12_managed_launch_strips_auth_env_overrides",
-                "--nocapture",
-            ])
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && stdout.contains("1 passed"),
-            "isolated bug12 property failed:\nstdout={stdout}\nstderr={}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    if common::reexec_isolated::<&str, &str, _>(
+        "SWITCHER_PROP_BUG12_ISOLATED",
+        "prop_bug12_managed_launch_strips_auth_env_overrides",
+        true,
+        [],
+    ) {
         return;
     }
 
@@ -344,8 +324,6 @@ fn prop_bug12_managed_launch_strips_auth_env_overrides() {
         .unwrap();
 }
 
-// BUG-13: LocalToken must enforce 0600 non-symlink files, and client request() must reject
-// truncated or mismatched Content-Length responses.
 proptest! {
     #![proptest_config(cfg(16))]
 
@@ -360,14 +338,12 @@ proptest! {
         let token_path = db.with_added_extension("token");
         prop_assert!(LocalToken::load_or_create(&db).is_ok());
 
-        // Any group/other permission bit on token file must be rejected.
         let bad_mode = 0o600 | bad_group_other;
         fs::set_permissions(&token_path, fs::Permissions::from_mode(bad_mode)).unwrap();
         prop_assert!(LocalToken::load_or_create(&db).is_err());
         fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
         prop_assert!(LocalToken::load_or_create(&db).is_ok());
 
-        // Truncated HTTP response (actual_len < declared_len) must return 503.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let body = "x".repeat(actual_len);
@@ -387,7 +363,6 @@ proptest! {
         server.join().unwrap();
         prop_assert_eq!(err.status, 503);
 
-        // Symlinked token file must be rejected.
         let real = f.0.join("real-token");
         fs::rename(&token_path, &real).unwrap();
         symlink(&real, &token_path).unwrap();
@@ -395,8 +370,6 @@ proptest! {
     }
 }
 
-// BUG-14: Early HTTP 401/403/413 rejections with large unread bodies must half-close and drain
-// cleanly so clients read the JSON error response instead of receiving TCP RST.
 proptest! {
     #![proptest_config(cfg(8))]
 
@@ -441,7 +414,6 @@ proptest! {
     }
 }
 
-// BUG-15: Password authentication must store Argon2id PHC hashes with unique per-hash salts.
 proptest! {
     #![proptest_config(cfg(6))]
 
@@ -491,7 +463,6 @@ proptest! {
             .remove("auth.password_hash")
             .unwrap();
 
-        // Set the exact same password again and verify a fresh unique Argon2id salt is generated.
         let (addr2, server2) = start_server(&f);
         let post2 = |path: &str, bearer: &str, body: Value| -> u16 {
             let mut s = TcpStream::connect(addr2).unwrap();
@@ -533,8 +504,6 @@ proptest! {
     }
 }
 
-// BUG-16: HTTP responses must accept repeated non-singular headers while rejecting duplicate
-// singular headers or Transfer-Encoding; HTTP requests must reject ALL duplicate headers.
 proptest! {
     #![proptest_config(cfg(16))]
 
@@ -549,7 +518,6 @@ proptest! {
         let db = f.db();
         LocalToken::load_or_create(&db).unwrap();
 
-        // (a) Response with repeated non-singular headers must be accepted by request().
         let body = r#"{"ok":true}"#;
         let ok_resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{non_singular}: {v1}\r\n{non_singular}: {v2}\r\nContent-Length: {}\r\n\r\n{body}",
@@ -570,7 +538,6 @@ proptest! {
         t1.join().unwrap();
         prop_assert_eq!(got.unwrap(), json!({"ok": true}));
 
-        // (b) Response with duplicate singular header must be rejected (503).
         let bad_resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{singular}: {v1}\r\n{singular}: {v2}\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
@@ -590,7 +557,6 @@ proptest! {
         t2.join().unwrap();
         prop_assert_eq!(bad_err.status, 502);
 
-        // (c) Request to server with repeated non-singular header must be rejected with 400.
         let (addr, server) = start_server(&f);
         let token = fs::read_to_string(db.with_added_extension("token")).unwrap();
         let mut sock = TcpStream::connect(addr).unwrap();
@@ -607,8 +573,6 @@ proptest! {
     }
 }
 
-// BUG-17: /phone/api/state must use positive projection (strictly revision, providers, accounts)
-// and never expose settings or secrets stored in settings.
 proptest! {
     #![proptest_config(cfg(24))]
 
@@ -657,8 +621,6 @@ proptest! {
     }
 }
 
-// BUG-18: Typed DispatchOutcome runs deferred jobs cleanly while failing or phone routes
-// never execute or leak another request's deferred job.
 #[test]
 fn prop_bug18_dispatch_errors_never_leak_deferred_jobs() {
     if std::env::var_os("SWITCHER_PROP_BUG18_ISOLATED").is_none() {
@@ -674,23 +636,14 @@ fn prop_bug18_dispatch_errors_never_leak_deferred_jobs() {
         )
         .unwrap();
         fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
-        let out = Command::new(std::env::current_exe().unwrap())
-            .env_clear()
-            .env("SWITCHER_PROP_BUG18_ISOLATED", "1")
-            .env("SWITCHER_CODEX_BIN", &stub)
-            .env("SWITCHER_BUG18_CALLS", &calls)
-            .args([
-                "--exact",
-                "prop_bug18_dispatch_errors_never_leak_deferred_jobs",
-                "--nocapture",
-            ])
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && stdout.contains("1 passed"),
-            "isolated bug18 failed:\nstdout={stdout}\nstderr={}",
-            String::from_utf8_lossy(&out.stderr)
+        common::reexec_isolated(
+            "SWITCHER_PROP_BUG18_ISOLATED",
+            "prop_bug18_dispatch_errors_never_leak_deferred_jobs",
+            true,
+            [
+                ("SWITCHER_CODEX_BIN", OsString::from(&stub)),
+                ("SWITCHER_BUG18_CALLS", OsString::from(&calls)),
+            ],
         );
         return;
     }
@@ -800,8 +753,6 @@ fn prop_bug18_dispatch_errors_never_leak_deferred_jobs() {
         .unwrap();
 }
 
-// BUG-19: start_login must deduplicate matching idempotency keys, reject mismatched params with
-// 409, and evict closed logins FIFO above 64 while retaining all pending sessions.
 proptest! {
     #![proptest_config(cfg(12))]
 
@@ -876,32 +827,25 @@ proptest! {
     }
 }
 
-// BUG-20: Managed reauth must reject simulated login on profile-backed accounts with 409, and
-// allow harness: true reauth in the existing profile dir without overwriting the profile: binding.
 #[test]
 fn prop_bug20_managed_reauth_preserves_profile_and_rejects_simulated() {
     if std::env::var_os("SWITCHER_PROP_BUG20_ISOLATED").is_none() {
         let f = Fixture::new("bug20-stub");
-        let mut cmd = Command::new(std::env::current_exe().unwrap());
-        cmd.env_clear()
-            .env("SWITCHER_PROP_BUG20_ISOLATED", "1")
-            .args([
-                "--exact",
-                "prop_bug20_managed_reauth_preserves_profile_and_rejects_simulated",
-                "--nocapture",
-            ]);
+        let mut envs: Vec<(String, OsString)> = Vec::new();
         for p in Provider::ALL {
             let bin = f.0.join(p.as_str());
             fs::write(&bin, "#!/bin/sh\necho reauth-ok\nexit 0\n").unwrap();
             fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
-            cmd.env(format!("SWITCHER_{}_BIN", p.as_str().to_uppercase()), bin);
+            envs.push((
+                format!("SWITCHER_{}_BIN", p.as_str().to_uppercase()),
+                bin.into_os_string(),
+            ));
         }
-        let out = cmd.output().unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && stdout.contains("1 passed"),
-            "isolated bug20 failed:\nstdout={stdout}\nstderr={}",
-            String::from_utf8_lossy(&out.stderr)
+        common::reexec_isolated(
+            "SWITCHER_PROP_BUG20_ISOLATED",
+            "prop_bug20_managed_reauth_preserves_profile_and_rejects_simulated",
+            true,
+            envs,
         );
         return;
     }
@@ -916,7 +860,6 @@ fn prop_bug20_managed_reauth_preserves_profile_and_rejects_simulated() {
             let id = select_binding(&f.db(), provider, &acct_slug, &expected_binding);
             let mut service = Service::new(StateStore::open(f.db()).unwrap());
 
-            // Simulated reauth on profile-backed account must fail with 409.
             let sim_err = service
                 .handle(
                     "POST",
@@ -926,7 +869,6 @@ fn prop_bug20_managed_reauth_preserves_profile_and_rejects_simulated() {
                 .unwrap_err();
             prop_assert_eq!(sim_err.status, 409);
 
-            // Managed reauth with harness: true must succeed and keep the exact profile: binding.
             let started = service
                 .handle(
                     "POST",
@@ -956,8 +898,6 @@ fn prop_bug20_managed_reauth_preserves_profile_and_rejects_simulated() {
         .unwrap();
 }
 
-// BUG-22: Reset confirmation requires all 4 fields, rejects stale revisions and corrupt
-// persisted receipts with zero credit consumption, and succeeds on a clean confirmation.
 #[test]
 fn prop_bug22_reset_confirmation_strict_fields_and_receipts() {
     if std::env::var_os("SWITCHER_PROP_BUG22_ISOLATED").is_none() {
@@ -974,24 +914,15 @@ fn prop_bug22_reset_confirmation_strict_fields_and_receipts() {
         )
         .unwrap();
         fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
-        let out = Command::new(std::env::current_exe().unwrap())
-            .env_clear()
-            .env("SWITCHER_PROP_BUG22_ISOLATED", "1")
-            .env("SWITCHER_CODEX_BIN", &stub)
-            .env("SWITCHER_BUG22_CREDIT", &credit_file)
-            .env("SWITCHER_BUG22_CALLS", &calls_file)
-            .args([
-                "--exact",
-                "prop_bug22_reset_confirmation_strict_fields_and_receipts",
-                "--nocapture",
-            ])
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && stdout.contains("1 passed"),
-            "isolated bug22 failed:\nstdout={stdout}\nstderr={}",
-            String::from_utf8_lossy(&out.stderr)
+        common::reexec_isolated(
+            "SWITCHER_PROP_BUG22_ISOLATED",
+            "prop_bug22_reset_confirmation_strict_fields_and_receipts",
+            true,
+            [
+                ("SWITCHER_CODEX_BIN", OsString::from(&stub)),
+                ("SWITCHER_BUG22_CREDIT", OsString::from(&credit_file)),
+                ("SWITCHER_BUG22_CALLS", OsString::from(&calls_file)),
+            ],
         );
         return;
     }
@@ -1146,8 +1077,6 @@ fn prop_bug22_reset_confirmation_strict_fields_and_receipts() {
         .unwrap();
 }
 
-// BUG-23: Codex reset authorization allows redeeming any non-first available credit and sends
-// the exact requested creditId once.
 #[test]
 fn prop_bug23_codex_redeems_any_non_first_available_credit() {
     if std::env::var_os("SWITCHER_PROP_BUG23_ISOLATED").is_none() {
@@ -1164,24 +1093,15 @@ fn prop_bug23_codex_redeems_any_non_first_available_credit() {
         )
         .unwrap();
         fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
-        let out = Command::new(std::env::current_exe().unwrap())
-            .env_clear()
-            .env("SWITCHER_PROP_BUG23_ISOLATED", "1")
-            .env("SWITCHER_CODEX_BIN", &stub)
-            .env("SWITCHER_BUG23_CREDITS", &credits_file)
-            .env("SWITCHER_BUG23_CONSUMED", &consumed_file)
-            .args([
-                "--exact",
-                "prop_bug23_codex_redeems_any_non_first_available_credit",
-                "--nocapture",
-            ])
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && stdout.contains("1 passed"),
-            "isolated bug23 failed:\nstdout={stdout}\nstderr={}",
-            String::from_utf8_lossy(&out.stderr)
+        common::reexec_isolated(
+            "SWITCHER_PROP_BUG23_ISOLATED",
+            "prop_bug23_codex_redeems_any_non_first_available_credit",
+            true,
+            [
+                ("SWITCHER_CODEX_BIN", OsString::from(&stub)),
+                ("SWITCHER_BUG23_CREDITS", OsString::from(&credits_file)),
+                ("SWITCHER_BUG23_CONSUMED", OsString::from(&consumed_file)),
+            ],
         );
         return;
     }
@@ -1254,8 +1174,6 @@ fn prop_bug23_codex_redeems_any_non_first_available_credit() {
         .unwrap();
 }
 
-// BUG-25: Skill ownership must compare sha256(SKILL.md) against .switcher.sha256 so prior
-// bundled versions upgrade/remove cleanly while user edits are detected and preserved.
 proptest! {
     #![proptest_config(cfg(16))]
 
@@ -1271,8 +1189,6 @@ proptest! {
         fs::create_dir_all(&dir).unwrap();
         let mut service = Service::new(StateStore::open(f.db()).unwrap());
 
-        // Simulate an older bundled version: SKILL.md matches .switcher.sha256 even though its
-        // bytes differ from the current bundle.
         use sha2::{Digest, Sha256};
         let old_hash = format!("{:x}", Sha256::digest(&old_bundle));
         fs::write(dir.join("SKILL.md"), &old_bundle).unwrap();
@@ -1291,7 +1207,6 @@ proptest! {
         prop_assert_eq!(&status["installed"], true);
         prop_assert_eq!(&status["modified"], false);
 
-        // Upgrading from the older bundled version must succeed.
         let upgraded = service
             .handle(
                 "POST",
@@ -1305,7 +1220,6 @@ proptest! {
             include_str!("../../../skill/SKILL.md")
         );
 
-        // User edit breaks hash match -> must report modified: true and refuse install/remove.
         fs::write(dir.join("SKILL.md"), &user_edit).unwrap();
         let mod_status = service
             .handle(

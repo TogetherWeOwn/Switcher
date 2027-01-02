@@ -10,6 +10,10 @@ use std::thread;
 use switcher_core::*;
 use switcher_core::{SnapshotReader, StateError, StateStore};
 
+fn manual(hold_until: Option<Timestamp>) -> SelectionIntent {
+    SelectionIntent::Manual { hold_until }
+}
+
 const P: Provider = Provider::Claude;
 const NOW: Timestamp = Timestamp(1000);
 struct Fixture(PathBuf);
@@ -41,7 +45,7 @@ impl Fixture {
         }
         let rev = writer.load_provider_state(P).unwrap().revision;
         let rev = writer
-            .commit_selection(P, rev, &id("a"), true, None)
+            .commit_selection(P, rev, &id("a"), manual(None))
             .unwrap();
         (writer, rev)
     }
@@ -206,7 +210,7 @@ fn independent_snapshots_survive_service_restart() {
     let f = Fixture::new();
     let (mut w, rev) = f.pair();
     let expected = w
-        .commit_selection(P, rev, &id("b"), true, Some(Timestamp(4600)))
+        .commit_selection(P, rev, &id("b"), manual(Some(Timestamp(4600))))
         .unwrap();
     drop(w);
     let mut reader = f.reader();
@@ -218,7 +222,7 @@ fn independent_snapshots_survive_service_restart() {
     assert_eq!(snapshot.manual_hold_until, Some(Timestamp(4600)));
     let mut w = f.open();
     assert_eq!(w.load_provider_state(P).unwrap().hand_picked, Some(id("b")));
-    w.commit_selection(P, expected, &id("a"), true, None)
+    w.commit_selection(P, expected, &id("a"), manual(None))
         .unwrap();
     assert_eq!(reader.read_selection(P).unwrap().active, Some(id("a")));
 }
@@ -230,12 +234,12 @@ fn stale_cas_and_duplicate_pick_change_nothing() {
     let prior = w.load_provider_state(P).unwrap();
     let stale = Revision(rev.0 - 1);
     assert!(matches!(
-        w.commit_selection(P, stale, &id("b"), true, None),
+        w.commit_selection(P, stale, &id("b"), manual(None)),
         Err(StateError::Conflict { expected, actual }) if expected == stale && actual == rev
     ));
     assert_eq!(w.load_provider_state(P).unwrap(), prior);
     assert_eq!(
-        w.commit_selection(P, rev, &id("a"), true, None).unwrap(),
+        w.commit_selection(P, rev, &id("a"), manual(None)).unwrap(),
         rev
     );
     assert_eq!(w.load_provider_state(P).unwrap(), prior);
@@ -246,7 +250,7 @@ fn observations_cannot_cross_a_pick_removal_or_reenrollment() {
     let f = Fixture::new();
     let (mut w, rev) = f.pair();
     let old = w.load_provider_state(P).unwrap().accounts[0].account_revision;
-    w.commit_selection(P, rev, &id("b"), true, None).unwrap();
+    w.commit_selection(P, rev, &id("b"), manual(None)).unwrap();
     let before = w.load_provider_state(P).unwrap();
     assert!(!w
         .record_observation(&id("a"), old, &windows(), NOW)
@@ -322,13 +326,13 @@ fn deactivation_keeps_policy_removal_clears_selection_and_policy() {
     assert_eq!(state.accounts[0].reserve, reserve);
     assert_eq!(state.accounts[0].end_date, Some(today));
     assert!(matches!(
-        w.commit_selection(P, state.revision, &id("a"), true, None),
+        w.commit_selection(P, state.revision, &id("a"), manual(None)),
         Err(StateError::NotFound)
     ));
     assert_eq!(w.load_provider_state(P).unwrap(), state);
     w.set_inactive(&id("a"), false, NOW, &ends).unwrap();
     let rev = w.load_provider_state(P).unwrap().revision;
-    w.commit_selection(P, rev, &id("a"), true, None).unwrap();
+    w.commit_selection(P, rev, &id("a"), manual(None)).unwrap();
     w.remove_account(&id("a"), NOW, &ends).unwrap();
     let state = w.load_provider_state(P).unwrap();
     assert_eq!(state.active, Some(id("b")));
@@ -404,7 +408,7 @@ fn concurrent_snapshots_never_mix_revision_identity_and_binding() {
         for i in 1..=200 {
             let name = if i % 2 == 0 { "a" } else { "b" };
             let next = writer
-                .commit_selection(P, rev, &id(name), true, None)
+                .commit_selection(P, rev, &id(name), manual(None))
                 .unwrap();
             assert!(next > rev);
             committed.lock().unwrap().insert(next, name);
@@ -453,7 +457,7 @@ fn antigravity_requires_an_explicit_new_pick_after_deactivation() {
         w.upsert_account(p, &account(name), Some(name)).unwrap();
     }
     let rev = w.load_provider_state(p).unwrap().revision;
-    let rev = w.commit_selection(p, rev, &id("a"), true, None).unwrap();
+    let rev = w.commit_selection(p, rev, &id("a"), manual(None)).unwrap();
     let before = w.load_provider_state(p).unwrap();
     assert!(matches!(
         w.commit_auto_switch(p, rev, &id("b"), NOW),
@@ -465,7 +469,7 @@ fn antigravity_requires_an_explicit_new_pick_after_deactivation() {
     let state = w.load_provider_state(p).unwrap();
     assert_eq!(state.active, None);
     assert_eq!(state.hand_picked, None);
-    w.commit_selection(p, state.revision, &id("b"), true, None)
+    w.commit_selection(p, state.revision, &id("b"), manual(None))
         .unwrap();
     assert_eq!(f.reader().read_selection(p).unwrap().active, Some(id("b")));
 }
@@ -491,7 +495,7 @@ fn successful_observation_clears_health_and_pending_reset_and_invalidates_old_po
         .unwrap());
     let after_obs = w.load_provider_state(P).unwrap();
     assert!(matches!(
-        w.commit_selection(P, before.revision, &id("a"), true, None),
+        w.commit_selection(P, before.revision, &id("a"), manual(None)),
         Err(StateError::Conflict { .. })
     ));
     assert!(matches!(
@@ -519,7 +523,7 @@ fn successful_observation_clears_health_and_pending_reset_and_invalidates_old_po
 }
 
 #[test]
-fn launch_snapshot_relogin_gate_registry_reconcile_and_fs_primitives() {
+fn launch_snapshot_tracks_routing_flags_and_relogin_gate() {
     let f = Fixture::new();
     let mut w = f.open();
     let mut relogin = account("relogin");
@@ -528,14 +532,14 @@ fn launch_snapshot_relogin_gate_registry_reconcile_and_fs_primitives() {
         .unwrap();
     let before = w.load_provider_state(P).unwrap();
     assert!(matches!(
-        w.commit_selection(P, before.revision, &id("relogin"), true, None),
+        w.commit_selection(P, before.revision, &id("relogin"), manual(None)),
         Err(StateError::NotFound)
     ));
     assert_eq!(w.load_provider_state(P).unwrap(), before);
 
     add(&mut w, "ready");
     let rev = w.load_provider_state(P).unwrap().revision;
-    w.commit_selection(P, rev, &id("ready"), true, None)
+    w.commit_selection(P, rev, &id("ready"), manual(None))
         .unwrap();
     let mut reader = f.reader();
     let snap = reader.read_launch_snapshot(P).unwrap();
@@ -556,10 +560,12 @@ fn launch_snapshot_relogin_gate_registry_reconcile_and_fs_primitives() {
     assert!(!snap.codex_managed);
     assert_eq!(snap.agy_mode, AntigravityMode::Multi);
     assert!(snap.agy_mode.allows_multi_switch());
-    drop(reader);
-    drop(w);
+}
 
-    // Simulate an older v1 database missing one provider and one public setting.
+#[test]
+fn v1_reopen_reconciles_missing_providers_and_settings() {
+    let f = Fixture::new();
+    drop(f.open());
     {
         let db = switcher_core::sqlite::Connection::open(&f.path(), false).unwrap();
         db.execute("DELETE FROM providers WHERE provider='copilot'", &[])
@@ -594,9 +600,11 @@ fn launch_snapshot_relogin_gate_registry_reconcile_and_fs_primitives() {
             .map(String::as_str),
         Some("false")
     );
-    drop(w);
+}
 
-    // FileLock unlocks cleanly on Drop and StagedFile applies explicit mode and exact bytes.
+#[test]
+fn file_lock_unlocks_on_drop_and_staged_file_sets_mode() {
+    let f = Fixture::new();
     let lock_path = f.0.join("guard.lock");
     {
         let _guard = FileLock::try_lock_exclusive_file(&lock_path).unwrap();
@@ -614,8 +622,10 @@ fn launch_snapshot_relogin_gate_registry_reconcile_and_fs_primitives() {
         fs::metadata(&dst).unwrap().permissions().mode() & 0o777,
         0o755
     );
+}
 
-    // Independent provider and shim-alias resolution contract.
+#[test]
+fn provider_shims_and_account_bindings_parse_independently() {
     for (shim, expected) in [
         ("claude", Provider::Claude),
         ("codex", Provider::Codex),

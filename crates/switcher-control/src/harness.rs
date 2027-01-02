@@ -422,7 +422,7 @@ fn report(mut cmd: Command, args: &[&str], deadline: Instant) -> Result<Vec<u8>>
     Err(Error::new(409, "official harness report timed out"))
 }
 
-pub(super) fn run_bounded_status(cmd: Command, timeout: Duration) -> Result<bool> {
+pub fn run_bounded_status(cmd: Command, timeout: Duration) -> Result<bool> {
     let deadline = Instant::now() + timeout;
     let mut process = Process::spawn(cmd, false)?;
     while Instant::now() < deadline {
@@ -1036,7 +1036,6 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
 
-    // BUG-21: Bounded subprocess execution times out and kills its entire process group.
     proptest! {
         #![proptest_config(ProptestConfig {
             cases: 6,
@@ -1079,8 +1078,7 @@ mod tests {
                 .and_then(|s| s.trim().parse().ok());
             let mut grandchild_running = false;
             if let Some(pid) = gpid {
-                let is_running = |p: i32| -> bool {
-                    // Distinguish live processes from zombies via /proc/<pid>/stat state field.
+                let is_live_non_zombie = |p: i32| -> bool {
                     let Ok(stat) = fs::read_to_string(format!("/proc/{p}/stat")) else {
                         return false;
                     };
@@ -1090,7 +1088,7 @@ mod tests {
                     state.is_some_and(|s| s != "Z" && s != "X")
                 };
                 for _ in 0..30 {
-                    if !is_running(pid) {
+                    if !is_live_non_zombie(pid) {
                         grandchild_running = false;
                         break;
                     }

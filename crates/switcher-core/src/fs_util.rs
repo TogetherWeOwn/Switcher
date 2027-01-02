@@ -1,5 +1,3 @@
-//! Single-owner filesystem primitives: explicit-unlock advisory locks, atomic staged writes,
-//! and OS-entropy helpers.
 use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -95,8 +93,6 @@ impl StagedFile {
             .create_new(true)
             .open(&path)?;
         let staged = Self(Some(path));
-        // Apply mode explicitly after creation so restrictive umasks (e.g. systemd UMask=0077)
-        // cannot strip required bits on executables or shared assets.
         file.set_permissions(Permissions::from_mode(mode))?;
         file.write_all(contents)?;
         file.sync_all()?;

@@ -140,7 +140,7 @@ impl StateStore {
             _ => return Err(StateError::Invalid("invalid paid plan")),
         };
         self.db.transaction(true, |db| {
-            let rev = generation(db)?;
+            let rev = next_global_generation(db)?;
             let usage = a.usage.parts();
             let reset = &a.reset_state;
             let changed = db.execute(
