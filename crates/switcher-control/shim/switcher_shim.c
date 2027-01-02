@@ -43,8 +43,13 @@ static inline long call(long nr, long a, long b, long c, long d, long e) {
 #endif
 
 // Share the syscall sequences to keep the static shim within two pages.
-static __attribute__((noinline)) long metadata(int fd, const char *path, int flags, struct statx *st) {
-    return call(SYS_statx, fd, (long)path, flags, STATX_BASIC_STATS, (long)st);
+static __attribute__((noinline)) long metadata(int fd, const char *path, int flags,
+                                               unsigned mask, struct statx *st) {
+    return call(SYS_statx, fd, (long)path, flags, mask, (long)st);
+}
+
+static long target_metadata(const char *path, struct statx *st) {
+    return metadata(AT_FDCWD, path, 0, STATX_TYPE | STATX_MODE | STATX_INO, st);
 }
 
 static __attribute__((noinline)) long open_read(int dirfd, const char *path, int flags) {
@@ -55,14 +60,14 @@ static void close_fd(int fd) {
     call(SYS_close, fd, 0, 0, 0, 0);
 }
 
-static long read_link(const char *path, char *buf) {
+static __attribute__((noinline)) long read_link(const char *path, char *buf) {
     long n = call(SYS_readlinkat, AT_FDCWD, (long)path, (long)buf, PATH_MAX, 0);
     if (n <= 0 || n >= PATH_MAX) return -1;
     buf[n] = 0;
     return n;
 }
 
-static void execute(const char *path, char **args, char **envp) {
+static __attribute__((noinline)) void execute(const char *path, char **args, char **envp) {
     call(SYS_execve, (long)path, (long)args, (long)envp, 0, 0);
 }
 
@@ -100,13 +105,14 @@ static bool switcher_path(char *out, bool adjacent) {
     const char *suffix = adjacent ? "switcher" : "bin/switcher";
     long n = read_link("/proc/self/exe", out);
     if (n < 0 || out[0] != '/') return false;
-    size_t dir = parent(out, n);
-    if (!adjacent) {
-        if (dir) dir = parent(out, dir - 1);
-        if (dir) dir = parent(out, dir - 1);
+    size_t dir = n + 1;
+    for (int i = adjacent ? 1 : 3; i; --i) {
+        dir = parent(out, dir - 1);
+        if (!dir) return false;
     }
-    if (!dir || dir + length(suffix) >= PATH_MAX) return false;
-    copy(out + dir, suffix, length(suffix));
+    size_t len = length(suffix);
+    if (dir + len >= PATH_MAX) return false;
+    copy(out + dir, suffix, len);
     return true;
 }
 
@@ -212,7 +218,9 @@ static uint64_t device(const struct statx *st) {
 }
 
 static struct identity identity(const struct statx *st) {
-    return (struct identity){device(st), st->stx_ino};
+    // Only equality matters here. Keep the two device numbers together.
+    uint64_t dev = ((uint64_t)st->stx_dev_minor << 32) | st->stx_dev_major;
+    return (struct identity){dev, st->stx_ino};
 }
 
 static bool launcher(const struct ctx *ctx, const struct statx *st) {
@@ -224,7 +232,7 @@ static bool launcher(const struct ctx *ctx, const struct statx *st) {
 // A target search skips the shim. An env interpreter search must stop at
 // the first executable, even if it is the shim, to detect the loop.
 static bool executable(const struct ctx *ctx, const char *path, struct statx *st, bool interpreter) {
-    long rc = metadata(AT_FDCWD, path, 0, st);
+    long rc = target_metadata(path, st);
     if (rc == -ENOENT) return false;
     if (rc) fallback(ctx);
     if ((!interpreter && launcher(ctx, st)) || !S_ISREG(st->stx_mode)) return false;
@@ -233,34 +241,33 @@ static bool executable(const struct ctx *ctx, const char *path, struct statx *st
     return rc == 0;
 }
 
-// Leave path::absolute normalization and unusual PATH entries to Rust.
-static const char *search_path(const struct ctx *ctx) {
-    const char *path = ctx->env.value[ENV_PATH];
-    if (!path) return "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-    for (const char *p = path;; ++p) {
-        if (*p != '/') fallback(ctx);
-        const char *start = p;
-        while (*p && *p != ':') {
-            if (*p == '/') {
-                if (p[1] == '/') fallback(ctx);
-                if (p[1] == '.'
-                    && (!p[2] || p[2] == ':' || p[2] == '/'
-                        || (p[2] == '.' && (!p[3] || p[3] == ':' || p[3] == '/'))))
-                    fallback(ctx);
-            }
-            ++p;
-        }
-        if (p - start > 1 && p[-1] == '/') fallback(ctx);
-        if (!*p) return path;
-    }
-}
-
-static const char *candidate(const struct ctx *ctx, char *out, const char *dir, const char *name) {
+// Validate only the directory we need. Leave normalization to Rust for
+// empty, relative, or noncanonical entries, but allow names like .local.
+static const char *candidate(const struct ctx *ctx, char *out, const char *dir,
+                             const char *name, size_t name_len) {
+    if (*dir != '/') fallback(ctx);
     size_t n = 0;
-    while (dir[n] && dir[n] != ':') ++n;
-    if (n >= PATH_MAX) fallback(ctx);
-    join(ctx, out, copy(out, dir, n), name);
-    return dir[n] ? dir + n + 1 : NULL;
+    const char *p = dir;
+    while (*p && *p != ':') {
+        if (*p == '/') {
+            const char *part = p + 1;
+            if (*part == '/') fallback(ctx);
+            if (*part == '.') {
+                ++part;
+                if (*part == '.') ++part;
+                if (!*part || *part == ':' || *part == '/') fallback(ctx);
+            }
+        }
+        // Reserve space for the separator, basename and NUL.
+        if (n >= PATH_MAX - name_len - 2) fallback(ctx);
+        out[n++] = *p++;
+    }
+    if (n > 1) {
+        if (p[-1] == '/') fallback(ctx);
+        out[n++] = '/';
+    }
+    copy(out + n, name, name_len);
+    return *p ? p + 1 : NULL;
 }
 
 static bool space(char c) {
@@ -272,6 +279,7 @@ static bool space(char c) {
 static bool script_loops(const struct ctx *ctx, const char *path) {
     char buf[257];
     int fd = open_read(AT_FDCWD, path, O_NONBLOCK);
+    if (fd == -EACCES) return false; // Execute-only target.
     if (fd < 0) fallback(ctx);
     size_t n = 0;
     while (n < 256) {
@@ -279,9 +287,10 @@ static bool script_loops(const struct ctx *ctx, const char *path) {
         if (got < 0) fallback(ctx);
         if (!got) break;
         n += got;
+        // A native target wins immediately. execve closes its O_CLOEXEC fd.
+        if (n >= 2 && (buf[0] != '#' || buf[1] != '!')) return false;
     }
-    close_fd(fd);
-    if (n < 2 || buf[0] != '#' || buf[1] != '!') return false;
+    if (n < 2) return false;
     size_t end = 2;
     while (end < n && buf[end] != '\n') {
         if (!buf[end]) fallback(ctx);
@@ -296,9 +305,11 @@ static bool script_loops(const struct ctx *ctx, const char *path) {
     while (*arg && !space(*arg)) ++arg;
     if (*arg) *arg++ = 0;
     struct statx st;
-    if (!*interp || metadata(AT_FDCWD, interp, 0, &st)) fallback(ctx);
-    if (launcher(ctx, &st)) return true;
-    if (!equal(interp, "/usr/bin/env") && !equal(interp, "/bin/env")) return false;
+    if (!*interp || target_metadata(interp, &st)) fallback(ctx);
+    bool loop = launcher(ctx, &st);
+    if (!loop && !equal(interp, "/usr/bin/env") && !equal(interp, "/bin/env")) return false;
+    close_fd(fd); // A loop or env interpreter may resume the PATH search.
+    if (loop) return true;
     while (space(*arg)) ++arg;
     if (!*arg || *arg == '-') fallback(ctx);
     bool slash = false;
@@ -311,20 +322,40 @@ static bool script_loops(const struct ctx *ctx, const char *path) {
         return launcher(ctx, &st);
     }
     char file[PATH_MAX];
-    for (const char *dir = search_path(ctx); dir;) {
-        dir = candidate(ctx, file, dir, arg);
+    size_t arg_len = length(arg);
+    for (const char *dir = ctx->env.value[ENV_PATH]; dir;) {
+        dir = candidate(ctx, file, dir, arg, arg_len);
         if (executable(ctx, file, &st, true)) return launcher(ctx, &st);
     }
     fallback(ctx);
 }
 
+// The installed provider links live at <prefix>/lib/switcher/bin/<name>.
+// Other invocations need the real shim location from /proc/self/exe.
+static bool control_path(char *out, const char *execfn, const char *name, size_t name_len) {
+    static const char suffix[] = "/lib/switcher/bin/";
+    if (execfn && *execfn == '/') {
+        size_t prefix = length(execfn) - name_len - (sizeof(suffix) - 1);
+        // The size bound also rejects underflow for short paths.
+        if (prefix <= PATH_MAX - sizeof("/bin/switcher")
+            && same_bytes(execfn + prefix, suffix, sizeof(suffix) - 1)
+            && equal(execfn + prefix + sizeof(suffix) - 1, name)) {
+            copy(out, execfn, prefix);
+            copy(out + prefix, "/bin/switcher", sizeof("/bin/switcher") - 1);
+            return true;
+        }
+    }
+    return switcher_path(out, false);
+}
+
 static const char *resolve_target(struct ctx *ctx, const char *name, const char *alias,
-                                  const char *configured, char *out) {
+                                  const char *configured, const char *execfn, char *out) {
     struct statx st;
-    if (metadata(AT_FDCWD, "/proc/self/exe", 0, &st)) fallback(ctx);
+    if (target_metadata("/proc/self/exe", &st)) fallback(ctx);
     ctx->self = identity(&st);
     // Also exclude the old entry point, e.g. a user-created link to switcher.
-    if (switcher_path(out, false) && !metadata(AT_FDCWD, out, 0, &st))
+    size_t name_len = length(name);
+    if (control_path(out, execfn, name, name_len) && !target_metadata(out, &st))
         ctx->control = identity(&st);
     if (configured) {
         if (*configured != '/' || !executable(ctx, configured, &st, false)
@@ -332,14 +363,17 @@ static const char *resolve_target(struct ctx *ctx, const char *name, const char 
             fallback(ctx);
         return configured;
     }
-    const char *path = search_path(ctx);
-    for (; name; name = alias, alias = NULL) {
+    const char *path = ctx->env.value[ENV_PATH];
+    for (;;) {
         for (const char *dir = path; dir;) {
-            dir = candidate(ctx, out, dir, name);
+            dir = candidate(ctx, out, dir, name, name_len);
             if (executable(ctx, out, &st, false) && !script_loops(ctx, out)) return out;
         }
+        if (!alias) fallback(ctx);
+        name = alias;
+        name_len = length(alias); // Once before the alias PATH scan.
+        alias = NULL;
     }
-    fallback(ctx);
 }
 
 // Launch cache v1 (switcher-core/launch_cache.rs). The fixed-width loads
@@ -373,7 +407,7 @@ static uint64_t le64(const byte *p) {
 
 // One-shot descriptors stay open until execve (all use O_CLOEXEC).
 static void check_file(const struct ctx *ctx, int fd, struct statx *st, size_t minimum) {
-    if (fd < 0 || metadata(fd, "", AT_EMPTY_PATH, st)
+    if (fd < 0 || metadata(fd, "", AT_EMPTY_PATH, STATX_BASIC_STATS, st)
         || !S_ISREG(st->stx_mode) || st->stx_size < minimum) fallback(ctx);
 }
 
@@ -401,8 +435,9 @@ static size_t read_cache(const struct ctx *ctx, int dirfd, const char *path, uin
     return size;
 }
 
-static size_t check_stamp(const struct ctx *ctx, int dirfd, int fd, char *base, char *suffix,
-                          byte *cache) {
+// Keep cache verification out of the launch frame to fit the two-page shim.
+static __attribute__((noinline)) size_t check_stamp(const struct ctx *ctx, int dirfd, int fd,
+                                                    char *base, char *suffix, byte *cache) {
     struct statx st;
     byte hdr[100];
     check_file(ctx, fd, &st, sizeof(hdr));
@@ -427,7 +462,8 @@ static size_t check_stamp(const struct ctx *ctx, int dirfd, int fd, char *base, 
     if (mode == 0) {
         for (size_t i = 104; i < FLAGS; ++i)
             if (cache[i]) fallback(ctx);
-        if (metadata(dirfd, base, AT_SYMLINK_NOFOLLOW, &st) != -ENOENT) fallback(ctx);
+        if (metadata(dirfd, base, AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS, &st) != -ENOENT)
+            fallback(ctx);
     } else if (mode == 1) {
         fd = open_read(dirfd, base, O_NOFOLLOW | O_NONBLOCK);
         check_file(ctx, fd, &st, sizeof(shm));
@@ -436,7 +472,7 @@ static size_t check_stamp(const struct ctx *ctx, int dirfd, int fd, char *base, 
         fallback(ctx);
     }
     copy(suffix, "-wal", 4);
-    long rc = metadata(dirfd, base, AT_SYMLINK_NOFOLLOW, &st);
+    long rc = metadata(dirfd, base, AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS, &st);
     // In mode 0 the cached WAL size was verified zero, and a missing WAL is also valid.
     if (mode == 0 && rc == -ENOENT) return size;
     if (rc || !S_ISREG(st.stx_mode) || st.stx_size != le64(cache + 112)) fallback(ctx);
@@ -526,17 +562,21 @@ static bool profile(const struct ctx *ctx, enum provider provider, char *home) {
     return true;
 }
 
-static uint32_t effective_uid(char **env_end) {
+static uint32_t scan_auxv(char **env_end, const char **execfn) {
     const uintptr_t *aux = (const uintptr_t *)(env_end + 1);
-    for (; aux[0] != AT_NULL; aux += 2)
-        if (aux[0] == AT_EUID) return aux[1];
-    return call(SYS_geteuid, 0, 0, 0, 0, 0);
+    uint32_t uid = UINT32_MAX;
+    for (; aux[0] != AT_NULL; aux += 2) {
+        if (aux[0] == AT_EUID) uid = aux[1];
+        if (aux[0] == AT_EXECFN) *execfn = (const char *)aux[1];
+    }
+    return uid == UINT32_MAX ? call(SYS_geteuid, 0, 0, 0, 0, 0) : uid;
 }
 
 static void check_home(const struct ctx *ctx, const char *home, uint32_t uid) {
     int fd = open_read(AT_FDCWD, home, O_PATH | O_DIRECTORY | O_NOFOLLOW);
     struct statx st;
-    if (fd < 0 || metadata(fd, "", AT_EMPTY_PATH, &st) || !S_ISDIR(st.stx_mode)
+    if (fd < 0 || metadata(fd, "", AT_EMPTY_PATH, STATX_TYPE | STATX_MODE | STATX_UID, &st)
+        || !S_ISDIR(st.stx_mode)
         || (st.stx_mode & 0522) != 0500 || st.stx_uid != uid) fallback(ctx);
 
     char proc[32], canon[PATH_MAX];
@@ -616,6 +656,8 @@ _Noreturn void shim_start(uintptr_t *stack) {
     ctx.control = (struct identity){0};
     if (!argv[0]) fallback(&ctx);
     size_t envc = scan_env(&ctx);
+    if (!ctx.env.value[ENV_PATH])
+        ctx.env.value[ENV_PATH] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
     const char *name = argv[0] + parent(argv[0], length(argv[0]));
     enum provider p = CLAUDE;
     const char *alias = NULL;
@@ -630,7 +672,9 @@ _Noreturn void shim_start(uintptr_t *stack) {
 
     char file[PATH_MAX], home[PATH_MAX];
     const char *configured = ctx.env.value[ENV_TARGET];
-    const char *target = resolve_target(&ctx, name, alias, configured, file);
+    const char *execfn = NULL;
+    uint32_t uid = scan_auxv(orig_envp + envc, &execfn);
+    const char *target = resolve_target(&ctx, name, alias, configured, execfn, file);
     bool managed = profile(&ctx, p, home);
     if (!managed && !configured) {
         execute(target, argv, orig_envp);
@@ -640,7 +684,7 @@ _Noreturn void shim_start(uintptr_t *stack) {
     struct setting set[5];
     size_t count = 0;
     if (managed) {
-        check_home(&ctx, home, effective_uid(orig_envp + envc));
+        check_home(&ctx, home, uid);
         count = settings(&ctx, p, home, set);
     }
     char *new_envp[envc + count + 1];
