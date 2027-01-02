@@ -1,4 +1,5 @@
 use super::*;
+use crate::usage::{QuotaEvent, QuotaEventKind, QuotaKey};
 use std::env;
 use std::ffi::OsString;
 use std::os::unix::fs::MetadataExt;
@@ -35,7 +36,6 @@ use switcher_harness_providers::{
 };
 use switcher_launch::{EnvPatch, HarnessName, ResolvedTarget, TargetResolver};
 use switcher_state::SnapshotReader;
-use switcher_usage::{QuotaEvent, QuotaEventKind, QuotaKey};
 
 pub(super) fn profile_root(db: &Path) -> PathBuf {
     env::var_os("SWITCHER_PROFILE_ROOT")
@@ -889,15 +889,17 @@ impl Service {
         }
         if recorded {
             for w in report.windows {
-                self.archive()?.record_quota(
-                    &QuotaKey {
-                        provider: p,
-                        account: a.id.clone(),
-                        window: w.kind.clone(),
-                    },
-                    at,
-                    Some(&w),
-                )?;
+                self.archive()?
+                    .record_quota(
+                        &QuotaKey {
+                            provider: p,
+                            account: a.id.clone(),
+                            window: w.kind.clone(),
+                        },
+                        at,
+                        Some(&w),
+                    )
+                    .map_err(|_| Error::new(500, "usage archive operation failed"))?;
             }
             let state = self.store.load_provider_state(p)?;
             let time = now();
@@ -910,12 +912,14 @@ impl Service {
                 self.store
                     .commit_auto_switch(p, state.revision, &next, cooldown_until)?;
                 if let Some(from) = state.active {
-                    self.archive()?.record_event(&QuotaEvent {
-                        provider: p,
-                        at: time,
-                        account: from,
-                        kind: QuotaEventKind::Switch { to: next },
-                    })?;
+                    self.archive()?
+                        .record_event(&QuotaEvent {
+                            provider: p,
+                            at: time,
+                            account: from,
+                            kind: QuotaEventKind::Switch { to: next },
+                        })
+                        .map_err(|_| Error::new(500, "usage archive operation failed"))?;
                 }
             }
         }

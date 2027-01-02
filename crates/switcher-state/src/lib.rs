@@ -1,7 +1,7 @@
 //! Single-writer SQLite state and independent, short-lived read transactions.
 mod accounts;
 mod management;
-mod sqlite;
+pub mod sqlite;
 
 use sqlite::Connection;
 use std::collections::BTreeMap;

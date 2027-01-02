@@ -9,9 +9,7 @@ members = [
     "crates/switcher-harness-codex",
     "crates/switcher-harness-providers",
     "crates/switcher-launch",
-    "crates/switcher-lifecycle",
     "crates/switcher-state",
-    "crates/switcher-usage",
     "crates/switcher-web",
 ]
 resolver = "2"

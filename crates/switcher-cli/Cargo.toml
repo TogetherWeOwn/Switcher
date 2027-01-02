@@ -17,7 +17,6 @@ switcher-control = { path = "../switcher-control" }
 switcher-domain = { path = "../switcher-domain" }
 switcher-launch = { path = "../switcher-launch" }
 switcher-state = { path = "../switcher-state" }
-switcher-lifecycle = { path = "../switcher-lifecycle" }
 switcher-harness-antigravity = { path = "../switcher-harness-antigravity" }
 
 [dev-dependencies]

@@ -38,15 +38,14 @@ verify_copy() {
     [ "$actual" = "$expected" ] || { echo "SHA-256 mismatch for $source_file" >&2; exit 1; }
 }
 
-verify_copy switcher-lifecycle
-chmod 0700 "$scratch/switcher-lifecycle"
+verify_copy switcher
+chmod 0700 "$scratch/switcher"
 if [ "$operation" = install ]; then
-    verify_copy switcher
-    set -- install "$scratch/switcher"
+    set -- install
 else
-    set -- uninstall
+    set -- uninstall --yes
 fi
 if [ -n "$option" ]; then
-    set -- "$option" "$@"
+    set -- "$@" "$option"
 fi
-"$scratch/switcher-lifecycle" "$@"
+"$scratch/switcher" "$@"

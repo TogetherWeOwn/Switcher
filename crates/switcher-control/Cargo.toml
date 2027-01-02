@@ -20,6 +20,4 @@ switcher-harness-claude = { path = "../switcher-harness-claude" }
 switcher-harness-codex = { path = "../switcher-harness-codex" }
 switcher-harness-providers = { path = "../switcher-harness-providers" }
 switcher-launch = { path = "../switcher-launch" }
-switcher-lifecycle = { path = "../switcher-lifecycle" }
-switcher-usage = { path = "../switcher-usage" }
 ed25519-dalek = { version = "2", default-features = false }

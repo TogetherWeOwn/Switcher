@@ -10,8 +10,10 @@ mod local_file;
 mod remote;
 mod skill;
 mod telemetry;
+mod usage;
 use accounts::now;
 pub use harness::launch_env;
+pub use lifecycle::InstallPlan;
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
@@ -53,6 +55,11 @@ impl From<StateError> for Error {
 }
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
+        Self::new(500, e.to_string())
+    }
+}
+impl From<serde_json::Error> for Error {
+    fn from(e: serde_json::Error) -> Self {
         Self::new(500, e.to_string())
     }
 }
@@ -99,7 +106,7 @@ pub struct Service {
     metrics: linux::MetricsReader,
     remote: remote::Remote,
     desktop: Option<desktop::Desktop>,
-    archive: Option<switcher_usage::Archive>,
+    archive: Option<usage::Archive>,
 }
 
 // SAFETY: StateStore and Archive uniquely own raw handles to bundled,
