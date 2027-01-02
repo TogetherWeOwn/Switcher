@@ -1027,3 +1027,86 @@ impl Service {
         self.antigravity_view().map(DispatchOutcome::Immediate)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    // BUG-21: Bounded subprocess execution times out and kills its entire process group.
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 6,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn prop_bug21_bounded_subprocess_kills_process_group_on_timeout(
+            deadline_ms in 180u64..=260u64,
+        ) {
+            let dir = std::env::temp_dir().join(format!(
+                "switcher-bug21-{}",
+                switcher_core::fs_util::random_hex::<8>().unwrap()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let pid_file = dir.join("grandchild.pid");
+            let script = dir.join("stall.sh");
+            fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\nsleep 30 &\necho $! > {:?}\nwait\n",
+                    pid_file
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let started = Instant::now();
+            let mut cmd = Command::new(&script);
+            cmd.stdin(Stdio::null());
+            let res = run_bounded_status(cmd, Duration::from_millis(deadline_ms));
+            let elapsed = started.elapsed();
+
+            let is_timeout = matches!(&res, Err(e) if e.status == 409);
+            let within_bound = elapsed < Duration::from_secs(3);
+
+            let gpid: Option<i32> = fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|s| s.trim().parse().ok());
+            let mut grandchild_running = false;
+            if let Some(pid) = gpid {
+                let is_running = |p: i32| -> bool {
+                    // Distinguish live processes from zombies via /proc/<pid>/stat state field.
+                    let Ok(stat) = fs::read_to_string(format!("/proc/{p}/stat")) else {
+                        return false;
+                    };
+                    let state = stat
+                        .rsplit_once(')')
+                        .and_then(|(_, rest)| rest.split_whitespace().next());
+                    state.is_some_and(|s| s != "Z" && s != "X")
+                };
+                for _ in 0..30 {
+                    if !is_running(pid) {
+                        grandchild_running = false;
+                        break;
+                    }
+                    grandchild_running = true;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if grandchild_running {
+                    // SAFETY: cleanup leaked test grandchild before failing.
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
+            }
+            let _ = fs::remove_dir_all(&dir);
+            prop_assert!(is_timeout, "expected timeout 409, got {:?}", res);
+            prop_assert!(within_bound, "timeout took too long: {:?}", elapsed);
+            prop_assert!(gpid.is_some(), "grandchild never started before deadline");
+            prop_assert!(!grandchild_running, "grandchild survived process-group SIGKILL");
+        }
+    }
+}

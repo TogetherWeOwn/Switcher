@@ -15,3 +15,7 @@ sha2 = { version = "0.10", default-features = false }
 switcher-core = { path = "../switcher-core" }
 switcher-web = { path = "../switcher-web" }
 ed25519-dalek = { version = "2", default-features = false }
+
+[dev-dependencies]
+expect-test.workspace = true
+proptest.workspace = true

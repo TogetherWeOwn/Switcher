@@ -364,8 +364,12 @@ impl MetricsReader {
     }
 
     fn sample_apps(&mut self) -> Option<Vec<Value>> {
+        self.sample_apps_in(Path::new("/proc"), Instant::now())
+    }
+
+    fn sample_apps_in(&mut self, proc_root: &Path, now_instant: Instant) -> Option<Vec<Value>> {
         let current_cpu = self.sample_host(false).4;
-        let mut pids: Vec<_> = std::fs::read_dir("/proc")
+        let mut pids: Vec<_> = std::fs::read_dir(proc_root)
             .ok()?
             .filter_map(|e| e.ok().map(|e| e.file_name()))
             .collect();
@@ -387,7 +391,7 @@ impl MetricsReader {
             let Some(pid) = entry.to_str().and_then(|s| s.parse::<u32>().ok()) else {
                 continue;
             };
-            let root = Path::new("/proc").join(&entry);
+            let root = proc_root.join(&entry);
             let Ok(stat) = std::fs::read_to_string(root.join("stat")) else {
                 continue;
             };
@@ -417,7 +421,6 @@ impl MetricsReader {
             }
             next_procs.insert(pid, (started, ticks, name));
         }
-        let now_instant = Instant::now();
         let elapsed_ns = self
             .prev_gpu_at
             .map(|t| now_instant.saturating_duration_since(t).as_secs_f64() * 1e9)
@@ -721,4 +724,91 @@ fn read_battery() -> Option<(Percent, bool)> {
         }
     }
     lowest.map(|p| (p, discharging && !charger))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    // BUG-31: Per-app metrics report DRM GPU utilization from /proc/<pid>/fdinfo bounded in [0, 100].
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 32,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn prop_bug31_drm_gpu_fdinfo_parser_and_bounded_delta(
+            client_id in 1u64..10_000,
+            prev_ns in 0u64..10_000_000_000,
+            delta_ns in 10_000_000u64..10_000_000_000,
+            capacity in 1u64..=8,
+            elapsed_ms in 100u64..=2_000,
+            prev_cyc in 0u64..1_000_000,
+            delta_cyc in 1u64..1_000_000,
+            delta_tot in 1u64..2_000_000,
+            use_cycles in any::<bool>(),
+        ) {
+            let proc_dir = std::env::temp_dir().join(format!(
+                "switcher-bug31-{}",
+                switcher_core::fs_util::random_hex::<8>().unwrap()
+            ));
+            let pid_dir = proc_dir.join("4242");
+            let fdinfo = pid_dir.join("fdinfo");
+            std::fs::create_dir_all(&fdinfo).unwrap();
+            // Minimal valid /proc/<pid>/stat with 24+ fields and rss=100 pages.
+            std::fs::write(
+                pid_dir.join("stat"),
+                "4242 (renderer) S 1 1 1 0 -1 0 0 0 0 0 10 5 0 0 20 0 1 0 100 0 100 0\n",
+            )
+            .unwrap();
+
+            let format_entry = |ns: u64, cyc: u64, tot: u64| {
+                if use_cycles {
+                    format!(
+                        "pos:\t0\ndrm-driver:\tamdgpu\ndrm-pdev:\t0000:01:00.0\ndrm-client-id:\t{client_id}\ndrm-cycles-gfx:\t{cyc}\ndrm-total-cycles-gfx:\t{tot}\n"
+                    )
+                } else {
+                    format!(
+                        "pos:\t0\ndrm-driver:\ti915\ndrm-pdev:\t0000:00:02.0\ndrm-client-id:\t{client_id}\ndrm-engine-render:\t{ns} ns\ndrm-engine-capacity-render:\t{capacity}\n"
+                    )
+                }
+            };
+
+            let t0 = Instant::now();
+            let t1 = t0 + Duration::from_millis(elapsed_ms);
+            let mut reader = MetricsReader::default();
+
+            std::fs::write(fdinfo.join("3"), format_entry(prev_ns, prev_cyc, 1_000_000)).unwrap();
+            let first = reader.sample_apps_in(&proc_dir, t0).unwrap();
+            prop_assert_eq!(first.len(), 1);
+            prop_assert!(first[0]["gpu"].is_null());
+
+            std::fs::write(
+                fdinfo.join("3"),
+                format_entry(
+                    prev_ns.saturating_add(delta_ns),
+                    prev_cyc.saturating_add(delta_cyc),
+                    1_000_000u64.saturating_add(delta_tot),
+                ),
+            )
+            .unwrap();
+            let second = reader.sample_apps_in(&proc_dir, t1).unwrap();
+            let _ = std::fs::remove_dir_all(&proc_dir);
+
+            prop_assert_eq!(second.len(), 1);
+            prop_assert_eq!(&second[0]["name"], "renderer");
+            let pct = second[0]["gpu"].as_f64().expect("gpu must be populated");
+            prop_assert!(pct.is_finite() && (0.0..=100.0).contains(&pct), "pct={}", pct);
+            let expected = if use_cycles {
+                (delta_cyc as f64 * 100.0 / delta_tot as f64).min(100.0)
+            } else {
+                let elapsed_ns = elapsed_ms as f64 * 1e6;
+                (delta_ns as f64 * 100.0 / (elapsed_ns * capacity as f64)).min(100.0)
+            };
+            prop_assert!((pct - expected).abs() < 1e-4, "pct={} expected={}", pct, expected);
+        }
+    }
 }

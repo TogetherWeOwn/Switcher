@@ -899,15 +899,16 @@ mod tests {
                     .to_owned()
             })
             .collect();
-        let id = s
-            .remote
-            .host
-            .devices
-            .values()
-            .find(|d| d.name == "desktop")
+        let remote_status = s.handle("GET", "/api/remote", &Value::Null).unwrap();
+        let id = remote_status["devices"]
+            .as_array()
             .unwrap()
-            .id
-            .clone();
+            .iter()
+            .find(|d| d["name"] == "desktop")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         s.handle(
             "DELETE",
             &format!("/api/remote/host/devices/{id}"),
@@ -937,30 +938,40 @@ mod tests {
         drop(s);
 
         let mut restarted = fixture.open();
-        assert!(restarted
+        let phone_state = restarted
             .phone_request(Some(bearer), "GET", "/api/state", Value::Null)
             .unwrap()
-            .into_immediate()
-            .get("settings")
-            .is_none());
+            .into_immediate();
+        assert!(phone_state.get("settings").is_none());
+        assert!(phone_state.get("revision").is_some());
         let status = restarted
             .handle("GET", "/api/remote", &Value::Null)
             .unwrap();
         assert_eq!(status["tailnet"], true);
         assert_eq!(status["devices"].as_array().unwrap().len(), 2);
-        assert!(status["mode"].is_null());
-        assert!(restarted
-            .remote
-            .host
-            .authorize(Network::Tailnet, &devices[0])
-            .is_ok());
-        assert!(restarted
-            .remote
-            .host
-            .authorize(Network::Tailnet, &devices[1])
-            .unwrap_err()
-            .message
-            .contains("Revoked"));
+        assert!(status.get("mode").is_some_and(Value::is_null));
+        let peer_ok = restarted
+            .phone_request(
+                Some(&devices[0]),
+                "GET",
+                "/api/peer/tailnet/api/remote",
+                Value::Null,
+            )
+            .unwrap()
+            .into_immediate();
+        assert_eq!(peer_ok["enabled"], true);
+        assert_eq!(
+            restarted
+                .phone_request(
+                    Some(&devices[1]),
+                    "GET",
+                    "/api/peer/tailnet/api/remote",
+                    Value::Null,
+                )
+                .unwrap_err()
+                .status,
+            403
+        );
         assert_eq!(
             restarted
                 .handle("POST", "/api/remote/host/pair", &invite)
@@ -1008,9 +1019,11 @@ mod tests {
         let peer = pair(&mut s).unwrap().into_immediate();
         let peer_token = peer["token"].as_str();
         let status = "/api/peer/tailnet/api/remote";
-        assert!(s
+        let peer_remote = s
             .phone_request(peer_token, "GET", status, Value::Null)
-            .is_ok());
+            .unwrap()
+            .into_immediate();
+        assert_eq!(peer_remote["enabled"], true);
         for (token, path) in [
             (phone["token"].as_str(), status),
             (peer_token, "/api/state"),
@@ -1045,7 +1058,6 @@ mod tests {
                 .status,
             500
         );
-        assert!(!s.remote.loaded);
         assert_eq!(s.store.get_settings().unwrap()[PHONE], bad.to_string());
     }
 
@@ -1152,7 +1164,9 @@ mod tests {
                 .status,
             403
         );
-        assert!(post(&mut client, "/api/remote/disconnect", json!({}))["mode"].is_null());
+        assert!(post(&mut client, "/api/remote/disconnect", json!({}))
+            .get("mode")
+            .is_some_and(Value::is_null));
         admin("POST", "/api/quit", json!({}));
         server.join().unwrap();
     }

@@ -784,8 +784,16 @@ mod tests {
         let first = hash_password(&secret).unwrap();
         let second = hash_password(&secret).unwrap();
         assert_ne!(first, second);
-        assert!(first.starts_with("$argon2id$"));
+        let parsed_first = PasswordHash::new(&first).unwrap();
+        let parsed_second = PasswordHash::new(&second).unwrap();
+        assert_eq!(parsed_first.algorithm.as_str(), "argon2id");
+        assert_eq!(parsed_second.algorithm.as_str(), "argon2id");
+        assert_ne!(
+            parsed_first.salt.unwrap().as_str(),
+            parsed_second.salt.unwrap().as_str()
+        );
         assert!(verify(&first, &json!(secret)).is_ok());
+        assert!(verify(&second, &json!(secret)).is_ok());
         assert!(verify(&first, &json!(other)).is_err());
     }
 
@@ -811,5 +819,50 @@ mod tests {
                 .kind(),
             PermissionDenied
         );
+    }
+
+    // BUG-13b: accept_connection must retry arbitrary transient socket errors and propagate fatals.
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 48,
+            failure_persistence: None,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+
+        #[test]
+        fn prop_bug13b_accept_retries_transients_and_propagates_fatals(
+            transients in proptest::collection::vec(
+                proptest::sample::select(vec![
+                    io::ErrorKind::Interrupted,
+                    io::ErrorKind::ConnectionAborted,
+                    io::ErrorKind::ConnectionReset,
+                    io::ErrorKind::WouldBlock,
+                ]),
+                0..=12,
+            ),
+            fatal in proptest::option::of(proptest::sample::select(vec![
+                io::ErrorKind::PermissionDenied,
+                io::ErrorKind::InvalidInput,
+                io::ErrorKind::OutOfMemory,
+                io::ErrorKind::BrokenPipe,
+            ])),
+            conn_id in 0u32..1000,
+        ) {
+            let mut seq: Vec<io::Result<u32>> = transients
+                .into_iter()
+                .map(|k| Err(io::Error::from(k)))
+                .collect();
+            match fatal {
+                Some(kind) => seq.push(Err(io::Error::from(kind))),
+                None => seq.push(Ok(conn_id)),
+            }
+            let mut iter = seq.into_iter();
+            let got = accept_connection(|| iter.next().unwrap());
+            match fatal {
+                Some(kind) => proptest::prop_assert_eq!(got.unwrap_err().kind(), kind),
+                None => proptest::prop_assert_eq!(got.unwrap(), conn_id),
+            }
+            proptest::prop_assert!(iter.next().is_none());
+        }
     }
 }

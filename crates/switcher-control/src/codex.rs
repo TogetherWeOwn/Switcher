@@ -833,4 +833,98 @@ mod tests {
         );
         fs::remove_dir_all(dir).unwrap();
     }
+
+    // BUG-24: Multiline TOML strings containing fake [model_providers.switcher] headers must not
+    // mis-scope subsequent keyring settings, and user-modified switcher blocks must error without
+    // modifying config.toml.
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 24,
+            failure_persistence: None,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+
+        #[test]
+        fn prop_bug24_multiline_toml_keyring_and_modified_provider_conflict(
+            prefix in "[a-z0-9 _-]{0,16}",
+            fake_section in proptest::sample::select(vec![
+                "[model_providers.switcher]",
+                "[model_providers.other]",
+                "[profiles.demo]",
+            ]),
+            custom_name in "[A-Za-z0-9_-]{1,16}",
+            use_single_quotes in proptest::prelude::any::<bool>(),
+        ) {
+            let dir = std::env::temp_dir().join(format!(
+                "switcher-bug24-{}",
+                switcher_core::fs_util::random_hex::<8>().unwrap()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let delim = if use_single_quotes { "'''" } else { "\"\"\"" };
+            let cfg = format!(
+                "note = {delim}\n{prefix}\n{fake_section}\n{delim}\ncli_auth_credentials_store = \"keyring\"\n"
+            );
+            fs::write(dir.join("config.toml"), &cfg).unwrap();
+            let inspected = inspect_config(&dir);
+            let hb = hand_back(&dir, Some(&AccountId::new("a").unwrap()));
+            let after_hb = fs::read_to_string(dir.join("config.toml")).unwrap();
+
+            // User-modified switcher provider block (missing valid Switcher block/marker) must fail loudly.
+            let modified = format!(
+                "[model_providers.switcher]\nname = \"{custom_name}\"\nbase_url = \"http://127.0.0.1:9999\"\n"
+            );
+            fs::write(dir.join("config.toml"), &modified).unwrap();
+            let restored = restore_config(&dir);
+            let after_restore = fs::read_to_string(dir.join("config.toml")).unwrap();
+            let _ = fs::remove_dir_all(&dir);
+
+            proptest::prop_assert_eq!(inspected.unwrap(), ConfigStatus::Clean);
+            proptest::prop_assert_eq!(hb.unwrap(), HandBack::Ineligible);
+            proptest::prop_assert_eq!(after_hb, cfg);
+            proptest::prop_assert!(restored.is_err());
+            proptest::prop_assert_eq!(after_restore, modified);
+        }
+    }
+
+    #[test]
+    fn expect_codex_toml_install_and_restore_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "switcher-codex-expect-{}",
+            switcher_core::fs_util::random_hex::<8>().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let initial = "model = \"gpt-5\"\nmodel_provider = \"openai\"\n\n[projects.\"/demo\"]\ntrust_level = \"trusted\"\n";
+        fs::write(dir.join("config.toml"), initial).unwrap();
+
+        install_config(&dir).unwrap();
+        let installed = fs::read_to_string(dir.join("config.toml")).unwrap();
+        restore_config(&dir).unwrap();
+        let restored = fs::read_to_string(dir.join("config.toml")).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        let actual = format!("=== installed ===\n{installed}\n=== restored ===\n{restored}");
+        expect_test::expect![[r#"
+            === installed ===
+            model = "gpt-5"
+            model_provider = "switcher"
+
+            [projects."/demo"]
+            trust_level = "trusted"
+
+            # switcher-codex-v1 ["\"openai\"",false]
+            [model_providers.switcher]
+            name = "Switcher"
+            base_url = "http://127.0.0.1:8787/codex/v1"
+            wire_api = "responses"
+            requires_openai_auth = true
+
+            === restored ===
+            model = "gpt-5"
+            model_provider = "openai"
+
+            [projects."/demo"]
+            trust_level = "trusted"
+        "#]]
+        .assert_eq(&actual);
+    }
 }

@@ -47,22 +47,37 @@ fn reserve(n: u8) -> Option<ReserveLimit> {
 
 #[test]
 fn validated_ids_percentages_and_plans() {
-    for (p, name) in Provider::ALL.into_iter().zip([
-        "claude",
-        "codex",
-        "antigravity",
-        "grok",
-        "opencode",
-        "gemini",
-        "copilot",
-    ]) {
+    let expected = [
+        (Provider::Claude, "claude"),
+        (Provider::Codex, "codex"),
+        (Provider::Antigravity, "antigravity"),
+        (Provider::Grok, "grok"),
+        (Provider::OpenCode, "opencode"),
+        (Provider::Gemini, "gemini"),
+        (Provider::Copilot, "copilot"),
+    ];
+    assert_eq!(Provider::ALL.len(), expected.len());
+    for (p, name) in expected {
+        assert!(Provider::ALL.contains(&p));
         assert_eq!(name.parse(), Ok(p));
         assert_eq!(p.as_str(), name);
     }
     assert!(AccountId::new("   ").is_err());
     for n in 0..=u8::MAX {
-        assert_eq!(Percent::new(n).is_ok(), n <= 100);
-        assert_eq!(ReserveLimit::new(n).is_ok(), (1..=95).contains(&n));
+        match Percent::new(n) {
+            Ok(pct) => {
+                assert!(n <= 100);
+                assert_eq!(pct.get(), n);
+            }
+            Err(_) => assert!(n > 100),
+        }
+        match ReserveLimit::new(n) {
+            Ok(lim) => {
+                assert!((1..=95).contains(&n));
+                assert_eq!(lim.get(), n);
+            }
+            Err(_) => assert!(!(1..=95).contains(&n)),
+        }
     }
     for label in ["Free", "claude_free"] {
         assert!(PlanTier::from_label(label).is_free());
@@ -153,6 +168,7 @@ fn each_window_expires_at_its_own_reset() {
 #[test]
 fn pending_reset_masks_usage_but_not_explicit_blocks() {
     let mut a = account("a", 100);
+    assert!(is_out_of_usage(&a, NOW));
     a.reset_state.pending_reset = true;
     assert!(!is_out_of_usage(&a, NOW));
     a.exhausted_until = Some(at(1));
@@ -160,6 +176,7 @@ fn pending_reset_masks_usage_but_not_explicit_blocks() {
     assert!(!is_out_of_usage(&a, at(1)));
     a.refused_until = Some(at(2));
     assert!(is_out_of_usage(&a, at(1)));
+    assert!(!is_out_of_usage(&a, at(2)));
 }
 
 #[test]
@@ -214,7 +231,13 @@ fn fallback_buckets_and_downgrade_are_independent_of_room() {
     );
     s.accounts[0].plan_tier = PlanTier::Free;
     s.accounts[3].inactive = false;
-    assert!(!select_failover(&s, s.active.as_ref(), NOW, &ends()).downgrade);
+    assert_eq!(
+        select_failover(&s, s.active.as_ref(), NOW, &ends()),
+        FailoverOutcome {
+            next: Some(id("free")),
+            downgrade: false,
+        }
+    );
 }
 
 #[test]
@@ -265,10 +288,18 @@ fn takeover_ranks_tier_end_minimum_room_and_list_order() {
     s.accounts[2].end_date = Some(date(1));
     s.accounts[3].end_date = Some(date(2));
     assert_eq!(pick(&s), Some(id("x")));
+    let active_ends: LocalDayEnds = [(date(1), at(10)), (date(2), at(82801))].into();
     s.accounts[2].auto_switch_cooldown_until = Some(at(1));
-    assert_eq!(pick(&s), Some(id("y")));
     assert_eq!(
-        select_takeover(&s, &id("old"), false, at(901), &ends()),
+        select_takeover(&s, &id("old"), false, NOW, &active_ends),
+        Some(id("y"))
+    );
+    assert_eq!(
+        select_takeover(&s, &id("old"), false, at(1), &active_ends),
+        Some(id("x"))
+    );
+    assert_eq!(
+        select_takeover(&s, &id("old"), false, at(901), &active_ends),
         None
     );
 }
@@ -285,13 +316,14 @@ fn ending_pull_requires_earlier_active_paid_date_and_ten_after_reserve() {
     assert_eq!(pull(&s), None);
     s.accounts[1].reserve = reserve(10);
     assert_eq!(pull(&s), Some(id("b")));
-    assert!(matches!(
+    assert_eq!(
         decide_on_observation(&s, NOW, &ends()),
         Decision::Switch {
+            next: id("b"),
             reason: SwitchReason::Ending,
-            ..
+            cooldown_until: at(600),
         }
-    ));
+    );
     assert_eq!(select_ending_pull(&s, &id("a"), true, NOW, &ends()), None);
     s.hand_picked = s.active.clone();
     assert_eq!(pull(&s), None);
@@ -336,13 +368,14 @@ fn exhaustion_requires_claude_opt_in_and_respects_cooldown() {
     s.accounts[0].reset_state.pending_reset = false;
     s.accounts[0].auto_switch_cooldown_until = Some(at(600));
     assert_eq!(decide_on_observation(&s, at(599), &ends()), Decision::Keep);
-    assert!(matches!(
+    assert_eq!(
         decide_on_observation(&s, at(600), &ends()),
         Decision::Switch {
+            next: id("b"),
             reason: SwitchReason::Exhaustion,
-            ..
+            cooldown_until: at(1200),
         }
-    ));
+    );
     s.provider = Provider::Antigravity;
     assert_eq!(decide_on_observation(&s, at(600), &ends()), Decision::Keep);
 }
@@ -352,7 +385,9 @@ fn manual_pick_at_limit_holds_for_one_hour() {
     let mut s = state(vec![account("a", 80), account("b", 0)]);
     assert_eq!(manual_hold_until(&s.accounts[0], NOW), None);
     s.accounts[0].reserve = reserve(20);
-    s.accounts[0].manual_hold_until = manual_hold_until(&s.accounts[0], NOW);
+    let hold = manual_hold_until(&s.accounts[0], NOW);
+    assert_eq!(hold, Some(at(3600)));
+    s.accounts[0].manual_hold_until = hold;
     s.accounts[1] = account("b", 0);
     s.accounts[1].usage = Observation::Current {
         value: vec![window(Session, 0)],
@@ -360,10 +395,14 @@ fn manual_pick_at_limit_holds_for_one_hour() {
     };
     s.accounts[1].health.last_success = Some(at(3500));
     assert_eq!(decide_on_observation(&s, at(3599), &ends()), Decision::Keep);
-    assert!(matches!(
+    assert_eq!(
         decide_on_observation(&s, at(3600), &ends()),
-        Decision::Switch { .. }
-    ));
+        Decision::Switch {
+            next: id("b"),
+            reason: SwitchReason::Reserve,
+            cooldown_until: at(4200),
+        }
+    );
 }
 
 #[test]
@@ -372,43 +411,49 @@ fn an_uncertain_refresh_holds_until_success_or_timeout() {
     s.accounts[0].reserve = reserve(20);
     s.accounts[0].health.transient_error_until = Some(at(1));
     assert_eq!(decide_on_observation(&s, NOW, &ends()), Decision::Keep);
-    assert!(matches!(
+    assert_eq!(
         decide_on_observation(&s, at(1), &ends()),
-        Decision::Switch { .. }
-    ));
+        Decision::Switch {
+            next: id("b"),
+            reason: SwitchReason::Reserve,
+            cooldown_until: at(601),
+        }
+    );
     s.accounts[0].health = AccountHealth {
         last_success: Some(NOW),
         ..Default::default()
     };
-    assert!(matches!(
+    assert_eq!(
         decide_on_observation(&s, NOW, &ends()),
-        Decision::Switch { .. }
-    ));
+        Decision::Switch {
+            next: id("b"),
+            reason: SwitchReason::Reserve,
+            cooldown_until: at(600),
+        }
+    );
 }
 
 #[test]
 fn exhaustion_does_not_follow_unrelated_model_windows() {
     let mut s = state(vec![account("a", 0), account("b", 0)]);
     s.claude_auto_switch = true;
-    for kind in [
-        Session,
-        Weekly,
-        Fable,
-        Monthly,
-        ModelSpecific("model".into()),
+    let switch = Decision::Switch {
+        next: id("b"),
+        reason: SwitchReason::Exhaustion,
+        cooldown_until: at(600),
+    };
+    for (kind, expected) in [
+        (Session, switch.clone()),
+        (Weekly, switch.clone()),
+        (Fable, switch),
+        (Monthly, Decision::Keep),
+        (ModelSpecific("model".into()), Decision::Keep),
     ] {
         s.accounts[0].usage = usage(vec![window(kind.clone(), 100)]);
-        let decision = decide_on_observation(&s, NOW, &ends());
-        if matches!(kind, Session | Weekly | Fable) {
-            assert!(matches!(
-                decision,
-                Decision::Switch {
-                    reason: SwitchReason::Exhaustion,
-                    ..
-                }
-            ));
-        } else {
-            assert_eq!(decision, Decision::Keep);
-        }
+        assert_eq!(
+            decide_on_observation(&s, NOW, &ends()),
+            expected,
+            "kind={kind:?}"
+        );
     }
 }

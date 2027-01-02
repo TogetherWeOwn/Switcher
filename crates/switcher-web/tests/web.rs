@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -8,7 +8,17 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use switcher_control::Service;
 use switcher_control::{serve, LocalToken};
-use switcher_core::{StateStore, BOOLEAN_SETTINGS};
+use switcher_core::StateStore;
+
+const EXPECTED_BOOLEAN_SETTINGS: [&str; 7] = [
+    "merge_accounts",
+    "compact_accounts",
+    "menu_usage_bars",
+    "antigravity_other_models",
+    "reset_notifications",
+    "auto_use_reset",
+    "auto_switch_claude",
+];
 
 struct Server {
     addr: SocketAddr,
@@ -60,16 +70,35 @@ impl Server {
             status.to_string(),
             "{method} {path}: {response}"
         );
-        let fields: HashMap<_, _> = lines.map(|line| line.split_once(": ").unwrap()).collect();
-        assert_eq!(fields["Content-Length"], body.len().to_string());
-        assert_eq!(fields["X-Content-Type-Options"], "nosniff");
-        assert_eq!(fields["X-Frame-Options"], "DENY");
-        assert_eq!(fields["Referrer-Policy"], "no-referrer");
-        assert_eq!(fields["Cache-Control"], "no-store");
-        assert_eq!(
-            fields["Content-Security-Policy"],
-            "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
-        );
+        let fields: HashMap<String, String> = lines
+            .map(|line| {
+                let (k, v) = line.split_once(':').unwrap();
+                (k.trim().to_ascii_lowercase(), v.trim().to_owned())
+            })
+            .collect();
+        assert_eq!(fields["content-length"], body.len().to_string());
+        assert_eq!(fields["x-content-type-options"], "nosniff");
+        assert_eq!(fields["x-frame-options"], "DENY");
+        assert_eq!(fields["referrer-policy"], "no-referrer");
+        assert_eq!(fields["cache-control"], "no-store");
+        let actual_csp: BTreeSet<&str> = fields["content-security-policy"]
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let expected_csp: BTreeSet<&str> = [
+            "default-src 'self'",
+            "script-src 'self'",
+            "style-src 'self'",
+            "connect-src 'self'",
+            "object-src 'none'",
+            "base-uri 'none'",
+            "frame-ancestors 'none'",
+            "form-action 'self'",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(actual_csp, expected_csp);
         let mime = if status != 200 || path.starts_with("/api/") {
             "application/json"
         } else if path == "/favicon.ico" {
@@ -81,7 +110,7 @@ impl Server {
         } else {
             "text/html; charset=utf-8"
         };
-        assert_eq!(fields["Content-Type"], mime);
+        assert_eq!(fields["content-type"], mime);
         body.to_owned()
     }
 
@@ -128,15 +157,36 @@ impl Drop for Server {
 #[test]
 fn embedded_pages_assets_and_controls() {
     let server = Server::new();
+    let expected_routes = [
+        ("/", "text/html; charset=utf-8", true),
+        ("/compact", "text/html; charset=utf-8", true),
+        ("/login", "text/html; charset=utf-8", true),
+        ("/phone", "text/html; charset=utf-8", true),
+        ("/favicon.ico", "image/svg+xml", false),
+        ("/assets/themes.css", "text/css; charset=utf-8", false),
+        ("/assets/app.css", "text/css; charset=utf-8", false),
+        ("/assets/app.js", "text/javascript; charset=utf-8", false),
+        (
+            "/assets/compact.js",
+            "text/javascript; charset=utf-8",
+            false,
+        ),
+        ("/assets/phone.js", "text/javascript; charset=utf-8", false),
+    ];
+    let manifest_routes: Vec<_> = switcher_web::ASSETS
+        .iter()
+        .map(|s| (s.route, s.mime, s.is_html_page))
+        .collect();
+    assert_eq!(manifest_routes, expected_routes);
     assert!(server.get("/favicon.ico", 200).starts_with("<svg"));
     let mut pages = HashMap::new();
-    for spec in switcher_web::ASSETS {
-        if spec.route == "/favicon.ico" {
+    for (route, expected_mime, _) in expected_routes {
+        if route == "/favicon.ico" {
             continue;
         }
-        let (mime, _) = switcher_web::get(spec.route).unwrap();
-        assert_eq!(mime, spec.mime);
-        let body = server.get(spec.route, 200);
+        let (mime, _) = switcher_web::get(route).unwrap();
+        assert_eq!(mime, expected_mime);
+        let body = server.get(route, 200);
         assert!(!body.is_empty());
         for external in [
             "http:",
@@ -146,16 +196,14 @@ fn embedded_pages_assets_and_controls() {
             "@import",
             "url(//",
         ] {
-            assert!(
-                !body.contains(external),
-                "{} contains {external}",
-                spec.route
-            );
+            assert!(!body.contains(external), "{route} contains {external}");
         }
-        pages.insert(spec.route, body);
+        pages.insert(route, body);
     }
-    for spec in switcher_web::ASSETS.iter().filter(|s| s.is_html_page) {
-        let path = spec.route;
+    for (path, _, is_html) in expected_routes {
+        if !is_html {
+            continue;
+        }
         let html = pages[path].to_ascii_lowercase();
         assert!(!html.contains("<style"));
         for element in html.split('<').skip(1) {
@@ -232,7 +280,7 @@ fn embedded_pages_assets_and_controls() {
         assert!(dashboard.contains(&format!("role=\"tab\" id=\"tab-{tab}\"")));
         assert!(dashboard.contains(&format!("aria-controls=\"{tab}\"")));
     }
-    for key in BOOLEAN_SETTINGS {
+    for key in EXPECTED_BOOLEAN_SETTINGS {
         assert!(dashboard.contains(&format!("name=\"{key}\"")));
     }
     for theme in ["graphite", "tide", "ember"] {
@@ -379,7 +427,7 @@ fn accounts_settings_and_provider_order_survive_http_edits() {
         200,
     );
     assert!(!account.to_string().contains("synthetic-only"));
-    assert!(account["usage"].is_null());
+    assert!(account.get("usage").is_some_and(Value::is_null));
     let path = format!("/api/accounts/{}", account["id"].as_str().unwrap());
     let activate = format!("{path}/activate");
     server.api("POST", &activate, json!({}), 200);
@@ -393,7 +441,7 @@ fn accounts_settings_and_provider_order_survive_http_edits() {
         200,
     );
     let mut patch = json!({});
-    for key in BOOLEAN_SETTINGS {
+    for key in EXPECTED_BOOLEAN_SETTINGS {
         patch[key] = json!(true);
     }
     assert_eq!(
@@ -465,10 +513,8 @@ fn pending_cancel_finish_import_and_stale_reauthentication() {
     server.api("POST", &format!("{path}/finish"), json!({}), 409);
     assert_eq!(server.state()["accounts"], json!([]));
     let fresh = start(json!({"provider":"codex"}));
-    assert_eq!(
-        start(json!({"state":fresh["state"],"action":"finish"}))["status"],
-        "completed"
-    );
+    let codex_done = start(json!({"state":fresh["state"],"action":"finish"}));
+    assert_eq!(codex_done["status"], "completed");
     let account = server.api(
         "POST",
         "/api/login/import",
@@ -493,6 +539,9 @@ fn pending_cancel_finish_import_and_stale_reauthentication() {
         409,
     );
     server.get(&path, 404);
+    let remaining = server.state()["accounts"].as_array().unwrap().clone();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["id"], codex_done["account_id"]);
 }
 
 #[test]
@@ -511,14 +560,19 @@ fn skill_install_inspect_preserve_edits_and_remove() {
             status,
         )
     };
+    let file = dir.join("SKILL.md");
     assert_eq!(manage("install", 200)["installed"], true);
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        include_str!("../../../skill/SKILL.md")
+    );
     assert_eq!(
         server.api("GET", &path, Value::Null, 200)["installed"],
         true
     );
     assert_eq!(manage("remove", 200)["installed"], false);
+    assert!(!file.exists());
     manage("install", 200);
-    let file = dir.join("SKILL.md");
     fs::write(&file, "user edits").unwrap();
     manage("remove", 409);
     assert_eq!(fs::read_to_string(file).unwrap(), "user edits");

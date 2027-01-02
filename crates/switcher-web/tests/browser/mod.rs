@@ -110,16 +110,19 @@ fn browser_controls_and_stale_replies() {
     );
     browser.exercise("locked login");
     browser.post("/execute/sync",json!({"script":"document.getElementById('password').value=arguments[0];document.getElementById('unlock').requestSubmit();","args":[fs::read_to_string(server.dir.join("test.db.token")).unwrap()]}));
+    let mut redirected = false;
     for _ in 0..100 {
         if browser.post(
             "/execute/sync",
             json!({"script":"return location.pathname","args":[]}),
         ) == "/"
         {
+            redirected = true;
             break;
         }
         thread::sleep(Duration::from_millis(50));
     }
+    assert!(redirected, "unlock form did not redirect from /login to /");
     for path in ["/", "/?pins", "/compact", "/login", "/phone"] {
         if path == "/phone" {
             browser.post("/window/rect", json!({"width":390,"height":800}));

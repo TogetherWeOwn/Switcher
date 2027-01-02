@@ -84,7 +84,11 @@ impl Instance {
             .as_str()
             .unwrap_or_else(|| panic!("expected addr: {ready}"))
             .into();
-        assert_ne!(self.addr, "127.0.0.1:0");
+        let parsed: std::net::SocketAddr = self
+            .addr
+            .parse()
+            .unwrap_or_else(|e| panic!("invalid listening addr {:?}: {e}", self.addr));
+        assert!(parsed.ip().is_loopback() && parsed.port() != 0);
     }
 
     pub fn stop(&mut self) {
@@ -113,7 +117,11 @@ impl Instance {
         assert!(output.stderr.is_empty(), "{output:?}");
         assert_eq!(output.stdout.iter().filter(|&&b| b == b'\n').count(), 1);
         let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(value.get("error").is_some(), code != 0);
+        assert_eq!(
+            value.get("error").is_some_and(Value::is_string),
+            code != 0,
+            "{value}"
+        );
         value
     }
 

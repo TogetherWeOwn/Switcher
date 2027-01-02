@@ -47,10 +47,17 @@ fn cli_to_sqlite_to_stopped_service_shim() {
             .len(),
         0
     );
-    assert!(service.cli(&["use", "local.invalid"], "", 1)["error"]
-        .as_str()
-        .unwrap()
-        .contains("ambiguous"));
+    let ambiguous = service.cli(&["use", "local.invalid"], "", 1);
+    assert!(ambiguous["error"].is_string());
+    assert_eq!(
+        reader
+            .read_selection(Provider::Codex)
+            .unwrap()
+            .active
+            .unwrap()
+            .as_str(),
+        a
+    );
     assert_eq!(cli(&["limit", a, "95"])["reserve_limit"], 95);
     service.cli(&["limit", a, "96"], "", 2);
     assert_eq!(cli(&["limit", a])["reserve_limit"], 95);
@@ -72,7 +79,9 @@ fn cli_to_sqlite_to_stopped_service_shim() {
         assert_eq!(result["auto_use_fable"], fable);
         assert_eq!(result["auto_use_override"], weekly);
     }
-    assert!(cli(&["auto-reset", a, "global"])["auto_use_override"].is_null());
+    assert!(cli(&["auto-reset", a, "global"])
+        .get("auto_use_override")
+        .is_some_and(Value::is_null));
     let inactive = cli(&["inactive", a, "on"]);
     assert_eq!(inactive["inactive"], true);
     assert_eq!(inactive, cli(&["inactive", a, "on"]));
@@ -86,8 +95,10 @@ fn cli_to_sqlite_to_stopped_service_shim() {
         b
     );
     service.cli(&["use", a], "", 1);
-    cli(&["inactive", a, "off"]);
-    cli(&["use", first["email"].as_str().unwrap()]);
+    assert_eq!(cli(&["inactive", a, "off"])["inactive"], false);
+    let repicked = cli(&["use", first["email"].as_str().unwrap()]);
+    assert_eq!(repicked["id"], a);
+    assert_eq!(repicked["active"], true);
     let settings = [
         "settings",
         "set",
@@ -157,6 +168,10 @@ fn login_sessions_end_at_shutdown_but_enrollments_survive() {
     let imported = s.ok(&["login", "import", "copilot"]);
     s.stop();
     s.start();
+    let survived = s.ok(&["accounts"]);
+    assert_eq!(survived.as_array().unwrap().len(), 2);
+    assert_eq!(survived[0]["id"], complete["account_id"]);
+    assert_eq!(survived[1]["id"], imported["id"]);
     s.cli(
         &["login", "finish", pending["state"].as_str().unwrap()],
         "",
@@ -265,6 +280,8 @@ fn waiting_login_streams_each_transition_once() {
     assert_eq!(pending["status"], "pending");
     let completed = s.ok(&["login", "finish", pending["state"].as_str().unwrap()]);
     let event: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+    assert_eq!(event["status"], "completed");
+    assert!(event["account_id"].is_string());
     assert_eq!(event, completed);
     assert!(lines.next().is_none());
     assert!(waiter.wait().unwrap().success());
@@ -283,6 +300,7 @@ fn harness_basenames_bypass_management_even_without_a_database() {
         "gemini",
         "copilot",
     ] {
+        // Without an extra positional arg after -c, POSIX sh sets $0 to execve's real argv[0].
         let output = Command::new(BIN)
             .arg0(name)
             .env_clear()
@@ -291,17 +309,12 @@ fn harness_basenames_bypass_management_even_without_a_database() {
             .env("KEEP", "kept")
             .args([
                 "-c",
-                r#"printf '%s %s %s %s' "$0" "$KEEP" "$SWITCHER_ADDR" "$1"; exit 42"#,
-                name,
-                "--json",
+                r#"printf '%s %s %s' "$0" "$KEEP" "$SWITCHER_ADDR"; exit 42"#,
             ])
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(42));
-        assert_eq!(
-            output.stdout,
-            format!("{name} kept ignored --json").as_bytes()
-        );
+        assert_eq!(output.stdout, format!("{name} kept ignored").as_bytes());
         assert!(output.stderr.is_empty());
     }
 }
