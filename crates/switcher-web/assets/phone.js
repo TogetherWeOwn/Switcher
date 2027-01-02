@@ -1,6 +1,6 @@
 // Reuse presentation helpers only. The phone has its own transport and lifecycle.
 import {
-  accountPath, button, el, identity, initAppearance, initTabs, localTime,
+  accountPath, button, connection, el, identity, initAppearance, initTabs, localTime,
   meter, providers, resetConfirmation, table, usage
 } from "./app.js";
 
@@ -17,11 +17,6 @@ function message(text = "", error = false) {
   $("#banner").hidden = !text;
   $("#banner").classList.toggle("error", error);
   $("#banner").textContent = text;
-}
-
-function connection(text, online = false) {
-  $("#connection").textContent = text;
-  $("#connection").classList.toggle("online", online);
 }
 
 function invalidate() {

@@ -221,35 +221,4 @@ impl StateStore {
             Ok(true)
         })
     }
-
-    pub fn set_reserve_limit(
-        &mut self,
-        id: &AccountId,
-        reserve: Option<ReserveLimit>,
-    ) -> Result<()> {
-        self.update_policy(id, "reserve_limit", reserve.map(|v| v.get().to_string()))
-    }
-
-    pub fn set_end_date(
-        &mut self,
-        id: &AccountId,
-        end: Option<EndDate>,
-        today: EndDate,
-    ) -> Result<()> {
-        if let Some(day) = end {
-            day.check_settable(today)?;
-        }
-        self.update_policy(id, "end_date", end.map(|d| d.to_string()))
-    }
-
-    fn update_policy(&mut self, id: &AccountId, column: &str, value: Option<String>) -> Result<()> {
-        self.db.transaction(true, |db| {
-            let sql = format!(
-                "UPDATE accounts SET {column}=?, account_revision=?
-                WHERE account_id=? RETURNING provider"
-            );
-            let row = db.one(&sql, &[value, val(generation(db)?.0), val(id.as_str())])?;
-            bump(db, row.required(0)?.parse()?)
-        })
-    }
 }

@@ -36,68 +36,36 @@ fn path_text(path: &Path) -> Result<&str> {
         .ok_or_else(|| Error::new(409, "invalid lifecycle path"))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Fingerprint {
-    Absent,
-    File { sha256: String, mode: u32 },
-    Link { target: String },
-    Other,
+fn fingerprint(path: &Path) -> Result<Value> {
+    let meta = match path.symlink_metadata() {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(json!({"kind":"absent"})),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(path)?
+            .to_str()
+            .ok_or_else(|| Error::new(409, "invalid symlink target"))?
+            .to_owned();
+        Ok(json!({"kind":"link","target":target}))
+    } else if meta.is_file() {
+        Ok(
+            json!({"kind":"file","sha256":sha256_hex(&fs::read(path)?),"mode":meta.permissions().mode() & 0o777}),
+        )
+    } else {
+        Ok(json!({"kind":"other"}))
+    }
 }
 
-impl Fingerprint {
-    fn of_path(path: &Path) -> Result<Self> {
-        let meta = match path.symlink_metadata() {
-            Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::Absent),
-            Err(e) => return Err(e.into()),
-        };
-        if meta.file_type().is_symlink() {
-            let target = fs::read_link(path)?
-                .to_str()
-                .ok_or_else(|| Error::new(409, "invalid symlink target"))?
-                .to_owned();
-            return Ok(Self::Link { target });
-        }
-        if meta.is_file() {
-            return Ok(Self::File {
-                sha256: sha256_hex(&fs::read(path)?),
-                mode: meta.permissions().mode() & 0o777,
-            });
-        }
-        Ok(Self::Other)
+fn check_conflict(path: &Path, expected: Option<&Value>) -> Result<()> {
+    let current = fingerprint(path)?;
+    if current["kind"] != "absent" && expected.is_none_or(|e| *e != current) {
+        return Err(Error::new(
+            409,
+            format!("conflicting file exists at {}", path.display()),
+        ));
     }
-
-    fn to_json(&self) -> Value {
-        match self {
-            Self::File { sha256, mode } => json!({"kind":"file","sha256":sha256,"mode":mode}),
-            Self::Link { target } => json!({"kind":"link","target":target}),
-            Self::Absent => json!({"kind":"absent"}),
-            Self::Other => json!({"kind":"other"}),
-        }
-    }
-
-    fn from_json(v: &Value) -> Result<Self> {
-        match v["kind"].as_str() {
-            Some("file") => Ok(Self::File {
-                sha256: v["sha256"]
-                    .as_str()
-                    .ok_or_else(|| Error::new(409, "invalid manifest entry"))?
-                    .into(),
-                mode: v["mode"]
-                    .as_u64()
-                    .and_then(|m| u32::try_from(m).ok())
-                    .ok_or_else(|| Error::new(409, "invalid manifest mode"))?,
-            }),
-            Some("link") => Ok(Self::Link {
-                target: v["target"]
-                    .as_str()
-                    .ok_or_else(|| Error::new(409, "invalid link target"))?
-                    .into(),
-            }),
-            Some("absent") => Ok(Self::Absent),
-            _ => Err(Error::new(409, "invalid manifest fingerprint")),
-        }
-    }
+    Ok(())
 }
 
 fn ensure_dir(path: &Path, mode: u32) -> Result<()> {
@@ -110,8 +78,7 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
         .parent()
         .ok_or_else(|| Error::new(409, "missing parent"))?;
     ensure_dir(dir, 0o755)?;
-    let staged = local_file::StagedFile::write(dir, bytes, mode)?;
-    staged.replace(path)?;
+    local_file::StagedFile::write(dir, bytes, mode)?.replace(path)?;
     Ok(())
 }
 
@@ -133,15 +100,16 @@ fn atomic_symlink(path: &Path, target: &str) -> Result<()> {
 }
 
 fn systemctl(args: &[&str]) -> Result<()> {
-    let status = Command::new("systemctl")
+    let ok = Command::new("systemctl")
         .arg("--user")
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map_err(|e| Error::new(409, format!("systemctl failed: {e}")))?;
-    if !status.success() {
+        .map_err(|e| Error::new(409, format!("systemctl failed: {e}")))?
+        .success();
+    if !ok {
         return Err(Error::new(409, "systemctl --user command failed"));
     }
     Ok(())
@@ -185,33 +153,12 @@ impl InstallPlan {
         self.prefix.join("lib/switcher/bin")
     }
 
-    fn user_unit(&self) -> PathBuf {
-        self.units.join("switcher.service")
-    }
-
-    fn autostart_link(&self) -> PathBuf {
-        self.units.join("default.target.wants/switcher.service")
-    }
-
-    fn manifest_path(&self) -> PathBuf {
-        self.state.join("install.json")
-    }
-
-    fn hand_back_path(&self) -> PathBuf {
-        self.state.join("hand-back.json")
-    }
-
-    fn previous_binary(&self) -> PathBuf {
-        self.binary().with_file_name("switcher.prev")
-    }
-
     fn handed_back(&self) -> bool {
-        self.hand_back_path().symlink_metadata().is_ok()
+        self.state.join("hand-back.json").symlink_metadata().is_ok()
     }
 
-    fn load_manifest(&self) -> Result<Option<BTreeMap<PathBuf, Fingerprint>>> {
-        let path = self.manifest_path();
-        let bytes = match fs::read(&path) {
+    fn load_manifest(&self) -> Result<Option<BTreeMap<PathBuf, Value>>> {
+        let bytes = match fs::read(self.state.join("install.json")) {
             Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
@@ -221,21 +168,24 @@ impl InstallPlan {
         let obj = v["files"]
             .as_object()
             .ok_or_else(|| Error::new(409, "invalid install manifest"))?;
-        let mut files = BTreeMap::new();
-        for (p, fp) in obj {
-            files.insert(PathBuf::from(p), Fingerprint::from_json(fp)?);
-        }
-        Ok(Some(files))
+        Ok(Some(
+            obj.iter()
+                .map(|(p, fp)| (PathBuf::from(p), fp.clone()))
+                .collect(),
+        ))
     }
 
-    fn save_manifest(&self, files: &BTreeMap<PathBuf, Fingerprint>) -> Result<()> {
+    fn save_manifest(&self, files: &BTreeMap<PathBuf, Value>) -> Result<()> {
         ensure_dir(&self.state, 0o700)?;
         let map: BTreeMap<_, _> = files
             .iter()
-            .map(|(p, fp)| (p.to_string_lossy().into_owned(), fp.to_json()))
+            .map(|(p, fp)| (p.to_string_lossy().into_owned(), fp.clone()))
             .collect();
-        let data = serde_json::to_vec(&json!({"schema": 1, "files": map}))?;
-        atomic_write(&self.manifest_path(), &data, 0o600)
+        atomic_write(
+            &self.state.join("install.json"),
+            &serde_json::to_vec(&json!({"schema": 1, "files": map}))?,
+            0o600,
+        )
     }
 
     fn render_unit(&self) -> Result<Vec<u8>> {
@@ -243,20 +193,20 @@ impl InstallPlan {
             .replace('%', "%%")
             .replace('\\', "\\\\")
             .replace('"', "\\\"");
-        let marker = path_text(&self.hand_back_path())?.replace('%', "%%");
-        let mut out = String::new();
-        for line in UNIT.lines() {
-            if line.starts_with("ExecStart=") {
-                out.push_str(&line.replace("%h/.local/bin/switcher", &bin));
-            } else if line.starts_with("ConditionPathExists=") {
-                out.push_str(
-                    &line.replace("%h/.local/state/switcher/lifecycle/hand-back.json", &marker),
-                );
-            } else {
-                out.push_str(line);
-            }
-            out.push('\n');
-        }
+        let marker = path_text(&self.state.join("hand-back.json"))?.replace('%', "%%");
+        let out: String = UNIT
+            .lines()
+            .map(|line| {
+                let s = if line.starts_with("ExecStart=") {
+                    line.replace("%h/.local/bin/switcher", &bin)
+                } else if line.starts_with("ConditionPathExists=") {
+                    line.replace("%h/.local/state/switcher/lifecycle/hand-back.json", &marker)
+                } else {
+                    line.to_owned()
+                };
+                format!("{s}\n")
+            })
+            .collect();
         Ok(out.into_bytes())
     }
 
@@ -266,10 +216,7 @@ impl InstallPlan {
         }
         let mut files = self.load_manifest()?.unwrap_or_default();
         let bytes = fs::read(artifact)?;
-        let bin_fp = Fingerprint::File {
-            sha256: sha256_hex(&bytes),
-            mode: 0o755,
-        };
+        let bin_fp = json!({"kind":"file","sha256":sha256_hex(&bytes),"mode":0o755});
         let binary = self.binary();
         if files.get(&binary).is_some_and(|e| e != &bin_fp) {
             return Err(Error::new(
@@ -282,9 +229,7 @@ impl InstallPlan {
         files.insert(binary.clone(), bin_fp);
 
         let target = path_text(&binary)?.to_owned();
-        let link_fp = Fingerprint::Link {
-            target: target.clone(),
-        };
+        let link_fp = json!({"kind":"link","target":target});
         for name in SHIM_NAMES {
             let p = self.shim_dir().join(name);
             check_conflict(&p, files.get(&p))?;
@@ -293,15 +238,12 @@ impl InstallPlan {
         }
 
         let unit_bytes = self.render_unit()?;
-        let unit = self.user_unit();
+        let unit = self.units.join("switcher.service");
         check_conflict(&unit, files.get(&unit))?;
         atomic_write(&unit, &unit_bytes, 0o644)?;
         files.insert(
             unit,
-            Fingerprint::File {
-                sha256: sha256_hex(&unit_bytes),
-                mode: 0o644,
-            },
+            json!({"kind":"file","sha256":sha256_hex(&unit_bytes),"mode":0o644}),
         );
         self.save_manifest(&files)?;
         if use_systemd {
@@ -316,15 +258,15 @@ impl InstallPlan {
         };
         let mut preserved = Vec::new();
         for (path, expected) in &files {
-            let current = Fingerprint::of_path(path)?;
+            let current = fingerprint(path)?;
             if &current == expected {
                 let _ = fs::remove_file(path);
-            } else if current != Fingerprint::Absent {
+            } else if current["kind"] != "absent" {
                 preserved.push(path.clone());
             }
         }
-        let _ = fs::remove_file(self.hand_back_path());
-        let _ = fs::remove_file(self.manifest_path());
+        let _ = fs::remove_file(self.state.join("hand-back.json"));
+        let _ = fs::remove_file(self.state.join("install.json"));
         if use_systemd {
             let _ = systemctl(&["stop", "switcher.service"]);
             let _ = systemctl(&["daemon-reload"]);
@@ -336,15 +278,15 @@ impl InstallPlan {
         let Some(files) = self.load_manifest()? else {
             return Ok("NotInstalled");
         };
-        let unit = self.user_unit();
-        if files.get(&unit) != Some(&Fingerprint::of_path(&unit)?) {
+        let unit = self.units.join("switcher.service");
+        if files.get(&unit) != Some(&fingerprint(&unit)?) {
             return Ok("Modified");
         }
-        let link = self.autostart_link();
-        let current = Fingerprint::of_path(&link)?;
+        let link = self.units.join("default.target.wants/switcher.service");
+        let current = fingerprint(&link)?;
         Ok(match files.get(&link) {
             Some(expected) if *expected == current => "Enabled",
-            None if current == Fingerprint::Absent => "Disabled",
+            None if current["kind"] == "absent" => "Disabled",
             _ => "Modified",
         })
     }
@@ -356,7 +298,7 @@ impl InstallPlan {
         let Some(mut files) = self.load_manifest()? else {
             return Err(Error::new(409, "Switcher is not installed"));
         };
-        let link = self.autostart_link();
+        let link = self.units.join("default.target.wants/switcher.service");
         if enable {
             if self.autostart_status()? == "Modified" {
                 return Err(Error::new(
@@ -364,26 +306,16 @@ impl InstallPlan {
                     "autostart unit or link modified externally",
                 ));
             }
-            let target = "../switcher.service";
-            atomic_symlink(&link, target)?;
-            files.insert(
-                link,
-                Fingerprint::Link {
-                    target: target.into(),
-                },
-            );
-        } else {
-            let current = Fingerprint::of_path(&link)?;
-            if let Some(expected) = files.get(&link) {
-                if &current == expected {
-                    let _ = fs::remove_file(&link);
-                    files.remove(&link);
-                } else if current == Fingerprint::Absent {
-                    files.remove(&link);
-                } else {
-                    return Err(Error::new(409, "autostart link modified externally"));
-                }
+            atomic_symlink(&link, "../switcher.service")?;
+            files.insert(link, json!({"kind":"link","target":"../switcher.service"}));
+        } else if let Some(expected) = files.get(&link) {
+            let current = fingerprint(&link)?;
+            if &current == expected {
+                let _ = fs::remove_file(&link);
+            } else if current["kind"] != "absent" {
+                return Err(Error::new(409, "autostart link modified externally"));
             }
+            files.remove(&link);
         }
         self.save_manifest(&files)?;
         if use_systemd {
@@ -397,8 +329,9 @@ impl InstallPlan {
         codex_home: &Path,
         selected: Option<(&AccountId, &Path)>,
     ) -> Result<String> {
+        let marker = self.state.join("hand-back.json");
         if self.handed_back() {
-            let v: Value = serde_json::from_slice(&fs::read(self.hand_back_path())?)?;
+            let v: Value = serde_json::from_slice(&fs::read(&marker)?)?;
             return Ok(v["codex_login"].as_str().unwrap_or("preserved").into());
         }
         let Some(mut files) = self.load_manifest()? else {
@@ -408,12 +341,14 @@ impl InstallPlan {
         for path in SHIM_NAMES
             .into_iter()
             .map(|n| self.shim_dir().join(n))
-            .chain(std::iter::once(self.autostart_link()))
+            .chain(std::iter::once(
+                self.units.join("default.target.wants/switcher.service"),
+            ))
         {
             if let Some(expected) = files.get(&path) {
-                if &Fingerprint::of_path(&path)? == expected {
+                if &fingerprint(&path)? == expected {
                     let _ = fs::remove_file(&path);
-                    suspended.push(json!({"path": path, "entry": expected.to_json()}));
+                    suspended.push(json!({"path": path, "entry": expected}));
                     files.remove(&path);
                 }
             }
@@ -429,16 +364,17 @@ impl InstallPlan {
             HandBack::PreserveExisting => "Preserved",
             HandBack::NoInstallation => "NoInstallation",
             HandBack::NoSelection => "NoSelection",
-            HandBack::Ineligible(_) => "Ineligible",
+            HandBack::Ineligible => "Ineligible",
             HandBack::Eligible(_) => {
-                let src = selected.unwrap().1.join("auth.json");
-                if let Some(bytes) = fs::read(&src).ok().filter(|b| !b.is_empty()) {
-                    let dst = codex_home.join("auth.json");
+                if let Some(bytes) = fs::read(selected.unwrap().1.join("auth.json"))
+                    .ok()
+                    .filter(|b| !b.is_empty())
+                {
                     let mut f = OpenOptions::new()
                         .create_new(true)
                         .write(true)
                         .mode(0o600)
-                        .open(&dst)?;
+                        .open(codex_home.join("auth.json"))?;
                     f.write_all(&bytes)?;
                     f.sync_all()?;
                     "Transferred"
@@ -448,12 +384,13 @@ impl InstallPlan {
             }
         };
         ensure_dir(&self.state, 0o700)?;
-        let record = json!({
-            "schema": 1,
-            "suspended": suspended,
-            "codex_login": outcome,
-        });
-        atomic_write(&self.hand_back_path(), &serde_json::to_vec(&record)?, 0o600)?;
+        atomic_write(
+            &marker,
+            &serde_json::to_vec(
+                &json!({"schema": 1, "suspended": suspended, "codex_login": outcome}),
+            )?,
+            0o600,
+        )?;
         self.save_manifest(&files)?;
         Ok(outcome.into())
     }
@@ -465,21 +402,21 @@ impl InstallPlan {
         let Some(mut files) = self.load_manifest()? else {
             return Err(Error::new(409, "Switcher is not installed"));
         };
-        let record: Value = serde_json::from_slice(&fs::read(self.hand_back_path())?)?;
-        if let Some(items) = record["suspended"].as_array() {
-            for item in items {
-                let Some(path) = item["path"].as_str().map(PathBuf::from) else {
-                    continue;
-                };
-                if let Ok(Fingerprint::Link { target }) = Fingerprint::from_json(&item["entry"]) {
-                    if Fingerprint::of_path(&path)? == Fingerprint::Absent {
-                        atomic_symlink(&path, &target)?;
-                        files.insert(path, Fingerprint::Link { target });
-                    }
+        let marker = self.state.join("hand-back.json");
+        let record: Value = serde_json::from_slice(&fs::read(&marker)?)?;
+        for item in record["suspended"].as_array().into_iter().flatten() {
+            if let (Some(path), Some("link"), Some(target)) = (
+                item["path"].as_str().map(PathBuf::from),
+                item["entry"]["kind"].as_str(),
+                item["entry"]["target"].as_str(),
+            ) {
+                if fingerprint(&path)?["kind"] == "absent" {
+                    atomic_symlink(&path, target)?;
+                    files.insert(path, item["entry"].clone());
                 }
             }
         }
-        let _ = fs::remove_file(self.hand_back_path());
+        let _ = fs::remove_file(marker);
         self.save_manifest(&files)
     }
 
@@ -487,17 +424,13 @@ impl InstallPlan {
         let Some(mut files) = self.load_manifest()? else {
             return Err(Error::new(409, "Switcher is not installed"));
         };
-        let key_bytes = fs::read(key_path)?;
-        let key = VerifyingKey::from_bytes(
-            key_bytes
-                .as_slice()
-                .try_into()
-                .map_err(|_| Error::new(409, "invalid release signing key"))?,
-        )
-        .map_err(|_| Error::new(409, "invalid release signing key"))?;
+        let key_bytes: [u8; 32] = fs::read(key_path)?
+            .try_into()
+            .map_err(|_| Error::new(409, "invalid release signing key"))?;
+        let key = VerifyingKey::from_bytes(&key_bytes)
+            .map_err(|_| Error::new(409, "invalid release signing key"))?;
         let manifest = fs::read(dir.join("manifest.json"))?;
-        let sig_bytes = fs::read(dir.join("manifest.sig"))?;
-        let sig = Signature::from_slice(&sig_bytes)
+        let sig = Signature::from_slice(&fs::read(dir.join("manifest.sig"))?)
             .map_err(|_| Error::new(409, "invalid release signature"))?;
         key.verify_strict(&manifest, &sig)
             .map_err(|_| Error::new(409, "invalid release signature"))?;
@@ -524,17 +457,16 @@ impl InstallPlan {
             .ok_or_else(|| Error::new(409, "invalid release digest"))?;
 
         let binary = self.binary();
-        let current_fp = Fingerprint::of_path(&binary)?;
+        let current_fp = fingerprint(&binary)?;
         let expected_fp = files
             .get(&binary)
             .ok_or_else(|| Error::new(409, "missing installed binary record"))?;
         if &current_fp != expected_fp {
             return Err(Error::new(409, "installed binary was modified externally"));
         }
-        let current_sha = match expected_fp {
-            Fingerprint::File { sha256, .. } => sha256.as_str(),
-            _ => return Err(Error::new(409, "invalid installed binary record")),
-        };
+        let current_sha = expected_fp["sha256"]
+            .as_str()
+            .ok_or_else(|| Error::new(409, "invalid installed binary record"))?;
         let available = current_sha != digest;
         let mut installed = false;
         if install && available {
@@ -545,39 +477,18 @@ impl InstallPlan {
             if artifact.is_empty() || sha256_hex(&artifact) != digest {
                 return Err(Error::new(409, "release checksum mismatch"));
             }
-            let backup = self.previous_binary();
+            let backup = binary.with_file_name("switcher.prev");
             atomic_write(&backup, &fs::read(&binary)?, 0o755)?;
             atomic_write(&binary, &artifact, 0o755)?;
             files.insert(backup, current_fp);
-            files.insert(
-                binary,
-                Fingerprint::File {
-                    sha256: digest.into(),
-                    mode: 0o755,
-                },
-            );
+            files.insert(binary, json!({"kind":"file","sha256":digest,"mode":0o755}));
             self.save_manifest(&files)?;
             installed = true;
         }
-        Ok(json!({
-            "version": version,
-            "available": available && !installed,
-            "restart_required": installed,
-            "installed": installed,
-        }))
+        Ok(
+            json!({"version": version, "available": available && !installed, "restart_required": installed, "installed": installed}),
+        )
     }
-}
-
-fn check_conflict(path: &Path, expected: Option<&Fingerprint>) -> Result<()> {
-    let current = Fingerprint::of_path(path)?;
-    let expected = expected.unwrap_or(&Fingerprint::Absent);
-    if &current != expected && current != Fingerprint::Absent {
-        return Err(Error::new(
-            409,
-            format!("conflicting file exists at {}", path.display()),
-        ));
-    }
-    Ok(())
 }
 
 impl Service {
@@ -609,10 +520,7 @@ impl Service {
                         setup::inspect_config(&native)?,
                         ConfigStatus::SwitcherConfigured | ConfigStatus::LegacySwitcherPresent
                     ) {
-                        return Err(Error::new(
-                            409,
-                            "restore or remove legacy Codex routing before enabling managed profiles",
-                        ));
+                        return Err(Error::new(409, "restore or remove legacy Codex routing before enabling managed profiles"));
                     }
                     self.store.set_setting("codex.managed", true)?;
                 }
@@ -629,11 +537,9 @@ impl Service {
                 .get_settings()?
                 .get("codex.managed")
                 .is_some_and(|s| s == "false");
-            return Ok(json!({
-                "codex": format!("{:?}", setup::inspect_config(&native)?),
-                "managed_profiles": managed,
-                "model_relay_available": false,
-            }));
+            return Ok(
+                json!({"codex": format!("{:?}", setup::inspect_config(&native)?), "managed_profiles": managed, "model_relay_available": false}),
+            );
         }
         let plan = InstallPlan::from_env()?;
         match (method, path) {
@@ -648,10 +554,9 @@ impl Service {
                 };
                 Ok(json!({"enabled": status == "Enabled", "status": status}))
             }
-            ("GET", ["handback"]) => Ok(json!({
-                "handed_back": plan.handed_back(),
-                "installed": plan.load_manifest()?.is_some(),
-            })),
+            ("GET", ["handback"]) => Ok(
+                json!({"handed_back": plan.handed_back(), "installed": plan.load_manifest()?.is_some()}),
+            ),
             ("POST", ["handback"]) => {
                 let enabled = boolean(&body["enabled"])?;
                 let codex_home = env::var_os("CODEX_HOME")
@@ -682,9 +587,7 @@ impl Service {
             ("GET", ["update"]) => Ok(json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "installed": plan.load_manifest()?.is_some(),
-                "status": if env::var_os("SWITCHER_UPDATE_DIR").is_some()
-                    && env::var_os("SWITCHER_UPDATE_KEY").is_some()
-                {
+                "status": if env::var_os("SWITCHER_UPDATE_DIR").is_some() && env::var_os("SWITCHER_UPDATE_KEY").is_some() {
                     "ready to check"
                 } else {
                     "signed update source not configured"
@@ -705,9 +608,11 @@ impl Service {
                             )
                         })
                 };
-                let dir = configured("SWITCHER_UPDATE_DIR")?;
-                let key = configured("SWITCHER_UPDATE_KEY")?;
-                plan.update(&dir, &key, path.len() == 1)
+                plan.update(
+                    &configured("SWITCHER_UPDATE_DIR")?,
+                    &configured("SWITCHER_UPDATE_KEY")?,
+                    path.len() == 1,
+                )
             }
             _ => Err(missing()),
         }

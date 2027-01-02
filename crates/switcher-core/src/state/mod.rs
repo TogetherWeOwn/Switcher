@@ -288,28 +288,6 @@ impl StateStore {
         })
     }
 
-    pub fn commit_exhaustion_and_failover(
-        &mut self,
-        p: Provider,
-        exhausted: &AccountId,
-        until: Timestamp,
-        expected: Revision,
-        next: &AccountId,
-    ) -> Result<Revision> {
-        self.db.transaction(true, |db| {
-            if check_revision(db, p, expected)?.active.as_ref() != Some(exhausted)
-                || exhausted == next
-            {
-                return Err(StateError::Invalid("invalid failover source"));
-            }
-            db.execute(
-                "UPDATE accounts SET exhausted_until=? WHERE account_id=?",
-                &[val(until.0), val(exhausted.as_str())],
-            )?;
-            select(db, p, expected, next, false, None)
-        })
-    }
-
     pub fn commit_auto_switch(
         &mut self,
         p: Provider,
@@ -443,14 +421,5 @@ impl SnapshotReader {
 
     pub fn read_selection(&mut self, p: Provider) -> Result<SelectionSnapshot> {
         self.0.transaction(false, |db| snapshot(db, p))
-    }
-
-    pub fn read_all_selections(&mut self) -> Result<Vec<SelectionSnapshot>> {
-        self.0.transaction(false, |db| {
-            db.query("SELECT provider FROM providers ORDER BY sort_order", &[])?
-                .iter()
-                .map(|r| snapshot(db, r.required(0)?.parse()?))
-                .collect()
-        })
     }
 }

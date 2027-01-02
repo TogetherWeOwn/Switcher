@@ -1,8 +1,7 @@
 //! Switcher-owned Linux Desktop pin store and local session index.
 use super::*;
 use std::collections::BTreeMap;
-use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::Write;
+use std::fs::{DirBuilder, File, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -120,21 +119,9 @@ impl Desktop {
     }
 
     fn save(&self, state: &Value) -> Result<()> {
-        let temp = self.root.join("session-index.next");
-        match fs::remove_file(&temp) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(registry_unavailable()),
-            _ => (),
-        }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)
-            .map_err(|_| registry_unavailable())?;
-        file.write_all(&serde_json::to_vec(state).map_err(|_| registry_unavailable())?)
-            .and_then(|_| file.sync_all())
-            .and_then(|_| fs::rename(&temp, self.root.join(INDEX)))
-            .and_then(|_| File::open(&self.root)?.sync_all())
+        let bytes = serde_json::to_vec(state).map_err(|_| registry_unavailable())?;
+        local_file::StagedFile::write(&self.root, &bytes, 0o600)
+            .and_then(|s| s.replace(&self.root.join(INDEX)))
             .map_err(|_| registry_unavailable())
     }
 

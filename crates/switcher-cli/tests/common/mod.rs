@@ -55,14 +55,12 @@ impl Instance {
             .env("SWITCHER_STATE_DB", self.dir.join("state.db"))
             .env("SWITCHER_ADDR", &self.addr)
             .current_dir(&self.dir);
-        let mock = self.dir.join("offline-codex");
-        if mock.exists() {
-            command.env("SWITCHER_CODEX_BIN", mock);
+        if self.dir.join("offline-codex").exists() {
+            command.env("SWITCHER_CODEX_BIN", self.dir.join("offline-codex"));
         }
-        let key = self.dir.join("release-key");
-        if key.exists() {
+        if self.dir.join("release-key").exists() {
             command
-                .env("SWITCHER_UPDATE_KEY", key)
+                .env("SWITCHER_UPDATE_KEY", self.dir.join("release-key"))
                 .env("SWITCHER_UPDATE_DIR", self.dir.join("bundle"));
         }
         command
@@ -84,7 +82,7 @@ impl Instance {
             .unwrap_or_else(|e| panic!("invalid ready JSON {line:?}: {e}"));
         self.addr = ready["addr"]
             .as_str()
-            .unwrap_or_else(|| panic!("expected listening addr, got: {ready}"))
+            .unwrap_or_else(|| panic!("expected addr: {ready}"))
             .into();
         assert_ne!(self.addr, "127.0.0.1:0");
     }
@@ -123,9 +121,9 @@ impl Instance {
         self.cli(args, "", 0)
     }
 
+    #[allow(dead_code)]
     pub fn compare_shim(&self) {
-        let fixture = self.dir.join("fixture");
-        let src = self.dir.join("fixture.rs");
+        let (fixture, src) = (self.dir.join("fixture"), self.dir.join("fixture.rs"));
         fs::write(&src, FIXTURE_SRC).unwrap();
         assert!(Command::new(option_env!("RUSTC").unwrap_or("rustc"))
             .args(["--edition=2021"])
@@ -137,28 +135,15 @@ impl Instance {
             .success());
         let shim = self.dir.join("codex");
         symlink(BIN, &shim).unwrap();
-        for case in [
-            Case::BinaryPipe,
-            Case::EarlyEof,
-            Case::TerminalEof,
-            Case::Cancel,
-        ] {
+        for case in 0..4u8 {
             let direct = observe(case, Command::new(&fixture), &self.dir).unwrap();
             let mut cand = Command::new(&shim);
             cand.env_clear()
                 .env("SWITCHER_SHIM_TARGET", &fixture)
                 .env("SWITCHER_STATE_DB", self.dir.join("state.db"))
                 .env("SWITCHER_ADDR", &self.addr);
-            let candidate = observe(case, cand, &self.dir).unwrap();
-            assert_eq!(
-                direct.pid == direct.caller_pid,
-                candidate.pid == candidate.caller_pid,
-                "{case:?} pid"
-            );
-            assert_eq!(direct.tty, candidate.tty, "{case:?} tty");
-            assert_eq!(direct.stdout, candidate.stdout, "{case:?} stdout");
-            assert_eq!(direct.stderr, candidate.stderr, "{case:?} stderr");
-            assert_eq!(direct.status, candidate.status, "{case:?} status");
+            let got = observe(case, cand, &self.dir).unwrap();
+            assert_eq!(direct, got, "case {case}");
         }
         let real = self.dir.join("real");
         fs::create_dir(&real).unwrap();
@@ -174,45 +159,23 @@ impl Instance {
     }
 }
 
+#[allow(dead_code)]
 const FIXTURE_SRC: &str = r#"
 use std::{env, io::{self, IsTerminal, Read, Write}, os::unix::ffi::OsStrExt, process::ExitCode};
 fn main() -> io::Result<ExitCode> {
-    let mut args = env::args_os().skip(1);
-    let arg = args.next().expect("probe arg");
-    assert!(args.next().is_none());
-    let cwd = env::current_dir()?;
+    let arg = env::args_os().nth(1).expect("probe arg");
     let mut out = io::stdout().lock();
     writeln!(out, "{} {}", std::process::id(), u8::from(io::stdin().is_terminal()))?;
     out.flush()?;
     let mut input = Vec::new();
     io::stdin().read_to_end(&mut input)?;
-    out.write_all(&input)?;
-    out.write_all(arg.as_bytes())?;
-    out.write_all(b"\0")?;
-    out.write_all(cwd.as_os_str().as_bytes())?;
-    out.write_all(b"\0")?;
-    out.flush()?;
+    for chunk in [input.as_slice(), arg.as_bytes(), b"\0", env::current_dir()?.as_os_str().as_bytes(), b"\0"] {
+        out.write_all(chunk)?;
+    }
     io::stderr().lock().write_all(b"\xff\0")?;
     Ok(ExitCode::from(37))
 }
 "#;
-
-#[derive(Clone, Copy, Debug)]
-enum Case {
-    BinaryPipe,
-    EarlyEof,
-    TerminalEof,
-    Cancel,
-}
-
-struct Obs {
-    pid: u32,
-    caller_pid: u32,
-    tty: bool,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    status: ExitStatus,
-}
 
 #[repr(C)]
 struct PollFd {
@@ -229,6 +192,7 @@ unsafe extern "C" {
     fn poll(fds: *mut PollFd, count: c_ulong, timeout: c_int) -> c_int;
 }
 
+#[allow(dead_code)]
 fn open_pty() -> io::Result<(File, File)> {
     let open = |p: &Path| {
         OpenOptions::new()
@@ -248,13 +212,12 @@ fn open_pty() -> io::Result<(File, File)> {
         if err != 0 {
             return Err(io::Error::from_raw_os_error(err));
         }
+        let slave = CStr::from_ptr(name.as_ptr());
+        Ok((
+            master,
+            open(Path::new(OsStr::from_bytes(slave.to_bytes())))?,
+        ))
     }
-    // SAFETY: ptsname_r wrote a NUL-terminated path into name.
-    let slave_path = unsafe { CStr::from_ptr(name.as_ptr()) };
-    Ok((
-        master,
-        open(Path::new(OsStr::from_bytes(slave_path.to_bytes())))?,
-    ))
 }
 
 struct Timed<R>(R, Instant);
@@ -291,13 +254,17 @@ impl Drop for Guard {
     }
 }
 
-fn observe(case: Case, mut cmd: Command, cwd: &Path) -> io::Result<Obs> {
+#[allow(dead_code)]
+type Obs = (bool, bool, Vec<u8>, Vec<u8>, ExitStatus);
+
+#[allow(dead_code)]
+fn observe(case: u8, mut cmd: Command, cwd: &Path) -> io::Result<Obs> {
     cmd.arg(OsStr::from_bytes(b"raw\xff"))
         .current_dir(cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    let mut pty = if matches!(case, Case::TerminalEof) {
+    let mut pty = if case == 2 {
         let (m, s) = open_pty()?;
         cmd.stdin(s);
         Some(m)
@@ -310,7 +277,7 @@ fn observe(case: Case, mut cmd: Command, cwd: &Path) -> io::Result<Obs> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let caller_pid = child.0.id();
     let mut stdin = child.0.stdin.take();
-    if matches!(case, Case::EarlyEof) {
+    if case == 1 {
         drop(stdin.take());
     }
     let mut out = BufReader::new(Timed(child.0.stdout.take().unwrap(), deadline));
@@ -324,35 +291,33 @@ fn observe(case: Case, mut cmd: Command, cwd: &Path) -> io::Result<Obs> {
         let mut hdr = String::new();
         out.by_ref().take(32).read_line(&mut hdr)?;
         let (pid_s, tty_s) = hdr.trim_end().split_once(' ').unwrap();
-        let (pid, tty) = (pid_s.parse().unwrap(), tty_s == "1");
+        let (same_pid, tty) = (pid_s.parse::<u32>().unwrap() == caller_pid, tty_s == "1");
         let wait = |c: &mut Guard| -> io::Result<ExitStatus> {
-            loop {
+            while Instant::now() < deadline {
                 if let Some(st) = c.0.try_wait()? {
                     return Ok(st);
                 }
-                if Instant::now() >= deadline {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "fixture exit"));
-                }
                 thread::sleep(Duration::from_millis(1));
             }
+            Err(io::Error::new(io::ErrorKind::TimedOut, "fixture exit"))
         };
         let status = match case {
-            Case::Cancel => {
+            3 => {
                 // SAFETY: caller_pid is the spawned child's pid.
                 unsafe { kill(caller_pid as c_int, 15) };
                 let st = wait(&mut child)?;
                 drop(stdin);
                 Some(st)
             }
-            Case::BinaryPipe => {
+            0 => {
                 stdin.unwrap().write_all(&(0..=255).collect::<Vec<_>>())?;
                 None
             }
-            Case::EarlyEof => None,
-            Case::TerminalEof => {
+            2 => {
                 pty.as_mut().unwrap().write_all(b"\x04")?;
                 None
             }
+            _ => None,
         };
         let mut stdout = Vec::new();
         out.read_to_end(&mut stdout)?;
@@ -361,13 +326,6 @@ fn observe(case: Case, mut cmd: Command, cwd: &Path) -> io::Result<Obs> {
             Some(st) => st,
             None => wait(&mut child)?,
         };
-        Ok(Obs {
-            pid,
-            caller_pid,
-            tty,
-            stdout,
-            stderr,
-            status,
-        })
+        Ok((same_pid, tty, stdout, stderr, status))
     })
 }

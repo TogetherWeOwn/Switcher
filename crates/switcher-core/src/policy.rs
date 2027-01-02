@@ -3,10 +3,6 @@ use std::cmp::Reverse;
 
 pub const DISPLAY_STALE_SECS: DurationSecs = DurationSecs(300);
 pub const TAKEOVER_FRESHNESS_SECS: DurationSecs = DurationSecs(900);
-pub const AUTO_RESET_GUARD_SECS: DurationSecs = DurationSecs(300);
-pub const FABLE_EMPTY_BANK_WAIT_SECS: DurationSecs = DurationSecs(900);
-pub const REFUSED_DURATION_SECS: DurationSecs = DurationSecs(6 * 3600);
-pub const TRANSIENT_HOLD_SECS: DurationSecs = DurationSecs(3600);
 pub const MANUAL_HOLD_SECS: DurationSecs = DurationSecs(3600);
 pub const AUTO_SWITCH_COOLDOWN_SECS: DurationSecs = DurationSecs(600);
 pub const AUTO_SWITCH_RETRY_SECS: DurationSecs = DurationSecs(60);
@@ -61,10 +57,6 @@ pub fn headroom(a: &AccountRecord, now: Timestamp) -> Option<u8> {
         .filter(|room| *room > 0)
 }
 
-pub fn ending_qualifies(a: &AccountRecord, now: Timestamp, local_day_end: Timestamp) -> bool {
-    a.end_date.is_some() && now < local_day_end && headroom(a, now) >= Some(PULL_HEADROOM)
-}
-
 fn active_end(a: &AccountRecord, now: Timestamp, ends: &LocalDayEnds) -> Option<EndDate> {
     a.end_date.filter(|date| ends.get(date) > Some(&now))
 }
@@ -113,19 +105,6 @@ pub fn select_failover(
         next: next.map(|a| a.id.clone()),
         downgrade,
     }
-}
-
-pub fn select_initial_or_fallback(
-    state: &ProviderPolicyState,
-    now: Timestamp,
-    ends: &LocalDayEnds,
-) -> Option<AccountId> {
-    state
-        .active
-        .as_ref()
-        .filter(|id| state.account(id).is_some_and(|a| eligible(a, now)))
-        .cloned()
-        .or_else(|| select_failover(state, None, now, ends).next)
 }
 
 fn candidates<'a>(
@@ -247,106 +226,5 @@ pub fn decide_on_observation(
             Decision::RetryAt(now.after(AUTO_SWITCH_RETRY_SECS))
         }
         None => Decision::Keep,
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ResetKind {
-    Weekly,
-    Fable,
-}
-
-impl ResetPolicyState {
-    pub fn note_empty_fable_bank(&mut self, now: Timestamp) {
-        self.fable_empty_bank_until = Some(now.after(FABLE_EMPTY_BANK_WAIT_SECS));
-    }
-
-    pub fn can_auto_reset(&self, kind: ResetKind, global: bool, now: Timestamp) -> bool {
-        if self.pending_reset
-            || !self.banked_reset_available
-            || self
-                .last_auto_reset_at
-                .is_some_and(|t| now < t.after(AUTO_RESET_GUARD_SECS))
-        {
-            return false;
-        }
-        match kind {
-            ResetKind::Weekly => self.auto_use_override.unwrap_or(global),
-            ResetKind::Fable => self.auto_use_fable && self.fable_empty_bank_until <= Some(now),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RefusalDecision {
-    Stale,
-    HoldForReset(ResetKind),
-    Switch(AccountId),
-    PassThrough,
-}
-
-pub fn decide_on_confirmed_limit(
-    state: &ProviderPolicyState,
-    account_id: &AccountId,
-    expected_revision: Revision,
-    now: Timestamp,
-    ends: &LocalDayEnds,
-) -> RefusalDecision {
-    if expected_revision != state.revision || state.active.as_ref() != Some(account_id) {
-        return RefusalDecision::Stale;
-    }
-    let Some(a) = state.account(account_id) else {
-        return RefusalDecision::Stale;
-    };
-    if state.provider == Provider::Antigravity {
-        return RefusalDecision::PassThrough;
-    }
-    let outcome = select_failover(state, Some(account_id), now, ends);
-    if outcome.downgrade || outcome.next.is_none() {
-        let kind = if live_windows(a, now)
-            .any(|w| w.kind == WindowKind::Fable && w.used_percent.get() == 100)
-        {
-            ResetKind::Fable
-        } else {
-            ResetKind::Weekly
-        };
-        if a.reset_state
-            .can_auto_reset(kind, state.auto_use_reset, now)
-        {
-            return RefusalDecision::HoldForReset(kind);
-        }
-    }
-    outcome
-        .next
-        .map_or(RefusalDecision::PassThrough, RefusalDecision::Switch)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HealthSignal {
-    Throttled,
-    Transient,
-    NeedsRelogin,
-    QualifiedRefusal,
-    Success,
-}
-
-impl AccountRecord {
-    pub fn observe_health(&mut self, signal: HealthSignal, now: Timestamp) {
-        match signal {
-            HealthSignal::Throttled => (),
-            HealthSignal::Transient => {
-                self.health.transient_error_until = Some(now.after(TRANSIENT_HOLD_SECS))
-            }
-            HealthSignal::NeedsRelogin => self.health.needs_relogin = true,
-            HealthSignal::QualifiedRefusal => {
-                self.refused_until = Some(now.after(REFUSED_DURATION_SECS))
-            }
-            HealthSignal::Success => {
-                self.health = AccountHealth {
-                    last_success: Some(now),
-                    ..Default::default()
-                }
-            }
-        }
     }
 }

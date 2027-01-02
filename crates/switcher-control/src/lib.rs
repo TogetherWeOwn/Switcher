@@ -11,7 +11,6 @@ mod linux;
 mod local_file;
 mod remote;
 mod skill;
-mod telemetry;
 mod usage;
 use accounts::now;
 pub use adapters::antigravity_statusline;

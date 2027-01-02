@@ -8,10 +8,8 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use switcher_control::{serve, LocalToken, Service};
-use switcher_core::launch::{
-    replace_process, CallerOverrides, HarnessName, LaunchPlan, TargetResolver,
-};
-use switcher_core::StateStore;
+use switcher_core::launch::{replace_process, resolve_target};
+use switcher_core::{Provider, StateStore};
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -61,37 +59,28 @@ fn shim(
     args: env::ArgsOs,
 ) -> std::result::Result<std::convert::Infallible, Box<dyn std::error::Error>> {
     let configured = env::var_os("SWITCHER_SHIM_TARGET");
-    let target = TargetResolver::for_current_process()?.resolve_target(
+    let target = resolve_target(
         &argv0,
         configured.as_deref().map(Path::new),
         env::var_os("PATH").as_deref(),
     )?;
     let args: Vec<_> = args.collect();
-    let mut overrides = CallerOverrides {
-        env: database()
-            .zip(HarnessName::from_argv0(&argv0))
-            .map(|(db, name)| switcher_control::launch_env(&db, name, &args))
-            .transpose()?
-            .flatten()
-            .unwrap_or_default(),
-        arg0: Some(argv0),
-        ..Default::default()
-    };
+    let mut env = database()
+        .zip(Provider::from_argv0(&argv0))
+        .map(|(db, p)| switcher_control::launch_env(&db, p, &args))
+        .transpose()?
+        .flatten()
+        .unwrap_or_default();
     if configured.is_some() {
-        overrides.env.unset("SWITCHER_SHIM_TARGET");
+        env.unset("SWITCHER_SHIM_TARGET");
     }
-    Err(replace_process(&LaunchPlan {
-        target,
-        args,
-        overrides,
-    })
-    .into())
+    Err(replace_process(&target, &args, &argv0, &env).into())
 }
 
 fn main() -> ExitCode {
     let mut args = env::args_os();
     let argv0 = args.next().unwrap_or_default();
-    if HarnessName::from_argv0(&argv0).is_some() {
+    if Provider::from_argv0(&argv0).is_some() {
         let Err(error) = shim(argv0, args);
         eprintln!("switcher: {error}");
         return ExitCode::from(126);

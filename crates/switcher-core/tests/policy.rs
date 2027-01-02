@@ -32,7 +32,7 @@ fn account(name: &str, used: u8) -> AccountRecord {
     a.has_binding = true;
     a.plan_tier = PlanTier::Paid("pro".into());
     a.usage = usage(vec![window(Weekly, used)]);
-    a.observe_health(HealthSignal::Success, NOW);
+    a.health.last_success = Some(NOW);
     a
 }
 fn state(accounts: Vec<AccountRecord>) -> ProviderPolicyState {
@@ -64,10 +64,6 @@ fn validated_ids_percentages_and_plans() {
         assert_eq!(Percent::new(n).is_ok(), n <= 100);
         assert_eq!(ReserveLimit::new(n).is_ok(), (1..=95).contains(&n));
     }
-    assert_eq!(
-        ReserveLimit::PRESETS.map(ReserveLimit::get),
-        [10, 20, 30, 50]
-    );
     for label in ["Free", "claude_free"] {
         assert!(PlanTier::from_label(label).is_free());
     }
@@ -186,30 +182,6 @@ fn stale_display_is_still_eligible_for_takeover() {
 }
 
 #[test]
-fn launch_preserves_usable_selection_and_skips_each_unusable_account() {
-    let mut s = state(vec![account("b", 50), account("a", 80)]);
-    s.active = Some(id("a"));
-    s.accounts[1].reserve = reserve(20);
-    assert_eq!(select_initial_or_fallback(&s, NOW, &ends()), s.active);
-    for case in 0..6 {
-        let mut s = s.clone();
-        let a = &mut s.accounts[1];
-        match case {
-            0 => a.has_binding = false,
-            1 => a.inactive = true,
-            2 => a.health.needs_relogin = true,
-            3 => a.exhausted_until = Some(at(1)),
-            4 => a.refused_until = Some(at(1)),
-            _ => a.usage = usage(vec![window(Session, 100)]),
-        }
-        assert_eq!(headroom(a, NOW), None);
-        assert_eq!(select_initial_or_fallback(&s, NOW, &ends()), Some(id("b")));
-        s.accounts[0].inactive = true;
-        assert_eq!(select_initial_or_fallback(&s, NOW, &ends()), None);
-    }
-}
-
-#[test]
 fn fallback_buckets_and_downgrade_are_independent_of_room() {
     let mut s = state(vec![
         account("old", 0),
@@ -257,16 +229,16 @@ fn fallback_prefers_qualifying_dates_then_list_order() {
     s.accounts[1].end_date = Some(date(1));
     s.accounts[2].end_date = Some(date(1));
     assert_eq!(
-        select_initial_or_fallback(&s, NOW, &ends()),
+        select_failover(&s, None, NOW, &ends()).next,
         Some(id("first"))
     );
     s.accounts[1].reserve = reserve(1);
     assert_eq!(
-        select_initial_or_fallback(&s, NOW, &ends()),
+        select_failover(&s, None, NOW, &ends()).next,
         Some(id("second"))
     );
     assert_eq!(
-        select_initial_or_fallback(&s, at(1), &ends()),
+        select_failover(&s, None, at(1), &ends()).next,
         Some(id("later"))
     );
 }
@@ -312,8 +284,6 @@ fn ending_pull_requires_earlier_active_paid_date_and_ten_after_reserve() {
     s.accounts[1].reserve = reserve(11);
     assert_eq!(pull(&s), None);
     s.accounts[1].reserve = reserve(10);
-    assert!(ending_qualifies(&s.accounts[1], NOW, at(1)));
-    assert!(!ending_qualifies(&s.accounts[1], at(1), at(1)));
     assert_eq!(pull(&s), Some(id("b")));
     assert!(matches!(
         decide_on_observation(&s, NOW, &ends()),
@@ -348,10 +318,6 @@ fn reserve_moves_even_with_auto_off_except_manual_only_provider() {
     );
     s.provider = Provider::Antigravity;
     assert_eq!(decide_on_observation(&s, NOW, &ends()), Decision::Keep);
-    assert_eq!(
-        decide_on_confirmed_limit(&s, &id("a"), s.revision, NOW, &ends()),
-        RefusalDecision::PassThrough
-    );
     s.provider = Provider::Claude;
     s.accounts.pop();
     assert_eq!(
@@ -401,92 +367,19 @@ fn manual_pick_at_limit_holds_for_one_hour() {
 }
 
 #[test]
-fn transient_relogin_and_qualified_refusal_are_distinct() {
-    let mut s = state(vec![account("a", 0), account("b", 0)]);
-    s.accounts[0].observe_health(HealthSignal::Throttled, NOW);
-    assert_eq!(s.accounts[0], account("a", 0));
-    s.accounts[0].observe_health(HealthSignal::Transient, NOW);
-    assert_eq!(s.accounts[0].health.transient_error_until, Some(at(3600)));
-    assert_eq!(select_initial_or_fallback(&s, NOW, &ends()), s.active);
-    s.accounts[0].observe_health(HealthSignal::NeedsRelogin, NOW);
-    assert_eq!(s.accounts[0].refused_until, None);
-    assert_eq!(select_initial_or_fallback(&s, NOW, &ends()), Some(id("b")));
-    s.accounts[0].observe_health(HealthSignal::Success, NOW);
-    assert_eq!(s.accounts[0], account("a", 0));
-    s.accounts[0].observe_health(HealthSignal::QualifiedRefusal, NOW);
-    assert!(is_out_of_usage(&s.accounts[0], at(21599)));
-    assert!(!is_out_of_usage(&s.accounts[0], at(21600)));
-}
-
-#[test]
-fn confirmed_limit_prefers_paid_then_eligible_reset_then_fallback_or_original_error() {
-    use RefusalDecision::*;
-    let mut s = state(vec![
-        account("a", 100),
-        account("free", 0),
-        account("paid", 90),
-    ]);
-    s.accounts[1].plan_tier = PlanTier::Free;
-    s.accounts[0].reset_state.banked_reset_available = true;
-    let decide =
-        |s: &ProviderPolicyState| decide_on_confirmed_limit(s, &id("a"), Revision(0), NOW, &ends());
-    assert_eq!(decide(&s), Switch(id("paid")));
-    s.accounts[2].reserve = reserve(10);
-    assert_eq!(decide(&s), Switch(id("free")));
-    s.auto_use_reset = true;
-    assert_eq!(decide(&s), HoldForReset(ResetKind::Weekly));
-    s.accounts[0].reset_state.auto_use_override = Some(false);
-    assert_eq!(decide(&s), Switch(id("free")));
-    s.accounts[1].inactive = true;
-    assert_eq!(decide(&s), Switch(id("paid")));
-    s.accounts[2].inactive = true;
-    assert_eq!(decide(&s), PassThrough);
-    s.auto_use_reset = false;
-    s.accounts[0].reset_state.auto_use_override = Some(true);
-    assert_eq!(decide(&s), HoldForReset(ResetKind::Weekly));
-    s.revision = Revision(1);
-    assert_eq!(decide(&s), Stale);
-    assert_eq!(
-        decide_on_confirmed_limit(&s, &id("paid"), Revision(1), NOW, &ends()),
-        Stale
-    );
-}
-
-#[test]
-fn fable_wait_and_auto_reset_guard_are_independent() {
-    let mut s = state(vec![account("a", 0)]);
-    s.accounts[0].usage = usage(vec![window(Fable, 100)]);
-    s.auto_use_reset = true;
-    s.accounts[0].reset_state.banked_reset_available = true;
-    let decide =
-        |s: &ProviderPolicyState, t| decide_on_confirmed_limit(s, &id("a"), s.revision, t, &ends());
-    assert_eq!(decide(&s, NOW), RefusalDecision::PassThrough);
-    let r = &mut s.accounts[0].reset_state;
-    r.auto_use_fable = true;
-    r.note_empty_fable_bank(NOW);
-    r.last_auto_reset_at = Some(NOW);
-    assert!(!r.can_auto_reset(ResetKind::Weekly, true, at(299)));
-    assert!(r.can_auto_reset(ResetKind::Weekly, true, at(300)));
-    assert_eq!(decide(&s, at(899)), RefusalDecision::PassThrough);
-    assert_eq!(
-        decide(&s, at(900)),
-        RefusalDecision::HoldForReset(ResetKind::Fable)
-    );
-    s.accounts[0].reset_state.pending_reset = true;
-    assert_eq!(decide(&s, at(900)), RefusalDecision::PassThrough);
-}
-
-#[test]
 fn an_uncertain_refresh_holds_until_success_or_timeout() {
     let mut s = state(vec![account("a", 80), account("b", 0)]);
     s.accounts[0].reserve = reserve(20);
-    s.accounts[0].observe_health(HealthSignal::Transient, at(-3599));
+    s.accounts[0].health.transient_error_until = Some(at(1));
     assert_eq!(decide_on_observation(&s, NOW, &ends()), Decision::Keep);
     assert!(matches!(
         decide_on_observation(&s, at(1), &ends()),
         Decision::Switch { .. }
     ));
-    s.accounts[0].observe_health(HealthSignal::Success, NOW);
+    s.accounts[0].health = AccountHealth {
+        last_success: Some(NOW),
+        ..Default::default()
+    };
     assert!(matches!(
         decide_on_observation(&s, NOW, &ends()),
         Decision::Switch { .. }

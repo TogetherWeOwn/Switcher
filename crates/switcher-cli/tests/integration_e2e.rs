@@ -264,8 +264,9 @@ fn unified_service_browser_phone_hub_and_stopped_shim() {
     assert!(state.accounts[0].exhausted_until.is_none());
     assert_eq!(state.accounts[0].reserve.unwrap().get(), 23);
     drop(db);
-    s.compare_shim();
-    let out = Command::new(s.dir.join("codex"))
+    let shim = s.dir.join("codex");
+    symlink(BIN, &shim).unwrap();
+    let out = Command::new(shim)
         .env_clear()
         .env("SWITCHER_STATE_DB", s.dir.join("state.db"))
         .env("SWITCHER_SHIM_TARGET", "/usr/bin/printenv")

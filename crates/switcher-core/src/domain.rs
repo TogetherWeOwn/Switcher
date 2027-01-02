@@ -34,6 +34,20 @@ impl Provider {
             Self::Copilot => "copilot",
         }
     }
+
+    pub fn from_argv0(argv0: &std::ffi::OsStr) -> Option<Self> {
+        let name = std::path::Path::new(argv0).file_name()?;
+        Some(match name.as_encoded_bytes() {
+            b"codex" => Self::Codex,
+            b"claude" => Self::Claude,
+            b"agy" | b"antigravity" => Self::Antigravity,
+            b"grok" => Self::Grok,
+            b"opencode" => Self::OpenCode,
+            b"gemini" => Self::Gemini,
+            b"copilot" => Self::Copilot,
+            _ => return None,
+        })
+    }
 }
 
 impl FromStr for Provider {
@@ -97,8 +111,6 @@ impl Percent {
 pub struct ReserveLimit(u8);
 
 impl ReserveLimit {
-    pub const PRESETS: [Self; 4] = [Self(10), Self(20), Self(30), Self(50)];
-
     pub fn new(value: u8) -> Result<Self, &'static str> {
         (1..=95)
             .contains(&value)

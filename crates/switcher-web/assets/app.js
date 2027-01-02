@@ -80,7 +80,7 @@ function invalidate() {
   controller?.abort();
 }
 
-function connection(text, online) {
+export function connection(text, online = false) {
   $("#connection").textContent = text;
   $("#connection").classList.toggle("online", online);
 }

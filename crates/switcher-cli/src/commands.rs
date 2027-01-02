@@ -220,46 +220,17 @@ fn patch(cmd: &str, value: &str) -> Result<Value> {
 pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value> {
     let cmd = if cmd == "use-reset" { "reset" } else { cmd };
     for &arg in args {
-        let allowed = matches!(
-            (cmd, arg),
-            (
-                "remove"
-                    | "reset"
-                    | "quit"
-                    | "share"
-                    | "connect"
-                    | "disconnect"
-                    | "update-host"
-                    | "away"
-                    | "phone"
-                    | "desktop"
-                    | "hand-back"
-                    | "antigravity"
-                    | "update",
-                "--yes"
-            ) | (
-                "setup",
-                "--install" | "--undo" | "--test" | "--restore" | "--reselect" | "--remove-legacy"
-            ) | ("connect", "--code")
-                | ("awake", "--battery" | "--display-sleep" | "--lid")
-                | ("reset", "--kind")
-                | ("load", "--apps")
-                | ("insights", "--range" | "--full")
-                | ("forecast", "--days" | "--burn" | "--full")
-                | (
-                    "login",
-                    "--profile" | "--native-id" | "--native" | "--harness"
-                )
-                | ("accounts", "--provider")
-                | ("add-key", "--key")
-                | ("skill", "--dir")
-        );
-        if arg.starts_with('-') && (!allowed || args.iter().filter(|&&s| s == arg).count() != 1) {
+        if arg.starts_with('-') && args.iter().filter(|&&s| s == arg).count() != 1 {
             return Err(usage("invalid flag"));
         }
     }
     if matches!(cmd, "remove" | "reset" | "quit") && !args.contains(&"--yes") {
         return Err(usage("confirmation required with --yes"));
+    }
+    fn plain(s: &str) -> Result<&str> {
+        (!s.starts_with('-'))
+            .then_some(s)
+            .ok_or_else(|| usage("invalid flag"))
     }
     let call = |method: &str, path: &str, body: Value| -> Result<Value> {
         let db =
@@ -306,22 +277,30 @@ pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value
             }
             post("login/import", data)
         }
-        ("login", ["status", state]) => get(&format!("login/{}", component(state))),
-        ("login", [action @ ("finish" | "cancel"), state]) => {
-            call("POST", "login", json!({"action":action,"state":state}))
+        ("login", ["status", state]) => get(&format!("login/{}", component(plain(state)?))),
+        ("login", [action @ ("finish" | "cancel"), state]) => call(
+            "POST",
+            "login",
+            json!({"action":action,"state":plain(state)?}),
+        ),
+        ("use", [id]) => call(
+            "POST",
+            &format!("{}/activate", account(plain(id)?)),
+            json!({}),
+        ),
+        ("remove", [id, "--yes"] | ["--yes", id]) => {
+            call("DELETE", &account(plain(id)?), json!({}))
         }
-        ("use", [id]) => call("POST", &format!("{}/activate", account(id)), json!({})),
-        ("remove", [id, "--yes"] | ["--yes", id]) if *id != "--yes" => {
-            call("DELETE", &account(id), json!({}))
+        ("limit" | "ends" | "inactive" | "auto-reset" | "fable-reset", [id]) => {
+            get(&account(plain(id)?))
         }
-        ("limit" | "ends" | "inactive" | "auto-reset" | "fable-reset", [id]) => get(&account(id)),
         ("inactive", [id, value]) => call(
             "POST",
-            &format!("{}/inactive", account(id)),
+            &format!("{}/inactive", account(plain(id)?)),
             json!({"inactive":toggle(value)?}),
         ),
         ("limit" | "ends" | "auto-reset" | "fable-reset", [id, value]) => {
-            call("PATCH", &account(id), patch(cmd, value)?)
+            call("PATCH", &account(plain(id)?), patch(cmd, value)?)
         }
         ("settings", []) => get("settings"),
         ("settings", ["set", pairs @ ..]) if !pairs.is_empty() => {
@@ -377,7 +356,7 @@ pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value
             }
         }
         ("refresh", []) => post("usage/refresh", json!({})),
-        ("refresh", [id]) => post(&format!("{}/refresh", account(id)), json!({})),
+        ("refresh", [id]) => post(&format!("{}/refresh", account(plain(id)?)), json!({})),
         ("reset", _) => {
             let args = args
                 .iter()
@@ -385,8 +364,8 @@ pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value
                 .filter(|a| *a != "--yes")
                 .collect::<Vec<_>>();
             let (selector, kind) = match args.as_slice() {
-                [id] => (*id, "weekly"),
-                [id, "--kind", kind] => (*id, *kind),
+                [id] => (plain(id)?, "weekly"),
+                [id, "--kind", kind] => (plain(id)?, plain(kind)?),
                 _ => return Err(usage("expected reset ACCOUNT [--kind KIND] --yes")),
             };
             let target = if let Ok(provider) = selector.parse::<Provider>() {
@@ -452,7 +431,7 @@ pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value
             };
             call(
                 "DELETE",
-                &format!("{base}/devices/{}", component(id)),
+                &format!("{base}/devices/{}", component(plain(id)?)),
                 json!({}),
             )
         }
@@ -465,7 +444,7 @@ pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value
                 .collect::<Vec<_>>();
             match rest.as_slice() {
                 [] => (),
-                ["--code", code] => data["code"] = json!(code),
+                ["--code", code] => data["code"] = json!(plain(code)?),
                 _ => return Err(usage("expected connect HOST [--code CODE] [--yes]")),
             }
             post("remote/connect", data)
@@ -481,7 +460,7 @@ pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value
         ("phone", ["request"]) => post("phone/access", json!({"request":true})),
         ("phone", [value]) => set("phone/access", value),
         ("phone", [action @ ("approve" | "deny"), id]) => {
-            post(&format!("phone/{action}"), json!({"id":id}))
+            post(&format!("phone/{action}"), json!({"id":plain(id)?}))
         }
         ("desktop", []) => get("desktop-relay"),
         ("desktop", ["connect"]) => post("desktop-relay/configure", json!({"confirmed":true})),
