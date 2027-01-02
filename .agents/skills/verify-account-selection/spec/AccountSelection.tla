@@ -5,9 +5,10 @@ EXTENDS Naturals
  * Faithful model of Switcher's core account lifecycle, revision fencing,
  * failover, and observation-driven switching policy.
  *
- * Code covered (sync commit 285e8d933689f44a1921c5e792fd46fe18272565):
- *   - crates/switcher-core/src/state/mod.rs (remove_account, commit_selection,
- *       commit_auto_switch, select, read_launch_snapshot)
+ * Code covered (sync commit 99e6ae7807d659045b292a67474ac86b6ebd484c):
+ *   - crates/switcher-core/src/state/mod.rs (remove_account,
+ *       change_status [removal branch], commit_selection, commit_auto_switch,
+ *       select, read_launch_snapshot)
  *   - crates/switcher-core/src/state/accounts.rs (upsert_account, record_observation)
  *   - crates/switcher-core/src/state/upsert.sql
  *   - crates/switcher-core/src/policy.rs (decide_on_observation, select_failover)
@@ -59,8 +60,8 @@ BeginStandbyRefresh ==
     /\ UNCHANGED <<a1State, a1Relogin, a1Usage, a2Cooldown, active, handPicked, hold,
                    a1EditSnap, retryState, holdBroken>>
 
-\* StateStore::commit_selection(a1, hand_pick=TRUE, manual_hold=TRUE).
-\* Refreshes account_revision for every account of the provider (state/mod.rs:352-362),
+\* StateStore::commit_selection(p, expected, a1, SelectionIntent::Manual { hold_until }).
+\* Refreshes account_revision for every account of the provider (state/mod.rs:439-449),
 \* invalidating any in-flight observation of a2.
 ManualPickWithHold ==
     /\ a1State = "present"
@@ -74,7 +75,7 @@ ManualPickWithHold ==
     /\ UNCHANGED <<a1State, a1Relogin, a1Usage, a2Cooldown, active,
                    a1EditSnap, holdBroken>>
 
-\* StateStore::remove_account(a1) deletes a1 and fails over to a2 (state/mod.rs:233-259).
+\* StateStore::remove_account(a1) deletes a1 and fails over to a2 (state/mod.rs:302-332).
 \* Unlike select(), change_status() does NOT bump a2's account_revision.
 RemoveA1Failover ==
     /\ a1State = "present"
@@ -117,7 +118,7 @@ MarkActiveNeedsRelogin ==
     /\ UNCHANGED <<a1State, a1Usage, a2Cooldown, active, handPicked, hold,
                    a1EditSnap, a2ObsSnap, retryState, holdBroken>>
 
-\* Observation records a1 at reserve limit (harness.rs:696-752, policy.rs:215-229).
+\* Observation records a1 at reserve limit (harness.rs:722-784, policy.rs:216-230).
 \* If held, policy returns Keep. If a2 is in cooldown, policy returns Decision::RetryAt
 \* which commit_observation ignores (retryState' = "discarded").
 \* If unheld and a2 is ready, commit_auto_switch moves active to a2 atomically.

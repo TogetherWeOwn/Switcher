@@ -29,7 +29,7 @@ export const state = ({ pc, s }) => {
   if (["retryResume", "installConfig", "configConflict"].includes(pc) && s.config === "legacy")
     return legacy;
   if ([
-    "install", "binary", "shim", "unit", "saveInstall", "clear", "retryInstall",
+    "install", "binary", "shimBin", "shim", "unit", "saveInstall", "clear", "retryInstall",
     "recovering", "uninstall", "deleteManifest", "retryUninstall",
   ].includes(pc)) return changing;
   return transferring;

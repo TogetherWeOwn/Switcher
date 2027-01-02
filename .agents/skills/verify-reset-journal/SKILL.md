@@ -21,7 +21,7 @@ Check when Switcher can send a reset request to the official Codex harness and w
 
 ## Coverage and sync commit
 
-Sync commit `285e8d933689f44a1921c5e792fd46fe18272565`. Covered code in `crates/switcher-control/src/` includes the following.
+Sync commit `99e6ae7807d659045b292a67474ac86b6ebd484c`. Covered code in `crates/switcher-control/src/` includes the following.
 
 - `harness.rs` covers `ResetConfirmation::parse`, `ResetReceipt::{parse, as_str}`, `read_reset_journal`, `reserve_reset`, `acknowledge_reset`, `Probe::check`, and `Service::reset`. The starting state assumes successful `directory`, `open_codex`, and `Service::commit_observation` results.
 - `codex.rs` covers `AppServer::consume_reset_credit`, the identity and credit checks in `AppServer::identity_and_limits`, and the request and response boundaries in `AppServer::call`.
@@ -32,7 +32,7 @@ Sync commit `285e8d933689f44a1921c5e792fd46fe18272565`. Covered code in `crates/
 Check for changes since the sync commit.
 
 ```bash
-git diff --name-only 285e8d933689f44a1921c5e792fd46fe18272565..HEAD -- \
+git diff --name-only 99e6ae7807d659045b292a67474ac86b6ebd484c..HEAD -- \
   crates/switcher-control/src/{harness,codex,enrollment,lib,http,accounts,lifecycle}.rs
 ```
 

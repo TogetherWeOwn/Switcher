@@ -1,6 +1,6 @@
 # Formal verification of Switcher
 
-This document records the TLA+ formal verification models, plain-English `/statechart` diagrams, and empirical Rust counterexample replays created at sync commit `285e8d933689f44a1921c5e792fd46fe18272565`.
+This document records the TLA+ formal verification models, plain-English `/statechart` diagrams, and empirical Rust counterexample replays synced at commit `99e6ae7807d659045b292a67474ac86b6ebd484c`.
 
 Each high-stakes subsystem has one project-local verification skill under `.agents/skills/`. Findings remain findings in the models and empirical replays rather than weakening any invariant or altering product code silently.
 
@@ -11,11 +11,11 @@ Each high-stakes subsystem has one project-local verification skill under `.agen
 | Account selection and policy | [verify-account-selection](../.agents/skills/verify-account-selection/SKILL.md) | 120 | 10 / 19 | `TypeOK`, `HandPickMatchesActive`, `ManualHoldRespected`, `NoDeadlock` | `ActiveAccountHealthy`, `NoDeletedAccountResurrection`, `NoStaleObsAfterFailover`, `EventuallySwitchesWhenEligible` |
 | Banked reset journal | [verify-reset-journal](../.agents/skills/verify-reset-journal/SKILL.md) | 281 | 10 / 19 | `TypeOK`, `TerminalReceiptImmutable`, `SameKeyNeverDoubleConsumes`, `NoDeadlock` | `AtMostOnceConsumePerNativeCredit`, `NoConsumeAfterAccountRemovedOrHandedBack`, `PendingReservationEventuallyResolves` |
 | Enrollment and profile isolation | [verify-enrollment-profile](../.agents/skills/verify-enrollment-profile/SKILL.md) | 123 | 14 / 18 | `TypeOK`, `NoCancelledOrStaleCommit`, `SimulatedNeverReplacesManaged`, `NoDeadlock` | `SingleProfileWriter`, `ProfileMatchesCommittedIdentity`, `FailedSimulatedConversionRetryable` |
-| Lifecycle and hand-back | [verify-lifecycle-handback](../.agents/skills/verify-lifecycle-handback/SKILL.md) | 482 | 10 / 20 | `TypeOK`, `NoNonOwnedOverwrite`, `NoDeadlock` | `AuthJsonNeverPartialPreserved`, `HandBackFsSqliteAgreement`, `CrashRecoveryConverges` |
+| Lifecycle and hand-back | [verify-lifecycle-handback](../.agents/skills/verify-lifecycle-handback/SKILL.md) | 567 | 6 / 7 (bug paths) | `TypeOK`, `NoNonOwnedOverwrite`, `NoDeadlock` | `AuthJsonNeverPartialPreserved`, `HandBackFsSqliteAgreement`, `CrashRecoveryConverges` |
 | Control auth and remote pairing | [verify-control-remote-auth](../.agents/skills/verify-control-remote-auth/SKILL.md) | 34 | 17 / 18 | `TypeOK`, `SyncRevokedRequestRejected`, `NoDeadlock` | `TailnetDisableBlocksTailnetDevice`, `RevokedSessionNeverCommits`, `NoOrphanedPeerOnTimeout`, `PhoneKeepsTokenOnStaleAccount`, `UseHostEventuallyReachesHost` |
 | Usage accounting and forecasting | [verify-usage-accounting](../.agents/skills/verify-usage-accounting/SKILL.md) | 85 | 12 / 13 | `TypeOK`, `SameDeviceRescanIdempotent`, `NoDeadlock` | `PoolForecastRequiresAllActiveObserved`, `FinalStreamingUsagePreserved`, `ExactOnceAcrossDeviceRename`, `AllWrittenRecordsEventuallyIngested` |
 
-Total across all six subsystems: 1,125 distinct model states checked, 21 holding rules verified (each also proven able to fail under a scratch mutation of its guard), and 22 findings (16 safety, 6 liveness).
+Total across all six subsystems: 1,210 distinct model states checked, 21 holding rules verified (each also proven able to fail under a scratch mutation of its guard), and 22 findings (16 safety, 6 liveness).
 
 ## Empirical counterexample replays
 
@@ -296,6 +296,8 @@ stateDiagram-v2
 
 ### 4. Lifecycle and hand-back
 
+TLC reaches 567 distinct states after modeling the dedicated `lib/switcher/switcher-shim` binary added in commit `ffa7e11`. Because 567 states exceeds the `/statechart` 500-state full-chart budget, `/statechart` checks all six rules and draws the bug paths below.
+
 ```mermaid
 ---
 title: "Switcher installation, hand-back and crash recovery"
@@ -304,71 +306,46 @@ stateDiagram-v2
   state "Legend" as legend {
     lg0: Ready
     lg1: Working
-    lg2: Stopped
-    lg3: Broken
-    lg4: Breaks AuthJsonNeverPartialPreserved or HandBackFsSqliteAgreement
-    lg5: Path to the AuthJsonNeverPartialPreserved or CrashRecoveryConverges or HandBackFsSqliteAgreement bug
-    lg6: Repeats forever, so CrashRecoveryConverges breaks
+    lg2: Broken
+    lg3: Breaks AuthJsonNeverPartialPreserved or HandBackFsSqliteAgreement
+    lg4: Path to the AuthJsonNeverPartialPreserved or CrashRecoveryConverges or HandBackFsSqliteAgreement bug
+    lg5: Repeats forever, so CrashRecoveryConverges breaks
   }
   class lg0 teal
   class lg1 blue
-  class lg2 yellow
-  class lg3 orange
-  class lg4 breaks
-  class lg5 bugPath
-  class lg6 repeats
-  s0: Installing or removing Switcher
-  s1: Switcher installed
-  s2: Changing who manages Codex
-  s3: Changing autostart
-  s4: Autostart blocked by an unrecorded link
-  s5: User file protected
-  s6: Incomplete login kept
-  s7: Service and files disagree on hand-back
-  s8: Codex has control
-  s9: Legacy settings block reactivation
+  class lg2 orange
+  class lg3 breaks
+  class lg4 bugPath
+  class lg5 repeats
+  s0: Switcher installed
+  s1: Changing who manages Codex
+  s2: Changing autostart
+  s3: Autostart blocked by an unrecorded link
+  s4: Incomplete login kept
+  s5: Service and files disagree on hand-back
   [*] --> s0
-  [*] --> s1
-  s1 --> s2: start hand-back
-  s1 --> s0: start removal
-  s1 --> s3: create the autostart link or remove the autostart link
-  s2 --> s2: create an empty login file or remove Switcher routing or keep the existing login file or Switcher crashes or remove one managed link or retry hand-back or record hand-back on disk
-  s3 --> s1: record the autostart link or record autostart as off
-  s3 --> s4: crash before recording the link
-  s1 --> s5: stop at a user file
-  s4 --> s4: reject the unrecorded autostart link or turn off autostart but leave the link in place or try again
-  s0 --> s5: stop at a user file
-  s2 --> s6: keep the existing login file
-  s2 --> s7: crash before the records agree
-  s0 --> s1: finish installation
-  s7 --> s2: retry finds hand-back on disk or retry finds hand-back cleared
-  s2 --> s8: record hand-back in the database
-  s8 --> s2: start reactivation
-  s8 --> s0: start removal
-  s0 --> s7: crash before the records agree or reinstall leaves the service disabled
-  s2 --> s1: record reactivation in the database
-  s2 --> s9: crash after restoring legacy settings
-  s7 --> s0: start removal or clear the interrupted installation record
+  s0 --> s1: start hand-back
+  s0 --> s2: create the autostart link
+  s1 --> s1: create an empty login file or remove Switcher routing or keep the existing login file or Switcher crashes or remove one managed link or retry hand-back or record hand-back on disk
+  s2 --> s3: crash before recording the link
+  s3 --> s3: reject the unrecorded autostart link or try again
+  s1 --> s4: keep the existing login file
+  s1 --> s5: crash before the records agree
   classDef breaks fill:#ffecee,stroke:#e72e3b,stroke-width:2.5px,color:#cd2834
-  class s0 blue
-  class s1 teal
+  class s0 teal
+  class s0 bugPath
+  class s1 blue
   class s1 bugPath
   class s2 blue
   class s2 bugPath
-  class s3 blue
-  class s3 bugPath
+  class s3 orange
+  class s3 repeats
   class s4 orange
+  class s4 breaks
   class s4 bugPath
-  class s4 repeats
-  class s5 yellow
-  class s6 orange
-  class s6 breaks
-  class s6 bugPath
-  class s7 orange
-  class s7 breaks
-  class s7 bugPath
-  class s8 teal
-  class s9 orange
+  class s5 orange
+  class s5 breaks
+  class s5 bugPath
 ```
 
 ### 5. Control auth and remote pairing
@@ -550,7 +527,7 @@ Each skill's holding invariants were checked against both the faithful model (al
 1. `verify-account-selection`: removing the `hold` guard in `ObserveA1Reserve` violated `ManualHoldRespected`.
 2. `verify-reset-journal`: allowing re-reservation of a terminal receipt violated `SameKeyNeverDoubleConsumes`.
 3. `verify-enrollment-profile`: allowing simulated completion on a managed binding violated `SimulatedNeverReplacesManaged`.
-4. `verify-lifecycle-handback`: allowing uninstall to delete an externally edited file violated `NoNonOwnedOverwrite`.
+4. `verify-lifecycle-handback`: omitting `shimBin` from `PlanInstall`'s preflight check, `RecoverFile`'s fingerprint check during `retryInstall`, or `UnlinkOwned`'s fingerprint check violated `NoNonOwnedOverwrite`.
 5. `verify-control-remote-auth`: accepting a synchronous request after revocation violated `SyncRevokedRequestRejected`.
 6. `verify-usage-accounting`: incrementing `localRows` on a cached same-device rescan violated `SameDeviceRescanIdempotent`.
 

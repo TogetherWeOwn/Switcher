@@ -4,7 +4,7 @@ EXTENDS Naturals
 (*
  * One existing account, one service, two different idempotency keys.
  * crates/switcher-control/src/{enrollment,harness}.rs at
- * 285e8d933689f44a1921c5e792fd46fe18272565.
+ * 99e6ae7807d659045b292a67474ac86b6ebd484c.
  * The service serializes requests. A harness can write during another
  * request, including between Process::poll and the SQLite transaction.
  *)

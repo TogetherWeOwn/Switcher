@@ -21,14 +21,14 @@ This skill model-checks Switcher's usage archive ingestion, device identity dedu
 
 ## Coverage and sync commit
 
-- Sync commit: `285e8d933689f44a1921c5e792fd46fe18272565`
+- Sync commit: `99e6ae7807d659045b292a67474ac86b6ebd484c`
 - Covered files and functions:
   - `crates/switcher-control/src/usage.rs`: `Archive::import_file`, `read_line`, `parse_claude`, `Archive::insights_json`, `Archive::forecast_json`, `Service::device`, `Service::usage`
 
 Check whether your change touches covered code:
 
 ```bash
-git diff --name-only 285e8d933689f44a1921c5e792fd46fe18272565..HEAD -- \
+git diff --name-only 99e6ae7807d659045b292a67474ac86b6ebd484c..HEAD -- \
   crates/switcher-control/src/usage.rs
 ```
 

@@ -22,16 +22,16 @@ This skill model-checks Switcher's HTTP authentication, session and phone revoca
 
 ## Coverage and sync commit
 
-- Sync commit: `285e8d933689f44a1921c5e792fd46fe18272565`
+- Sync commit: `99e6ae7807d659045b292a67474ac86b6ebd484c`
 - Covered files and functions:
-  - `crates/switcher-control/src/http.rs`: `Server::authenticate`, `receive` (pre-dispatch auth recheck and deferred job execution, lines 456-481), `serve` (`switcher-scheduler` loop, lines 506-519), `send_json` (2-second peer timeout, lines 617-623)
+  - `crates/switcher-control/src/http.rs`: `Server::authenticate`, `RequestAuth` (`preflight`, `verify_before_dispatch`, lines 359-382), `receive` (pre-dispatch auth recheck and deferred job execution, lines 491-511), `serve` (`switcher-scheduler` loop, lines 539-549), `send_json` (`PEER_TIMEOUT` 2-second peer timeout, lines 656, 661-676, 707-717)
   - `crates/switcher-control/src/remote.rs`: `SharingManager` (`Device`, `discoverable`, `pair`, `authorize`), `PhoneHandler`, `ClientState::health`, `PeerClient::pair`, `Service::phone_request`, `Service::pair_device`, `Service::peer_request`, `Service::sharing`
   - `crates/switcher-web/assets/phone.js`: `request`, `failure` (lines 58-91)
 
 Check whether your change touches covered code:
 
 ```bash
-git diff --name-only 285e8d933689f44a1921c5e792fd46fe18272565..HEAD -- \
+git diff --name-only 99e6ae7807d659045b292a67474ac86b6ebd484c..HEAD -- \
   crates/switcher-control/src/http.rs \
   crates/switcher-control/src/remote.rs \
   crates/switcher-web/assets/phone.js
@@ -55,11 +55,11 @@ Read every result with the `/statechart` skill on `spec/ControlRemoteAuth.tla`, 
 
 ## Current findings at sync commit
 
-1. `PhoneKeepsTokenOnStaleAccount` breaks in 2 steps: an account is removed concurrently while cached in the phone UI, the phone acts on it and receives `403 access denied: Stale` (`remote.rs:549-558`), and `phone.js:79-87` wipes `sessionStorage["switcher.phone"]` for every non-`"pending"` 401/403 response.
-2. `RevokedSessionNeverCommits` breaks in 3 steps: an authorized request dispatches `DispatchOutcome::Deferred(job)` and drops `server.service` mutex (`http.rs:476-477`), the admin revokes the session/phone or calls `/api/quit`, and the deferred job still runs `job(Access::Shared(&server.service))` and commits (`http.rs:480`) without rechecking auth or `quitting`.
-3. `TailnetDisableBlocksTailnetDevice` breaks in 3 steps: a peer pairs over tailnet (`Device` omits any network tag at `remote.rs:58-62`), the admin disables tailnet while keeping host sharing enabled (`remote.rs:742-748`), and the peer calls `/phone/api/peer/local/...` where `peer_request` (`remote.rs:608-628`) authorizes it as `Network::Local`.
-4. `NoOrphanedPeerOnTimeout` breaks in 3 steps: Worker 1 holds `server.service` mutex while calling `PeerClient::pair` to `localhost:<own_port>` (`remote.rs:445-453, 768-775`), blocking Worker 2 until Worker 1 hits the 2-second timeout (`503`) and drops the mutex, after which Worker 2 completes `pair_device` and persists an orphaned active device.
-5. `UseHostEventuallyReachesHost` breaks: `use-host off` switches to `Local`, `use-host on` moves to `Fallback { successes: 0 }` and runs one immediate healthy probe into `Fallback { successes: 1 }` (`remote.rs:344-364, 787-818`), and `switcher-scheduler` (`http.rs:506-519`) ticks without ever probing remote health so the client stalls forever without manual polling.
+1. `PhoneKeepsTokenOnStaleAccount` breaks in 2 steps: an account is removed concurrently while cached in the phone UI, the phone acts on it and receives `403 access denied: Stale` (`remote.rs:545-554`), and `phone.js:79-87` wipes `sessionStorage["switcher.phone"]` for every non-`"pending"` 401/403 response.
+2. `RevokedSessionNeverCommits` breaks in 3 steps: an authorized request dispatches `DispatchOutcome::Deferred(job)` and drops `server.service` mutex (`http.rs:506-507`), the admin revokes the session/phone or calls `/api/quit`, and the deferred job still runs `job(Access::Shared(&server.service))` and commits (`http.rs:509`) without rechecking auth or `quitting`.
+3. `TailnetDisableBlocksTailnetDevice` breaks in 3 steps: a peer pairs over tailnet (`Device` omits any network tag at `remote.rs:58-62`), the admin disables tailnet while keeping host sharing enabled (`remote.rs:739-745`), and the peer calls `/phone/api/peer/local/...` where `peer_request` (`remote.rs:608-641`) authorizes it as `Network::Local`.
+4. `NoOrphanedPeerOnTimeout` breaks in 3 steps: Worker 1 holds `server.service` mutex while calling `PeerClient::pair` to `localhost:<own_port>` (`remote.rs:451-461, 768-784`), blocking Worker 2 until Worker 1 hits the 2-second timeout (`503`) and drops the mutex, after which Worker 2 completes `pair_device` and persists an orphaned active device.
+5. `UseHostEventuallyReachesHost` breaks: `use-host off` switches to `Local`, `use-host on` moves to `Fallback { successes: 0 }` and runs one immediate healthy probe into `Fallback { successes: 1 }` (`remote.rs:347-367, 794-830`), and `switcher-scheduler` (`http.rs:539-549`) ticks without ever probing remote health so the client stalls forever without manual polling.
 
 ## Updating the model and sync commit
 
