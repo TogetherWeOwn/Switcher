@@ -239,6 +239,16 @@ def main() -> int:
                 + (d / "crates/switcher-control/src/adapters.rs").read_text()
             ),
         )
+        all_ok &= prove_mutation(
+            tmp,
+            "R14-no-provider-endpoints",
+            "crates/switcher-control/tests/api.rs:1:",
+            "hardcoding api.openai.com in switcher-control test",
+            lambda d: (d / "crates/switcher-control/tests/api.rs").write_text(
+                'const BAD_URL: &str = "https://api.openai.com/v1/responses";\n'
+                + (d / "crates/switcher-control/tests/api.rs").read_text()
+            ),
+        )
 
         print("\n=== Proving clippy.toml disallowed-methods fails on pre-refactor main (8832758) ===")
         clippy_snap = tmp / "hist-clippy-8832758"
@@ -296,7 +306,7 @@ def main() -> int:
         print("\nONE OR MORE CHECK PROOFS FAILED", file=sys.stderr)
         return 1
     print(
-        "\nALL 13 ARCH RULES + CLIPPY DISALLOWED-METHODS PROVED: every check failed with exit 1/101 and expected diagnostic on its broken fixture and passed on HEAD."
+        "\nALL 14 ARCH RULES + CLIPPY DISALLOWED-METHODS PROVED: every check failed with exit 1/101 and expected diagnostic on its broken fixture and passed on HEAD."
     )
     return 0
 

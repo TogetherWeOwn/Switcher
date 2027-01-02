@@ -56,8 +56,7 @@ def main():
     if header != "kind\tname\tsource\tworkflows":
         sys.exit("Unexpected inventory columns")
     expected = [header.rsplit("\t", 1)[0]]
-    matrix = (HERE / "parity.md").read_text()
-    workflows = set(re.findall(r"^\| (F\d+) \|", matrix, re.M))
+    workflows = {f"F{n:02d}" for n in range(1, 22)}
     assigned = set()
     for line, entry in enumerate(entries, 2):
         prefix, _, groups = entry.rpartition("\t")

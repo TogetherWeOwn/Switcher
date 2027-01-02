@@ -9,6 +9,17 @@ import re
 import sys
 from dataclasses import dataclass
 
+FORBIDDEN_PROVIDER_ENDPOINTS = (
+    "api.openai.com",
+    "chatgpt.com/backend-api",
+    "api.anthropic.com",
+    "api.x.ai",
+    "api.githubcopilot.com",
+    "generativelanguage.googleapis.com",
+    "cloudcode-pa.googleapis.com",
+    "opencode.ai/api",
+)
+
 FORBIDDEN_HTTP_CRATES = {
     "reqwest",
     "ureq",
@@ -586,6 +597,44 @@ def check_r13_exception_format(root: pathlib.Path, today: datetime.date) -> list
     return violations
 
 
+def check_r14_no_provider_endpoints(root: pathlib.Path, today: datetime.date) -> list[Violation]:
+    violations: list[Violation] = []
+    targets: list[pathlib.Path] = []
+    crates = root / "crates"
+    if crates.is_dir():
+        for ext in ("*.rs", "*.js", "*.html", "*.css"):
+            targets.extend(sorted(crates.rglob(ext)))
+    for sub in ("scripts", "packaging"):
+        d = root / sub
+        if d.is_dir():
+            for p in sorted(d.rglob("*")):
+                if p.is_file():
+                    targets.append(p)
+    excluded = {
+        "scripts/check-arch.py",
+        "scripts/prove-checks-against-history.py",
+    }
+    for path in targets:
+        rel = path.relative_to(root).as_posix()
+        if rel in excluded:
+            continue
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        for idx, line in enumerate(lines, start=1):
+            lower = line.lower()
+            for endpoint in FORBIDDEN_PROVIDER_ENDPOINTS:
+                if endpoint in lower and not has_valid_exception(lines, idx, today):
+                    violations.append(
+                        Violation(
+                            "R14-no-provider-endpoints",
+                            rel,
+                            idx,
+                            f"hardcoded provider endpoint '{endpoint}'; provider requests must originate in the official harness (AGENTS.md)",
+                        )
+                    )
+                    break
+    return violations
+
+
 RULES = {
     "R01-no-http-client-crates": check_r01_no_http_crates,
     "R02-no-raw-sockets-outside-transport": check_r02_sockets,
@@ -600,6 +649,7 @@ RULES = {
     "R11-no-ambient-test-home": check_r11_no_ambient_test_home,
     "R12-lifecycle-read-safety": check_r12_lifecycle_read_safety,
     "R13-exception-format": check_r13_exception_format,
+    "R14-no-provider-endpoints": check_r14_no_provider_endpoints,
 }
 
 
