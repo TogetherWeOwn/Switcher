@@ -1,0 +1,1438 @@
+#!/usr/bin/env node
+import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(SCRIPT_DIR, "../../../..");
+const TMP_ROOT = fs.realpathSync(os.tmpdir());
+
+const ROLE_ALIASES = {
+  button: ["button", "disclosuretriangle"],
+  checkbox: ["checkbox"],
+  combobox: ["combobox", "popupbutton", "menulistpopup", "textfieldwithcombobox"],
+  date: ["date", "textbox"],
+  dialog: ["dialog", "alertdialog"],
+  disclosure: ["disclosuretriangle", "button"],
+  heading: ["heading"],
+  link: ["link"],
+  listitem: ["listitem"],
+  option: ["option", "menuitem"],
+  searchbox: ["searchbox", "textbox"],
+  spinbutton: ["spinbutton", "textbox"],
+  status: ["status"],
+  summary: ["disclosuretriangle", "button"],
+  tab: ["tab"],
+  tabpanel: ["tabpanel"],
+  textbox: ["textbox", "searchbox", "spinbutton", "textfield", "textfieldwithcombobox", "date"],
+};
+
+const KEY_DEFS = {
+  ArrowLeft: { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 },
+  ArrowUp: { key: "ArrowUp", code: "ArrowUp", keyCode: 38 },
+  ArrowRight: { key: "ArrowRight", code: "ArrowRight", keyCode: 39 },
+  ArrowDown: { key: "ArrowDown", code: "ArrowDown", keyCode: 40 },
+  Home: { key: "Home", code: "Home", keyCode: 36 },
+  End: { key: "End", code: "End", keyCode: 35 },
+  Enter: { key: "Enter", code: "Enter", keyCode: 13 },
+  Escape: { key: "Escape", code: "Escape", keyCode: 27 },
+  Tab: { key: "Tab", code: "Tab", keyCode: 9 },
+  Space: { key: " ", code: "Space", keyCode: 32 },
+};
+
+function die(message, code = 1) {
+  process.stderr.write(`control-switcher: ${message}\n`);
+  process.exit(code);
+}
+
+function validateRunId(raw) {
+  const id = raw || process.env.SWITCHER_VERIFY_RUN || "default";
+  if (!/^[a-zA-Z0-9._-]{1,64}$/.test(id)) {
+    die(`invalid run id "${id}" (use 1-64 chars of [a-zA-Z0-9._-])`, 2);
+  }
+  return id;
+}
+
+function runPaths(runId) {
+  const runDir = path.join(TMP_ROOT, `switcher-verify-${runId}`);
+  const evidenceDir = path.join(TMP_ROOT, `switcher-verify-evidence-${runId}`);
+  return {
+    runDir,
+    evidenceDir,
+    stateFile: path.join(runDir, "run.json"),
+  };
+}
+
+function parseFlags(argv) {
+  const flags = {};
+  const multi = {};
+  const positionals = [];
+  let afterDash = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--") {
+      afterDash = argv.slice(i + 1);
+      break;
+    }
+    if (arg.startsWith("--")) {
+      const eq = arg.indexOf("=");
+      let key;
+      let val;
+      if (eq !== -1) {
+        key = arg.slice(2, eq);
+        val = arg.slice(eq + 1);
+      } else {
+        key = arg.slice(2);
+        const next = argv[i + 1];
+        if (
+          [
+            "seed",
+            "no-build",
+            "no-browser",
+            "aria",
+            "full-page",
+            "from-token-file",
+            "exact",
+            "json",
+          ].includes(key) ||
+          next === undefined ||
+          next.startsWith("--")
+        ) {
+          val = true;
+        } else {
+          val = next;
+          i++;
+        }
+      }
+      flags[key] = val;
+      if (!multi[key]) multi[key] = [];
+      multi[key].push(val);
+    } else {
+      positionals.push(arg);
+    }
+  }
+  return { flags, multi, positionals, afterDash };
+}
+
+function sha256File(filePath) {
+  const hash = crypto.createHash("sha256");
+  hash.update(fs.readFileSync(filePath));
+  return hash.digest("hex");
+}
+
+function readCmdline(pid) {
+  try {
+    return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ");
+  } catch {
+    return null;
+  }
+}
+
+function pidMatches(pid, expectedSubstring) {
+  if (!pid || !Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  const cmdline = readCmdline(pid);
+  if (cmdline === null) return false;
+  return cmdline.includes(expectedSubstring);
+}
+
+async function stopPid(pid, expectedSubstring, timeoutMs = 4000) {
+  if (!pidMatches(pid, expectedSubstring)) return false;
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {
+    return false;
+  }
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!pidMatches(pid, expectedSubstring)) return true;
+    await sleep(50);
+  }
+  if (pidMatches(pid, expectedSubstring)) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      return true;
+    }
+    await sleep(100);
+  }
+  return true;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function writeJsonAtomic(filePath, data, mode = 0o600) {
+  const tmp = `${filePath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode });
+  fs.renameSync(tmp, filePath);
+}
+
+function loadRun(runId) {
+  const { stateFile } = runPaths(runId);
+  if (!fs.existsSync(stateFile)) {
+    die(`no active verification run "${runId}" (run "control-switcher launch --run ${runId}" first)`, 3);
+  }
+  return JSON.parse(fs.readFileSync(stateFile, "utf8"));
+}
+
+function redactToken(run, text) {
+  if (!text || !run?.tokenPath || !fs.existsSync(run.tokenPath)) return text;
+  const token = fs.readFileSync(run.tokenPath, "utf8").trim();
+  if (!token) return text;
+  return text.split(token).join("[REDACTED_TOKEN]");
+}
+
+function resolveEvidencePath(run, relPath) {
+  if (!relPath || typeof relPath !== "string") {
+    die("expected a relative evidence path", 2);
+  }
+  const base = path.resolve(run.evidenceDir);
+  const full = path.resolve(base, relPath);
+  if (full !== base && !full.startsWith(`${base}${path.sep}`)) {
+    die(`evidence path escapes evidenceDir: ${relPath}`, 2);
+  }
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+  return full;
+}
+
+function findChromeBinary() {
+  if (process.env.SWITCHER_VERIFY_CHROME) {
+    if (!fs.existsSync(process.env.SWITCHER_VERIFY_CHROME)) {
+      die(`SWITCHER_VERIFY_CHROME not found: ${process.env.SWITCHER_VERIFY_CHROME}`);
+    }
+    return process.env.SWITCHER_VERIFY_CHROME;
+  }
+  for (const name of ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable"]) {
+    const res = spawnSync("which", [name], { encoding: "utf8" });
+    if (res.status === 0 && res.stdout.trim()) return res.stdout.trim();
+  }
+  const cacheRoots = [
+    process.env.PLAYWRIGHT_BROWSERS_PATH,
+    process.env.XDG_CACHE_HOME && path.join(process.env.XDG_CACHE_HOME, "ms-playwright"),
+    path.join(os.homedir(), ".cache", "ms-playwright"),
+  ].filter(Boolean);
+  for (const root of cacheRoots) {
+    if (!fs.existsSync(root)) continue;
+    const entries = fs.readdirSync(root).sort().reverse();
+    for (const prefix of ["chromium-", "chromium_headless_shell-"]) {
+      for (const entry of entries) {
+        if (!entry.startsWith(prefix)) continue;
+        const candidates = [
+          path.join(root, entry, "chrome-linux64", "chrome"),
+          path.join(root, entry, "chrome-linux", "chrome"),
+          path.join(root, entry, "chrome-headless-shell-linux64", "chrome-headless-shell"),
+          path.join(root, entry, "chrome-headless-shell-linux", "chrome-headless-shell"),
+        ];
+        for (const candidate of candidates) {
+          if (fs.existsSync(candidate)) return candidate;
+        }
+      }
+    }
+  }
+  die("no Chromium/Chrome binary found on PATH or in ms-playwright cache; set SWITCHER_VERIFY_CHROME");
+}
+
+function switcherEnv(run) {
+  return {
+    PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
+    HOME: run.homeDir,
+    XDG_STATE_HOME: path.join(run.runDir, "xdg-state"),
+    XDG_CONFIG_HOME: path.join(run.runDir, "xdg-config"),
+    XDG_DATA_HOME: path.join(run.runDir, "xdg-data"),
+    SWITCHER_STATE_DB: run.dbPath,
+    SWITCHER_PROFILE_ROOT: run.profilesDir,
+    SWITCHER_ADDR: run.addr,
+  };
+}
+
+function runSwitcherCli(run, args, stdinText = "") {
+  return spawnSync(run.binary, args, {
+    env: switcherEnv(run),
+    input: stdinText,
+    encoding: "utf8",
+    timeout: 15000,
+  });
+}
+
+async function spawnService(run, requestedAddr) {
+  const logPath = path.join(run.runDir, "service.log");
+  const errFd = fs.openSync(logPath, "a", 0o600);
+  const child = spawn(run.binary, ["serve", "--addr", requestedAddr, "--json"], {
+    env: switcherEnv(run),
+    detached: true,
+    stdio: ["ignore", "pipe", errFd],
+  });
+  let stdoutBuf = "";
+  const boundAddr = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`timed out waiting for switcher serve (${stdoutBuf.trim()})`));
+    }, 10000);
+    child.on("exit", (code, sig) => {
+      clearTimeout(timer);
+      const log = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : "";
+      reject(new Error(`switcher serve exited early (code=${code}, sig=${sig}): ${log.trim()}`));
+    });
+    child.stdout.on("data", (chunk) => {
+      stdoutBuf += chunk.toString();
+      const idx = stdoutBuf.indexOf("\n");
+      if (idx !== -1) {
+        clearTimeout(timer);
+        try {
+          const parsed = JSON.parse(stdoutBuf.slice(0, idx));
+          if (parsed.event === "listening" && parsed.addr) {
+            resolve(parsed.addr);
+          } else {
+            reject(new Error(`unexpected startup line: ${stdoutBuf.slice(0, idx)}`));
+          }
+        } catch (err) {
+          reject(new Error(`invalid startup JSON: ${err.message}`));
+        }
+      }
+    });
+  });
+  child.stdout.destroy();
+  child.unref();
+  fs.closeSync(errFd);
+
+  run.addr = boundAddr;
+  run.servicePid = child.pid;
+
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(run.tokenPath)) {
+      try {
+        const res = await fetch(`http://${run.addr}/api/auth/status`);
+        if (res.ok) {
+          const cliRes = runSwitcherCli(run, ["status", "--json"]);
+          if (cliRes.status === 0) return;
+        }
+      } catch {}
+    }
+    await sleep(50);
+  }
+  die(`switcher serve listening on ${run.addr} but failed readiness probe`);
+}
+
+async function spawnChrome(run) {
+  const chromeBin = findChromeBinary();
+  const profileDir = path.join(run.runDir, "chrome-profile");
+  fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+  const isShell = path.basename(chromeBin).includes("headless-shell");
+
+  const tryStart = async (noSandbox) => {
+    const args = [
+      isShell ? "--headless" : "--headless=new",
+      "--remote-debugging-port=0",
+      `--user-data-dir=${profileDir}`,
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-background-networking",
+      "--disable-sync",
+      "--disable-component-update",
+      "--disable-dev-shm-usage",
+      "--disable-gpu",
+      "--window-size=1280,900",
+      "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost",
+      "about:blank",
+    ];
+    if (noSandbox) args.unshift("--no-sandbox");
+    const child = spawn(chromeBin, args, {
+      detached: true,
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    let stderrBuf = "";
+    try {
+      const wsUrl = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new Error(`timed out starting Chromium: ${stderrBuf.slice(-400)}`));
+        }, 12000);
+        child.on("exit", (code, sig) => {
+          clearTimeout(timer);
+          reject(new Error(`Chromium exited (code=${code}, sig=${sig}): ${stderrBuf}`));
+        });
+        child.stderr.on("data", (chunk) => {
+          stderrBuf += chunk.toString();
+          const m = stderrBuf.match(/DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/[^\s]+)/);
+          if (m) {
+            clearTimeout(timer);
+            resolve(m[1]);
+          }
+        });
+      });
+      child.stderr.destroy();
+      child.unref();
+      return { pid: child.pid, cdpPort: Number(new URL(wsUrl).port), chromeBin, sandboxDisabled: noSandbox };
+    } catch (err) {
+      try {
+        process.kill(child.pid, "SIGKILL");
+      } catch {}
+      throw err;
+    }
+  };
+
+  try {
+    return await tryStart(false);
+  } catch (err) {
+    if (String(err.message).includes("No usable sandbox")) {
+      return await tryStart(true);
+    }
+    throw err;
+  }
+}
+
+class CdpSession {
+  constructor(ws) {
+    this.ws = ws;
+    this.nextId = 0;
+    this.pending = new Map();
+    this.events = [];
+    ws.addEventListener("message", (ev) => {
+      const msg = JSON.parse(ev.data);
+      if (msg.id && this.pending.has(msg.id)) {
+        const { resolve, reject } = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        if (msg.error) reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+        else resolve(msg.result);
+      } else if (msg.method) {
+        this.events.push(msg);
+      }
+    });
+  }
+
+  static async connect(run, tabIndex = 0) {
+    const res = await fetch(`http://127.0.0.1:${run.cdpPort}/json/list`);
+    if (!res.ok) die(`CDP endpoint unreachable on port ${run.cdpPort}`);
+    const targets = (await res.json()).filter((t) => t.type === "page");
+    const target = targets[tabIndex];
+    if (!target) die(`browser tab index ${tabIndex} not found (${targets.length} open)`);
+    const ws = new WebSocket(target.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("CDP WebSocket connect timeout")), 5000);
+      ws.onopen = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      ws.onerror = (e) => {
+        clearTimeout(timer);
+        reject(new Error(`CDP WebSocket error: ${e.message || e}`));
+      };
+    });
+    const cdp = new CdpSession(ws);
+    await cdp.send("Page.enable");
+    await cdp.send("DOM.enable");
+    await cdp.send("Accessibility.enable");
+    await cdp.send("Runtime.enable");
+    await cdp.send("Log.enable");
+    if (run.viewport) {
+      await cdp.send("Emulation.setDeviceMetricsOverride", {
+        width: run.viewport.width,
+        height: run.viewport.height,
+        deviceScaleFactor: 1,
+        mobile: run.viewport.width <= 480,
+      });
+    }
+    return cdp;
+  }
+
+  send(method, params = {}) {
+    const id = ++this.nextId;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP ${method} timed out`));
+      }, 15000);
+      this.pending.set(id, {
+        resolve: (val) => {
+          clearTimeout(timer);
+          resolve(val);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async eval(expression) {
+    const result = await this.send("Runtime.evaluate", {
+      expression,
+      returnByValue: true,
+      awaitPromise: true,
+    });
+    if (result.exceptionDetails) {
+      const desc =
+        result.exceptionDetails.exception?.description ||
+        result.exceptionDetails.text ||
+        "evaluation failed";
+      throw new Error(desc);
+    }
+    return result.result?.value;
+  }
+
+  consoleErrors() {
+    const errors = [];
+    for (const ev of this.events) {
+      if (ev.method === "Runtime.exceptionThrown") {
+        const details = ev.params?.exceptionDetails;
+        errors.push({
+          source: "exception",
+          text: details?.exception?.description || details?.text || "uncaught exception",
+        });
+      } else if (ev.method === "Runtime.consoleAPICalled" && ev.params?.type === "error") {
+        const text = (ev.params.args || []).map((a) => a.value ?? a.description ?? "").join(" ");
+        errors.push({ source: "console", text });
+      } else if (ev.method === "Log.entryAdded" && ev.params?.entry?.level === "error") {
+        errors.push({
+          source: ev.params.entry.source || "log",
+          text: ev.params.entry.text || "browser log error",
+          url: ev.params.entry.url,
+        });
+      }
+    }
+    return errors;
+  }
+
+  close() {
+    try {
+      this.ws.close();
+    } catch {}
+  }
+}
+
+async function resolveScopeObjectId(cdp, flags, optional = false) {
+  if (!flags.within && !flags["within-text"]) return null;
+  const expr = flags.within
+    ? `document.querySelector(${JSON.stringify(flags.within)})`
+    : `(() => {
+        const needle = ${JSON.stringify(String(flags["within-text"]).toLowerCase())};
+        const candidates = [...document.querySelectorAll("dialog[open], article, section, li, form")];
+        const matching = candidates.filter(el => {
+          const rect = el.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0 && (el.innerText || "").toLowerCase().includes(needle);
+        });
+        matching.sort((a, b) => (a.innerText || "").length - (b.innerText || "").length);
+        return matching[0] || null;
+      })()`;
+  const res = await cdp.send("Runtime.evaluate", { expression: expr, returnByValue: false });
+  if (!res.result?.objectId || res.result.subtype === "null") {
+    if (optional) return undefined;
+    die(`scope container not found (${flags.within || flags["within-text"]})`);
+  }
+  return res.result.objectId;
+}
+
+async function isDescendantOf(cdp, objectId, scopeObjectId) {
+  if (!scopeObjectId) return true;
+  const res = await cdp.send("Runtime.callFunctionOn", {
+    objectId: scopeObjectId,
+    arguments: [{ objectId }],
+    functionDeclaration: "function(child) { return this === child || this.contains(child); }",
+    returnByValue: true,
+  });
+  return Boolean(res.result?.value);
+}
+
+async function tryFindElement(cdp, flags) {
+  const index = flags.index !== undefined ? Number(flags.index) : 0;
+  if (!Number.isInteger(index) || index < 0) die(`invalid --index ${flags.index}`, 2);
+
+  if (flags.selector) {
+    const scopeExpr = flags.within
+      ? `document.querySelector(${JSON.stringify(flags.within)})`
+      : "document";
+    const res = await cdp.send("Runtime.evaluate", {
+      expression: `(() => {
+        const root = ${scopeExpr};
+        if (!root) return null;
+        return root.querySelectorAll(${JSON.stringify(flags.selector)})[${index}] || null;
+      })()`,
+      returnByValue: false,
+    });
+    if (!res.result?.objectId || res.result.subtype === "null") return null;
+    return res.result.objectId;
+  }
+
+  if (!flags.role) die("specify --role <role> (with --name) or --selector <css>", 2);
+  const roleKey = String(flags.role).toLowerCase();
+  const allowedRoles = ROLE_ALIASES[roleKey] || [roleKey];
+  const wantName = flags.name !== undefined ? String(flags.name) : null;
+  const exact = Boolean(flags.exact);
+  const scopeObjectId = await resolveScopeObjectId(cdp, flags, true);
+  if (scopeObjectId === undefined) return null;
+  const { nodes } = await cdp.send("Accessibility.getFullAXTree");
+
+  const exactMatches = [];
+  const partialMatches = [];
+  for (const node of nodes) {
+    if (node.ignored || !node.backendDOMNodeId) continue;
+    const role = String(node.role?.value || "").toLowerCase();
+    if (!allowedRoles.includes(role)) continue;
+    const name = String(node.name?.value || "").trim();
+    if (wantName !== null) {
+      if (name === wantName) {
+        exactMatches.push(node);
+      } else if (!exact && name.toLowerCase().includes(wantName.toLowerCase())) {
+        partialMatches.push(node);
+      }
+    } else {
+      exactMatches.push(node);
+    }
+  }
+
+  const ordered = exactMatches.length ? exactMatches : partialMatches;
+  const resolved = [];
+  for (const node of ordered) {
+    try {
+      const dom = await cdp.send("DOM.resolveNode", { backendNodeId: node.backendDOMNodeId });
+      const objectId = dom.object?.objectId;
+      if (!objectId) continue;
+      if (!(await isDescendantOf(cdp, objectId, scopeObjectId))) continue;
+      const visible = await cdp.send("Runtime.callFunctionOn", {
+        objectId,
+        functionDeclaration: `function() {
+          const rect = this.getBoundingClientRect();
+          const style = getComputedStyle(this);
+          return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none";
+        }`,
+        returnByValue: true,
+      });
+      if (!visible.result?.value) continue;
+      resolved.push(objectId);
+    } catch {}
+  }
+  return resolved[index] || null;
+}
+
+async function findElementObjectId(cdp, flags) {
+  const found = await tryFindElement(cdp, flags);
+  if (!found) {
+    const wantName = flags.name !== undefined ? String(flags.name) : null;
+    die(
+      flags.selector
+        ? `selector not found: ${flags.selector}`
+        : `no visible element matched role="${flags.role}"${wantName !== null ? ` name="${wantName}"` : ""}` +
+            `${flags["within-text"] ? ` within-text="${flags["within-text"]}"` : ""}` +
+            `${flags.within ? ` within="${flags.within}"` : ""}`,
+    );
+  }
+  return found;
+}
+
+async function formatAriaTree(cdp) {
+  const { nodes } = await cdp.send("Accessibility.getFullAXTree");
+  const byId = new Map(nodes.map((n) => [n.nodeId, n]));
+  const lines = [];
+  const skipRoles = new Set(["none", "generic", "GenericContainer", "InlineTextBox", "StaticText"]);
+
+  function visit(nodeId, depth) {
+    const node = byId.get(nodeId);
+    if (!node) return;
+    const role = node.role?.value || "";
+    const name = String(node.name?.value || "").trim();
+    const val = node.value?.value;
+    const props = {};
+    for (const p of node.properties || []) {
+      props[p.name] = p.value?.value;
+    }
+    const show =
+      !node.ignored &&
+      role &&
+      (!skipRoles.has(role) || (role === "StaticText" && name)) &&
+      (role !== "StaticText" || name.length > 0);
+    let nextDepth = depth;
+    if (show) {
+      const attrs = [];
+      if (props.selected === true) attrs.push("selected");
+      if (props.checked === "true" || props.checked === true) attrs.push("checked");
+      if (props.disabled === true) attrs.push("disabled");
+      if (props.expanded === true) attrs.push("expanded");
+      if (props.modal === true) attrs.push("modal");
+      if (val !== undefined && val !== "" && val !== name) {
+        attrs.push(`value=${JSON.stringify(String(val))}`);
+      }
+      const suffix = attrs.length ? ` [${attrs.join(", ")}]` : "";
+      const label = name ? ` ${JSON.stringify(name)}` : "";
+      lines.push(`${"  ".repeat(depth)}- ${role}${label}${suffix}`);
+      nextDepth = depth + 1;
+    }
+    for (const childId of node.childIds || []) {
+      visit(childId, nextDepth);
+    }
+  }
+
+  if (nodes.length) visit(nodes[0].nodeId, 0);
+  return lines.join("\n");
+}
+
+async function cmdLaunch(flags) {
+  const runId = validateRunId(flags.run);
+  const paths = runPaths(runId);
+  const evidenceDir = flags["evidence-dir"] ? path.resolve(String(flags["evidence-dir"])) : paths.evidenceDir;
+
+  if (fs.existsSync(paths.stateFile)) {
+    const existing = JSON.parse(fs.readFileSync(paths.stateFile, "utf8"));
+    if (pidMatches(existing.servicePid, "switcher") || pidMatches(existing.chromePid, existing.runDir)) {
+      die(`run "${runId}" is already active (addr=${existing.addr}). Run cleanup first or pass a new --run ID.`);
+    }
+    fs.rmSync(paths.runDir, { recursive: true, force: true });
+  }
+
+  const binary = flags.bin
+    ? path.resolve(String(flags.bin))
+    : path.join(REPO_ROOT, "target", "debug", "switcher");
+  if (!fs.existsSync(binary)) {
+    if (flags["no-build"]) die(`binary not found: ${binary}`);
+    const build = spawnSync("cargo", ["build", "--locked", "-p", "switcher-cli"], {
+      cwd: REPO_ROOT,
+      stdio: "inherit",
+    });
+    if (build.status !== 0) die("cargo build failed");
+  }
+
+  fs.mkdirSync(paths.runDir, { recursive: true, mode: 0o700 });
+  const realRunDir = fs.realpathSync(paths.runDir);
+  const homeDir = path.join(realRunDir, "home");
+  const profilesDir = path.join(realRunDir, "profiles");
+  const binDir = path.join(realRunDir, "bin");
+  for (const dir of [
+    homeDir,
+    profilesDir,
+    binDir,
+    path.join(realRunDir, "xdg-state"),
+    path.join(realRunDir, "xdg-config"),
+    path.join(realRunDir, "xdg-data"),
+  ]) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  fs.mkdirSync(evidenceDir, { recursive: true });
+
+  const versionOut = spawnSync(binary, ["version", "--json"], { encoding: "utf8" });
+  const version = versionOut.status === 0 ? JSON.parse(versionOut.stdout).version : "unknown";
+
+  const dbPath = path.join(realRunDir, "state.db");
+  const run = {
+    runId,
+    runDir: realRunDir,
+    evidenceDir: fs.realpathSync(evidenceDir),
+    repoRoot: REPO_ROOT,
+    binary: fs.realpathSync(binary),
+    binarySha256: sha256File(binary),
+    version,
+    addr: String(flags.addr || "127.0.0.1:0"),
+    dbPath,
+    tokenPath: `${dbPath}.token`,
+    homeDir,
+    profilesDir,
+    binDir,
+    servicePid: null,
+    chromePid: null,
+    chromeBin: null,
+    cdpPort: null,
+    sandboxDisabled: false,
+    seeded: {},
+  };
+
+  try {
+    await spawnService(run, run.addr);
+
+    if (flags.seed) {
+      const token = fs.readFileSync(run.tokenPath, "utf8").trim();
+      for (const [name, email] of [
+        ["codex-alpha", "alpha@example.invalid"],
+        ["codex-beta", "beta@example.invalid"],
+      ]) {
+        const prof = path.join(profilesDir, name);
+        fs.mkdirSync(prof, { recursive: true, mode: 0o700 });
+        const res = await fetch(`http://${run.addr}/api/login/import`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+            Origin: `http://${run.addr}`,
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: JSON.stringify({
+            provider: "codex",
+            email,
+            profile: prof,
+            native_id: `${name}-native`,
+          }),
+        });
+        if (!res.ok) {
+          die(`failed seeding ${name}: HTTP ${res.status} ${await res.text()}`);
+        }
+        const acct = await res.json();
+        run.seeded[name] = {
+          id: acct.id,
+          email: acct.email,
+          profile: prof,
+          nativeId: `${name}-native`,
+        };
+      }
+      const useAlpha = runSwitcherCli(run, ["use", "alpha@example.invalid", "--json"]);
+      if (useAlpha.status !== 0) {
+        die(`failed activating seeded account: ${useAlpha.stdout} ${useAlpha.stderr}`);
+      }
+    }
+
+    if (!flags["no-browser"]) {
+      const chrome = await spawnChrome(run);
+      run.chromePid = chrome.pid;
+      run.chromeBin = chrome.chromeBin;
+      run.cdpPort = chrome.cdpPort;
+      run.sandboxDisabled = chrome.sandboxDisabled;
+    }
+
+    writeJsonAtomic(path.join(realRunDir, "run.json"), run, 0o600);
+    process.stdout.write(`${JSON.stringify(run, null, 2)}\n`);
+  } catch (err) {
+    await stopPid(run.servicePid, "switcher");
+    await stopPid(run.chromePid, realRunDir);
+    fs.rmSync(realRunDir, { recursive: true, force: true });
+    die(err.message);
+  }
+}
+
+async function cmdDoctor(flags) {
+  const runId = validateRunId(flags.run);
+  const run = loadRun(runId);
+  const checks = {
+    service_alive: pidMatches(run.servicePid, "switcher"),
+    binary_matches: fs.existsSync(run.binary) && sha256File(run.binary) === run.binarySha256,
+    http_ready: false,
+    cli_auth_ok: false,
+    browser_alive: run.chromePid === null ? true : pidMatches(run.chromePid, run.runDir),
+    cdp_ready: run.cdpPort === null ? true : false,
+    evidence_dir_writable: false,
+  };
+
+  let authStatus = null;
+  try {
+    const res = await fetch(`http://${run.addr}/api/auth/status`);
+    if (res.ok) {
+      authStatus = await res.json();
+      checks.http_ready = typeof authStatus.locked === "boolean";
+    }
+  } catch {
+    checks.http_ready = false;
+  }
+
+  let accountCount = null;
+  const statusRes = runSwitcherCli(run, ["status", "--json"]);
+  if (statusRes.status === 0) {
+    try {
+      const parsed = JSON.parse(statusRes.stdout);
+      checks.cli_auth_ok = Array.isArray(parsed.accounts) && Array.isArray(parsed.providers);
+      accountCount = parsed.accounts.length;
+    } catch {
+      checks.cli_auth_ok = false;
+    }
+  }
+
+  if (run.cdpPort !== null) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${run.cdpPort}/json/list`);
+      if (res.ok) {
+        const targets = await res.json();
+        checks.cdp_ready = targets.some((t) => t.type === "page");
+      }
+    } catch {
+      checks.cdp_ready = false;
+    }
+  }
+
+  try {
+    fs.accessSync(run.evidenceDir, fs.constants.W_OK);
+    checks.evidence_dir_writable = true;
+  } catch {
+    checks.evidence_dir_writable = false;
+  }
+
+  const ok = Object.values(checks).every(Boolean);
+  const report = {
+    ok,
+    runId: run.runId,
+    addr: run.addr,
+    version: run.version,
+    dbPath: run.dbPath,
+    evidenceDir: run.evidenceDir,
+    accountCount,
+    locked: authStatus?.locked ?? null,
+    sandboxDisabled: run.sandboxDisabled,
+    checks,
+  };
+  process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  process.exit(ok ? 0 : 1);
+}
+
+async function cmdCli(flags, afterDash) {
+  const runId = validateRunId(flags.run);
+  const run = loadRun(runId);
+  if (!afterDash.length) die("pass switcher arguments after --", 2);
+  const stdinText = flags.stdin !== undefined ? String(flags.stdin) : "";
+  const res = runSwitcherCli(run, afterDash, stdinText);
+  const stdout = redactToken(run, res.stdout || "");
+  const stderr = redactToken(run, res.stderr || "");
+  const exitCode = res.status ?? 1;
+
+  if (flags.evidence) {
+    const outPath = resolveEvidencePath(run, String(flags.evidence));
+    fs.writeFileSync(
+      outPath,
+      `${JSON.stringify(
+        {
+          kind: "cli",
+          runId: run.runId,
+          command: ["switcher", ...afterDash],
+          exitCode,
+          stdout,
+          stderr,
+        },
+        null,
+        2,
+      )}\n`,
+    );
+  }
+  if (stdout) process.stdout.write(stdout);
+  if (stderr) process.stderr.write(stderr);
+  process.exit(exitCode);
+}
+
+async function cmdShim(flags, multi, positionals, afterDash) {
+  const runId = validateRunId(flags.run);
+  const run = loadRun(runId);
+  const harness = positionals[0];
+  if (!harness || !/^[a-z0-9_-]+$/.test(harness)) {
+    die("specify a harness name (e.g. codex, claude, opencode, agy, grok, gemini, copilot)", 2);
+  }
+
+  const shimPath = path.join(run.binDir, harness);
+  try {
+    fs.unlinkSync(shimPath);
+  } catch {}
+  fs.symlinkSync(run.binary, shimPath);
+
+  let target = flags.target ? path.resolve(String(flags.target)) : null;
+  if (!target) {
+    target = path.join(run.binDir, "local-probe");
+    if (!fs.existsSync(target)) {
+      const probeScript = `#!/usr/bin/env node
+const keys = [
+  "CODEX_HOME", "CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+  "CLAUDE_CODE_OAUTH_TOKEN", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+  "XDG_CACHE_HOME", "SWITCHER_SHIM_TARGET"
+];
+const env = {};
+for (const k of keys) {
+  if (process.env[k] !== undefined) env[k] = process.env[k];
+}
+process.stdout.write(JSON.stringify({
+  argv0: process.argv[0],
+  args: process.argv.slice(2),
+  cwd: process.cwd(),
+  env
+}) + "\\n");
+`;
+      fs.writeFileSync(target, probeScript, { mode: 0o700 });
+    }
+  }
+
+  const env = {
+    PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
+    HOME: run.homeDir,
+    SWITCHER_STATE_DB: run.dbPath,
+    SWITCHER_PROFILE_ROOT: run.profilesDir,
+    SWITCHER_SHIM_TARGET: target,
+  };
+  for (const pair of multi.env || []) {
+    const eq = String(pair).indexOf("=");
+    if (eq === -1) die(`invalid --env pair: ${pair}`, 2);
+    env[pair.slice(0, eq)] = pair.slice(eq + 1);
+  }
+
+  const res = spawnSync(shimPath, afterDash, {
+    env,
+    encoding: "utf8",
+    timeout: 15000,
+  });
+  const stdout = redactToken(run, res.stdout || "");
+  const stderr = redactToken(run, res.stderr || "");
+  const exitCode = res.status ?? 1;
+
+  if (flags.evidence) {
+    const outPath = resolveEvidencePath(run, String(flags.evidence));
+    fs.writeFileSync(
+      outPath,
+      `${JSON.stringify(
+        {
+          kind: "shim",
+          runId: run.runId,
+          harness,
+          target,
+          args: afterDash,
+          exitCode,
+          stdout,
+          stderr,
+        },
+        null,
+        2,
+      )}\n`,
+    );
+  }
+  if (stdout) process.stdout.write(stdout);
+  if (stderr) process.stderr.write(stderr);
+  process.exit(exitCode);
+}
+
+async function cmdStopService(flags) {
+  const runId = validateRunId(flags.run);
+  const run = loadRun(runId);
+  runSwitcherCli(run, ["quit", "--yes", "--json"]);
+  await stopPid(run.servicePid, "switcher", 3000);
+  run.servicePid = null;
+  writeJsonAtomic(path.join(run.runDir, "run.json"), run, 0o600);
+  process.stdout.write(`${JSON.stringify({ stopped: true, addr: run.addr })}\n`);
+}
+
+async function cmdStartService(flags) {
+  const runId = validateRunId(flags.run);
+  const run = loadRun(runId);
+  if (pidMatches(run.servicePid, "switcher")) {
+    process.stdout.write(`${JSON.stringify({ running: true, addr: run.addr, servicePid: run.servicePid })}\n`);
+    return;
+  }
+  await spawnService(run, run.addr);
+  writeJsonAtomic(path.join(run.runDir, "run.json"), run, 0o600);
+  process.stdout.write(`${JSON.stringify({ started: true, addr: run.addr, servicePid: run.servicePid })}\n`);
+}
+
+async function cmdBrowser(flags, positionals) {
+  const runId = validateRunId(flags.run);
+  const run = loadRun(runId);
+  if (!run.cdpPort) die(`run "${runId}" was launched with --no-browser`);
+  const action = positionals[0];
+  if (!action) die("expected browser action (goto, viewport, click, fill, select, press, wait, snapshot, screenshot, console, new-tab, close-tab)", 2);
+  const tabIndex = flags.tab !== undefined ? Number(flags.tab) : 0;
+
+  if (action === "new-tab") {
+    const targetPath = positionals[1] || "/";
+    if (!targetPath.startsWith("/")) die("new-tab path must start with /", 2);
+    const url = `http://${run.addr}${targetPath}`;
+    const res = await fetch(`http://127.0.0.1:${run.cdpPort}/json/new?${encodeURIComponent(url)}`, {
+      method: "PUT",
+    });
+    if (!res.ok) die(`failed opening new tab: HTTP ${res.status}`);
+    const tab = await res.json();
+    const list = (await (await fetch(`http://127.0.0.1:${run.cdpPort}/json/list`)).json()).filter(
+      (t) => t.type === "page",
+    );
+    const idx = list.findIndex((t) => t.id === tab.id);
+    process.stdout.write(`${JSON.stringify({ tabIndex: idx, url: tab.url })}\n`);
+    return;
+  }
+
+  if (action === "close-tab") {
+    const list = (await (await fetch(`http://127.0.0.1:${run.cdpPort}/json/list`)).json()).filter(
+      (t) => t.type === "page",
+    );
+    const target = list[tabIndex];
+    if (!target) die(`tab index ${tabIndex} not found`);
+    await fetch(`http://127.0.0.1:${run.cdpPort}/json/close/${target.id}`);
+    process.stdout.write(`${JSON.stringify({ closed: tabIndex })}\n`);
+    return;
+  }
+
+  const cdp = await CdpSession.connect(run, tabIndex);
+  try {
+    if (action === "goto") {
+      const target = positionals[1];
+      if (!target) die("browser goto requires a path starting with /", 2);
+      let url;
+      if (target.startsWith("/")) {
+        url = `http://${run.addr}${target}`;
+      } else {
+        const parsed = new URL(target);
+        if (parsed.host !== run.addr && parsed.host !== run.addr.replace("127.0.0.1", "localhost")) {
+          die(`refusing to navigate outside this verification instance (${run.addr})`);
+        }
+        url = parsed.toString();
+      }
+      await cdp.send("Page.navigate", { url });
+      const deadline = Date.now() + 10000;
+      while (Date.now() < deadline) {
+        const ready = await cdp.eval("document.readyState");
+        if (ready === "complete") break;
+        await sleep(40);
+      }
+      await sleep(100);
+      const current = await cdp.eval("({url: location.href, title: document.title})");
+      process.stdout.write(`${JSON.stringify(current)}\n`);
+      return;
+    }
+
+    if (action === "viewport") {
+      const width = Number(positionals[1]);
+      const height = Number(positionals[2]);
+      if (!Number.isFinite(width) || !Number.isFinite(height) || width < 200 || height < 200) {
+        die("browser viewport expects <width> <height> (minimum 200x200)", 2);
+      }
+      run.viewport = { width, height };
+      writeJsonAtomic(path.join(run.runDir, "run.json"), run, 0o600);
+      await cdp.send("Emulation.setDeviceMetricsOverride", {
+        width,
+        height,
+        deviceScaleFactor: 1,
+        mobile: width <= 480,
+      });
+      process.stdout.write(`${JSON.stringify({ width, height })}\n`);
+      return;
+    }
+
+    if (action === "click") {
+      const objectId = await findElementObjectId(cdp, flags);
+      const box = await cdp.send("Runtime.callFunctionOn", {
+        objectId,
+        functionDeclaration: `function() {
+          this.scrollIntoView({ block: "center", inline: "center" });
+          const r = this.getBoundingClientRect();
+          return { x: r.left + r.width / 2, y: r.top + r.height / 2, disabled: Boolean(this.disabled) };
+        }`,
+        returnByValue: true,
+      });
+      const { x, y, disabled } = box.result.value;
+      if (disabled) die("target control is disabled");
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+      await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+      await sleep(80);
+      process.stdout.write(`${JSON.stringify({ clicked: true, x: Math.round(x), y: Math.round(y) })}\n`);
+      return;
+    }
+
+    if (action === "fill") {
+      const value = flags["from-token-file"]
+        ? fs.readFileSync(run.tokenPath, "utf8").trim()
+        : flags.value !== undefined
+          ? String(flags.value)
+          : null;
+      if (value === null) die("browser fill requires --value <text> or --from-token-file", 2);
+      const objectId = await findElementObjectId(cdp, flags);
+      const info = await cdp.send("Runtime.callFunctionOn", {
+        objectId,
+        functionDeclaration: `function() {
+          this.scrollIntoView({ block: "center" });
+          this.focus();
+          return { tag: this.tagName.toLowerCase(), type: (this.type || "").toLowerCase() };
+        }`,
+        returnByValue: true,
+      });
+      const { type } = info.result.value;
+      if (["date", "color", "number"].includes(type)) {
+        await cdp.send("Runtime.callFunctionOn", {
+          objectId,
+          arguments: [{ value }],
+          functionDeclaration: `function(val) {
+            this.value = val;
+            this.dispatchEvent(new Event("input", { bubbles: true }));
+            this.dispatchEvent(new Event("change", { bubbles: true }));
+          }`,
+        });
+      } else {
+        await cdp.send("Runtime.callFunctionOn", {
+          objectId,
+          functionDeclaration: `function() {
+            this.focus();
+            this.value = "";
+          }`,
+        });
+        await cdp.send("Input.insertText", { text: value });
+        await cdp.send("Runtime.callFunctionOn", {
+          objectId,
+          functionDeclaration: `function() {
+            this.dispatchEvent(new Event("input", { bubbles: true }));
+            this.dispatchEvent(new Event("change", { bubbles: true }));
+          }`,
+        });
+      }
+      process.stdout.write(
+        `${JSON.stringify({ filled: true, redacted: Boolean(flags["from-token-file"]) })}\n`,
+      );
+      return;
+    }
+
+    if (action === "select") {
+      if (flags.value === undefined) die("browser select requires --value <value-or-label>", 2);
+      const objectId = await findElementObjectId(cdp, flags);
+      const selected = await cdp.send("Runtime.callFunctionOn", {
+        objectId,
+        arguments: [{ value: String(flags.value) }],
+        functionDeclaration: `function(want) {
+          const opts = [...this.options];
+          const match = opts.find(o => o.value === want) || opts.find(o => o.text.trim() === want);
+          if (!match) return { ok: false, options: opts.map(o => ({ value: o.value, text: o.text.trim() })) };
+          this.value = match.value;
+          this.dispatchEvent(new Event("input", { bubbles: true }));
+          this.dispatchEvent(new Event("change", { bubbles: true }));
+          return { ok: true, value: this.value, text: match.text.trim() };
+        }`,
+        returnByValue: true,
+      });
+      if (!selected.result?.value?.ok) {
+        die(`option "${flags.value}" not found: ${JSON.stringify(selected.result?.value?.options)}`);
+      }
+      process.stdout.write(`${JSON.stringify(selected.result.value)}\n`);
+      return;
+    }
+
+    if (action === "press") {
+      const keyName = flags.key ? String(flags.key) : null;
+      if (!keyName) die("browser press requires --key <key>", 2);
+      if (flags.role || flags.selector) {
+        const objectId = await findElementObjectId(cdp, flags);
+        await cdp.send("Runtime.callFunctionOn", {
+          objectId,
+          functionDeclaration: "function() { this.focus(); }",
+        });
+      }
+      const def = KEY_DEFS[keyName] || {
+        key: keyName,
+        code: keyName.length === 1 ? `Key${keyName.toUpperCase()}` : keyName,
+        keyCode: keyName.length === 1 ? keyName.toUpperCase().charCodeAt(0) : 0,
+      };
+      await cdp.send("Input.dispatchKeyEvent", {
+        type: "keyDown",
+        key: def.key,
+        code: def.code,
+        windowsVirtualKeyCode: def.keyCode,
+        nativeVirtualKeyCode: def.keyCode,
+      });
+      await cdp.send("Input.dispatchKeyEvent", {
+        type: "keyUp",
+        key: def.key,
+        code: def.code,
+        windowsVirtualKeyCode: def.keyCode,
+        nativeVirtualKeyCode: def.keyCode,
+      });
+      await sleep(80);
+      process.stdout.write(`${JSON.stringify({ pressed: def.key })}\n`);
+      return;
+    }
+
+    if (action === "wait") {
+      const timeoutMs = flags.timeout !== undefined ? Number(flags.timeout) : 10000;
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (flags.url) {
+          const pathname = await cdp.eval("location.pathname + location.search");
+          if (pathname === String(flags.url) || pathname.startsWith(String(flags.url))) {
+            process.stdout.write(`${JSON.stringify({ matched: "url", value: pathname })}\n`);
+            return;
+          }
+        } else if (flags.text) {
+          const bodyText = await cdp.eval("document.body ? document.body.innerText : ''");
+          if (bodyText.includes(String(flags.text))) {
+            process.stdout.write(`${JSON.stringify({ matched: "text", value: String(flags.text) })}\n`);
+            return;
+          }
+        } else if (flags["no-text"]) {
+          const bodyText = await cdp.eval("document.body ? document.body.innerText : ''");
+          if (!bodyText.includes(String(flags["no-text"]))) {
+            process.stdout.write(`${JSON.stringify({ matched: "no-text", value: String(flags["no-text"]) })}\n`);
+            return;
+          }
+        } else if (flags.role) {
+          const hit = await tryFindElement(cdp, flags);
+          if (hit) {
+            process.stdout.write(
+              `${JSON.stringify({ matched: "role", role: flags.role, name: flags.name ?? null })}\n`,
+            );
+            return;
+          }
+        } else if (flags.selector) {
+          const found = await cdp.eval(`Boolean(document.querySelector(${JSON.stringify(flags.selector)}))`);
+          if (found) {
+            process.stdout.write(`${JSON.stringify({ matched: "selector", selector: flags.selector })}\n`);
+            return;
+          }
+        } else {
+          die("browser wait requires --text, --no-text, --url, --role, or --selector", 2);
+        }
+        await sleep(60);
+      }
+      const diag = await cdp.eval(
+        "({url: location.href, connection: document.querySelector('#connection')?.textContent, banner: document.querySelector('#banner')?.textContent})",
+      );
+      die(`wait timed out after ${timeoutMs}ms (state: ${JSON.stringify(diag)})`);
+    }
+
+    if (action === "snapshot") {
+      const meta = await cdp.eval(`({
+        url: location.href,
+        title: document.title,
+        connection: document.querySelector("#connection")?.textContent || null,
+        banner: document.querySelector("#banner")?.hidden ? null : (document.querySelector("#banner")?.textContent || null),
+        theme: document.documentElement.dataset.theme || null,
+        mode: document.documentElement.dataset.mode || null,
+        scrollOverflowX: document.documentElement.scrollWidth > innerWidth
+      })`);
+      const tree = await formatAriaTree(cdp);
+      const errors = cdp.consoleErrors();
+      const header = [
+        `URL: ${meta.url}`,
+        `Title: ${meta.title}`,
+        `Connection: ${meta.connection ?? "none"}`,
+        `Banner: ${meta.banner ?? "none"}`,
+        `Theme: ${meta.theme ?? "default"} (${meta.mode ?? "system"})`,
+        `HorizontalOverflow: ${meta.scrollOverflowX}`,
+        `ConsoleErrors: ${errors.length}`,
+        "--- ARIA ---",
+      ].join("\n");
+      const output = redactToken(run, `${header}\n${tree}\n`);
+      if (flags.out) {
+        const outPath = resolveEvidencePath(run, String(flags.out));
+        fs.writeFileSync(outPath, output);
+      }
+      process.stdout.write(output);
+      return;
+    }
+
+    if (action === "screenshot") {
+      if (!flags.out) die("browser screenshot requires --out <relpath>", 2);
+      const outPath = resolveEvidencePath(run, String(flags.out));
+      const shot = await cdp.send("Page.captureScreenshot", {
+        format: "png",
+        captureBeyondViewport: Boolean(flags["full-page"]),
+      });
+      const bytes = Buffer.from(shot.data, "base64");
+      fs.writeFileSync(outPath, bytes);
+      process.stdout.write(`${JSON.stringify({ path: outPath, bytes: bytes.length })}\n`);
+      return;
+    }
+
+    if (action === "console") {
+      const errors = cdp.consoleErrors();
+      const payload = `${JSON.stringify({ count: errors.length, errors }, null, 2)}\n`;
+      if (flags.out) {
+        fs.writeFileSync(resolveEvidencePath(run, String(flags.out)), payload);
+      }
+      process.stdout.write(payload);
+      return;
+    }
+
+    die(`unknown browser action "${action}"`, 2);
+  } finally {
+    cdp.close();
+  }
+}
+
+function listFilesRecursive(dir, base = dir) {
+  if (!fs.existsSync(dir)) return [];
+  const results = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) results.push(...listFilesRecursive(full, base));
+    else results.push(path.relative(base, full));
+  }
+  return results.sort();
+}
+
+async function cmdCleanup(flags) {
+  const runId = validateRunId(flags.run);
+  const paths = runPaths(runId);
+  if (!fs.existsSync(paths.stateFile)) {
+    const surviving = listFilesRecursive(paths.evidenceDir);
+    process.stdout.write(
+      `${JSON.stringify({ cleaned: true, alreadyClean: true, evidenceDir: paths.evidenceDir, evidenceFiles: surviving }, null, 2)}\n`,
+    );
+    return;
+  }
+  const run = JSON.parse(fs.readFileSync(paths.stateFile, "utf8"));
+  if (pidMatches(run.servicePid, "switcher")) {
+    runSwitcherCli(run, ["quit", "--yes", "--json"]);
+    await stopPid(run.servicePid, "switcher", 3000);
+  }
+  if (pidMatches(run.chromePid, run.runDir)) {
+    await stopPid(run.chromePid, run.runDir, 3000);
+  }
+  fs.rmSync(run.runDir, { recursive: true, force: true });
+  const surviving = listFilesRecursive(run.evidenceDir);
+  process.stdout.write(
+    `${JSON.stringify(
+      {
+        cleaned: true,
+        alreadyClean: false,
+        removedRunDir: run.runDir,
+        evidenceDir: run.evidenceDir,
+        evidenceFiles: surviving,
+      },
+      null,
+      2,
+    )}\n`,
+  );
+}
+
+const rawArgs = process.argv.slice(2);
+let preRun = null;
+let idx = 0;
+while (idx < rawArgs.length) {
+  if (rawArgs[idx] === "--run" && rawArgs[idx + 1]) {
+    preRun = rawArgs[idx + 1];
+    idx += 2;
+  } else if (rawArgs[idx].startsWith("--run=")) {
+    preRun = rawArgs[idx].slice(6);
+    idx += 1;
+  } else {
+    break;
+  }
+}
+const cmd = rawArgs[idx];
+const rest = rawArgs.slice(idx + 1);
+const { flags, multi, positionals, afterDash } = parseFlags(rest);
+if (preRun && !flags.run) flags.run = preRun;
+
+try {
+  switch (cmd) {
+    case "launch":
+      await cmdLaunch(flags);
+      break;
+    case "doctor":
+      await cmdDoctor(flags);
+      break;
+    case "cli":
+      await cmdCli(flags, afterDash);
+      break;
+    case "shim":
+      await cmdShim(flags, multi, positionals, afterDash);
+      break;
+    case "stop-service":
+      await cmdStopService(flags);
+      break;
+    case "start-service":
+      await cmdStartService(flags);
+      break;
+    case "browser":
+      await cmdBrowser(flags, positionals);
+      break;
+    case "cleanup":
+      await cmdCleanup(flags);
+      break;
+    default:
+      die(
+        "usage: control-switcher <launch|doctor|cli|shim|stop-service|start-service|browser|cleanup> [options]",
+        2,
+      );
+  }
+} catch (err) {
+  die(err instanceof Error ? err.message : String(err));
+}
