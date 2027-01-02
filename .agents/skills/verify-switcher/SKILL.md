@@ -11,7 +11,7 @@ Switcher exposes three user surfaces from one binary.
 
 - The web UI serves `/` (dashboard), `/login` (local access unlock and enrollment), `/compact` (quick-switch panel), and `/phone` (restricted mobile app).
 - The management CLI (`switcher`) inspects and updates accounts, policies, settings, providers, phone sessions, and service lifecycle over loopback HTTP with `--json` output and exit codes `0`, `1`, `2`, and `3`.
-- The transparent shim executes when invoked through a symlink named `codex`, `claude`, `agy`, `grok`, `opencode`, `gemini`, or `copilot`, reads `SWITCHER_STATE_DB` directly even when the service is stopped, applies the committed profile environment, and replaces the process with the target binary.
+- The transparent shim executes when invoked through a symlink named `codex`, `claude`, `agy`, `antigravity`, `grok`, `opencode`, `gemini`, or `copilot` pointing either to `switcher` or to the installed static `switcher-shim` binary (`$HOME/.local/lib/switcher/bin/<name>` after `switcher install --files-only`). It reads the SQLite-stamped `<db>.launch` cache or `SWITCHER_STATE_DB` directly even when the service is stopped, applies the committed profile environment, and replaces the process with the target binary.
 
 All verification runs use synthetic accounts (`@example.invalid`), private `0o700` local profile directories, and local probe scripts. Never pass real provider credentials or contact live vendor endpoints.
 
@@ -80,11 +80,12 @@ $CTL cli --evidence cli/status.json -- status --json
 $CTL cli --evidence cli/limit.json -- limit alpha@example.invalid 30 --json
 ```
 
-Drive the transparent shim through `control-switcher shim <harness> -- <args>`.
+Drive the transparent shim through `control-switcher shim <harness> -- <args>`. Pass `--installed` after running `control-switcher cli -- install --files-only --json` to invoke the installed static `switcher-shim` symlink under the run's isolated `HOME`.
 
 ```bash
 $CTL shim codex --evidence shim/codex-alpha.json -- --version
 $CTL shim claude --env ANTHROPIC_API_KEY=sk-synthetic-strip-check --evidence shim/claude-strip.json -- --print
+$CTL shim --installed codex --evidence shim/codex-installed.json -- --version
 ```
 
 To verify stopped-service shim reads, stop and restart only the service while preserving the database.
