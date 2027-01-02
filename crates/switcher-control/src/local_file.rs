@@ -3,9 +3,22 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+pub(super) fn random_bytes(len: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(len);
+    File::open("/dev/urandom")?
+        .take(len as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() != len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "short urandom read",
+        ));
+    }
+    Ok(bytes)
+}
+
 pub(super) fn random_hex<const N: usize>() -> io::Result<String> {
-    let mut bytes = [0; N];
-    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    let bytes = random_bytes(N)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 

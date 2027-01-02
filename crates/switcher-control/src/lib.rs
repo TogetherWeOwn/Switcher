@@ -69,7 +69,27 @@ fn boolean(value: &Value) -> Result<bool> {
     value.as_bool().ok_or_else(|| "expected a boolean".into())
 }
 
+// Both the embedded API and HTTP use the same validated routes, including
+// phone authorization. HTTP takes the job before releasing the dispatch lock.
+type Job = Box<dyn FnOnce(Access<'_>) -> Result<Value> + Send>;
+
+enum Access<'a> {
+    Inline(&'a mut Service),
+    Shared(&'a std::sync::Mutex<Service>),
+}
+
+impl Access<'_> {
+    fn with<T>(&mut self, f: impl FnOnce(&mut Service) -> Result<T>) -> Result<T> {
+        match self {
+            Self::Inline(s) => f(s),
+            Self::Shared(m) => f(&mut m.lock().unwrap()),
+        }
+    }
+}
+
 pub struct Service {
+    http: bool,
+    job: Option<Job>,
     store: StateStore,
     logins: HashMap<String, enrollment::Login>,
     closed_logins: VecDeque<String>,
@@ -82,10 +102,43 @@ pub struct Service {
     archive: Option<switcher_usage::Archive>,
 }
 
+// SAFETY: StateStore and Archive uniquely own raw handles to bundled,
+// thread-safe SQLite. Statements never escape their synchronous calls.
+// Moving ownership between threads is safe, sharing without a mutex is not.
+unsafe impl Send for Service {}
+
 impl Service {
+    fn submit(
+        &mut self,
+        job: impl FnOnce(Access<'_>) -> Result<Value> + Send + 'static,
+    ) -> Result<Value> {
+        if self.http {
+            debug_assert!(self.job.is_none());
+            self.job = Some(Box::new(job));
+            Ok(Value::Null)
+        } else {
+            job(Access::Inline(self))
+        }
+    }
+
+    fn ensure_running(&self) -> Result<()> {
+        if self.quitting
+            || self
+                .store
+                .get_settings()?
+                .get("handed_back")
+                .is_some_and(|s| s == "true")
+        {
+            return Err(Error::new(409, "Switcher is stopping or handed back"));
+        }
+        Ok(())
+    }
+
     pub fn new(store: StateStore) -> Self {
         Self {
             store,
+            http: false,
+            job: None,
             logins: HashMap::new(),
             closed_logins: VecDeque::new(),
             quitting: false,
@@ -126,15 +179,8 @@ impl Service {
     }
 
     pub fn handle(&mut self, method: &str, target: &str, body: &Value) -> Result<Value> {
-        if method != "GET"
-            && !matches!(target, "/api/handback" | "/api/quit")
-            && self
-                .store
-                .get_settings()?
-                .get("handed_back")
-                .is_some_and(|s| s == "true")
-        {
-            return Err(Error::new(409, "Switcher is handed back"));
+        if method != "GET" && !matches!(target, "/api/handback" | "/api/quit") {
+            self.ensure_running()?;
         }
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         if path.starts_with("/v0/management/") {

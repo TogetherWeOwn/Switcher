@@ -20,15 +20,15 @@ const COMMANDS: &[(&str, &str)] = &[
         "Store an OpenCode Go key (prefer stdin). Other providers are simulated",
     ),
     (
-        "login PROVIDER [--wait]",
-        "Start a synthetic local login and optionally wait",
+        "login PROVIDER [--harness] [--wait]",
+        "Start local enrollment or run the official harness",
     ),
     (
         "login finish|cancel|status STATE",
         "Complete, cancel or poll a local login",
     ),
     (
-        "login import PROVIDER [--profile DIR [--native-id ID]]",
+        "login import PROVIDER [--native|--profile DIR [--native-id ID]]",
         "Bind an existing harness profile or import a simulated account",
     ),
     ("remove ACCOUNT --yes", "Remove a local account"),
@@ -80,6 +80,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("tray", "Open the compact panel"),
     ("refresh [ACCOUNT]", "Refresh account usage"),
     ("reset ACCOUNT --yes", "Spend a banked reset"),
+    ("use-reset ACCOUNT --yes", "Alias for reset"),
     ("load [this|fleet] [--apps]", "Show host and fleet load"),
     (
         "insights [--range N|all] [--full]",
@@ -217,6 +218,7 @@ fn patch(cmd: &str, value: &str) -> Result<Value> {
 }
 
 pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value> {
+    let cmd = if cmd == "use-reset" { "reset" } else { cmd };
     for &arg in args {
         let allowed = matches!(
             (cmd, arg),
@@ -244,7 +246,10 @@ pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value
                 | ("load", "--apps")
                 | ("insights", "--range" | "--full")
                 | ("forecast", "--days" | "--burn" | "--full")
-                | ("login", "--profile" | "--native-id")
+                | (
+                    "login",
+                    "--profile" | "--native-id" | "--native" | "--harness"
+                )
                 | ("accounts", "--provider")
                 | ("add-key", "--key")
                 | ("skill", "--dir")
@@ -283,6 +288,13 @@ pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value
             let input = key(args.get(2).copied())?;
             call("POST", "accounts", json!({"provider":p,"key":input}))
         }
+        ("login", [p, "--harness"]) => {
+            post("login", json!({"provider":provider(p)?,"harness":true}))
+        }
+        ("login", ["import", p, "--native"]) => post(
+            "login/import",
+            json!({"provider":provider(p)?,"native":true}),
+        ),
         ("login", [p]) => call("POST", "login", json!({"provider":provider(p)?})),
         ("login", ["import", p]) => call("POST", "login/import", json!({"provider":provider(p)?})),
         ("login", ["import", p, "--profile", dir, tail @ ..]) => {
@@ -395,7 +407,7 @@ pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value
                 .ok_or_else(|| failure("invalid account"))?;
             post(
                 &format!("{}/use-reset", account(id)),
-                json!({"confirmed":true,"kind":kind,"quota_revision":target["quota_revision"],"account_revision":target["account_revision"]}),
+                json!({"confirmed":true,"kind":kind,"quota_revision":target["quota_revision"],"account_revision":target["account_revision"],"credit_id":target["credit_id"]}),
             )
         }
         ("load", [] | ["this" | "self"]) => get("system"),

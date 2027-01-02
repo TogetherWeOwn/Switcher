@@ -1,5 +1,9 @@
 use super::*;
-use local_file::{random_hex, StagedFile};
+use argon2::{
+    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+    Argon2,
+};
+use local_file::{random_bytes, random_hex, StagedFile};
 use sha2::{Digest, Sha256};
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -7,6 +11,11 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::thread;
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -123,15 +132,191 @@ fn json_response(value: Value) -> Response {
     ("application/json", value.to_string())
 }
 
+const PASSWORD: &str = "auth.password_hash";
+
+fn equal(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .fold(0u8, |diff, (x, y)| diff | std::hint::black_box(x ^ y))
+            == 0
+}
+
+fn hash_password(password: &str) -> Result<String> {
+    let bytes = random_bytes(16)?;
+    let salt =
+        SaltString::encode_b64(&bytes).map_err(|_| Error::new(500, "password salt failed"))?;
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|hash| hash.to_string())
+        .map_err(|_| Error::new(500, "password hashing failed"))
+}
+
+fn verify(stored: &str, value: &Value) -> Result<()> {
+    let Some(candidate) = value.as_str() else {
+        return Err(Error::new(403, "invalid password"));
+    };
+    let parsed = PasswordHash::new(stored).map_err(|_| Error::new(403, "invalid password"))?;
+    Argon2::default()
+        .verify_password(candidate.as_bytes(), &parsed)
+        .map_err(|_| Error::new(403, "invalid password"))
+}
+
+struct Auth {
+    token: [u8; 32],
+    sessions: VecDeque<BrowserSession>,
+    password: String,
+}
+
+impl Auth {
+    fn authorized(&mut self, host: &str, digest: &[u8; 32]) -> bool {
+        self.sessions.retain(|s| s.expires > Instant::now());
+        equal(&self.token, digest)
+            || self
+                .sessions
+                .iter()
+                .any(|s| s.host == host && equal(&s.digest, digest))
+    }
+}
+
+struct Server {
+    service: Arc<Mutex<Service>>,
+    auth: Mutex<Auth>,
+    quit: Arc<AtomicBool>,
+}
+
+impl Server {
+    fn authenticate(
+        &self,
+        method: &str,
+        target: &str,
+        host: &str,
+        digest: &[u8; 32],
+        body: &Value,
+    ) -> Result<Response> {
+        let mut auth = self.auth.lock().unwrap();
+        let local = equal(&auth.token, digest);
+        let login = method == "POST" && target == "/api/auth/login";
+        if !login && !auth.authorized(host, digest) {
+            return Err(unauthorized());
+        }
+        let stored = auth.password.clone();
+        let enabled = !stored.is_empty();
+        match (method, target) {
+            ("POST", "/api/auth/login") => {
+                if !local {
+                    if !enabled {
+                        return Err(unauthorized());
+                    }
+                    drop(auth);
+                    verify(&stored, &body["password"])?;
+                    auth = self.auth.lock().unwrap();
+                    if stored != auth.password {
+                        return Err(unauthorized());
+                    }
+                }
+                let session = random_hex::<32>()?;
+                if auth.sessions.len() >= 32 {
+                    auth.sessions.pop_front();
+                }
+                auth.sessions.push_back(BrowserSession {
+                    host: host.to_owned(),
+                    digest: Sha256::digest(&session).into(),
+                    expires: Instant::now() + Duration::from_secs(8 * 3600),
+                });
+                Ok(json_response(json!({"session":session})))
+            }
+            ("POST", "/api/auth/logout") => {
+                auth.sessions.retain(|s| s.digest != *digest);
+                Ok(json_response(json!({"locked":true})))
+            }
+            ("DELETE", "/api/auth/sessions") => {
+                auth.sessions.clear();
+                Ok(json_response(json!({"revoked":true})))
+            }
+            ("POST", "/api/auth/password" | "/api/auth/disable") => {
+                let disable = target.ends_with("/disable");
+                if disable {
+                    confirmed(body)?;
+                }
+                drop(auth);
+                if enabled {
+                    verify(&stored, &body["current_password"])?;
+                }
+                let hash = if disable {
+                    String::new()
+                } else {
+                    let password = body
+                        .get("new_password")
+                        .or_else(|| body.get("password"))
+                        .and_then(Value::as_str)
+                        .filter(|s| s.chars().count() >= 8 && !s.trim().is_empty())
+                        .ok_or("new_password must contain at least 8 characters")?;
+                    hash_password(password)?
+                };
+                auth = self.auth.lock().unwrap();
+                if stored != auth.password || !auth.authorized(host, digest) {
+                    return Err(unauthorized());
+                }
+                self.service
+                    .lock()
+                    .unwrap()
+                    .store
+                    .set_setting(PASSWORD, &hash)?;
+                auth.password = hash;
+                auth.sessions.retain(|s| s.digest == *digest);
+                Ok(json_response(json!({"password_enabled":!disable})))
+            }
+            ("POST", "/api/auth/rotate-device-token") => {
+                confirmed(body)?;
+                let path = self
+                    .service
+                    .lock()
+                    .unwrap()
+                    .store
+                    .path()
+                    .with_added_extension("token");
+                let fresh = random_hex::<32>()?;
+                StagedFile::write(path.parent().unwrap(), fresh.as_bytes(), 0o600)?
+                    .replace(&path)?;
+                auth.token = Sha256::digest(fresh).into();
+                auth.sessions.clear();
+                Ok(json_response(json!({"rotated":true})))
+            }
+            _ => Err(missing()),
+        }
+    }
+}
+
+fn unauthorized() -> Error {
+    Error::new(401, "management authentication required")
+}
+
+// A per-read timeout alone lets a trickle of bytes monopolize a worker
+// indefinitely. Give the entire request one deadline.
+struct Incoming<'a> {
+    socket: &'a TcpStream,
+    deadline: Instant,
+}
+
+impl Read for Incoming<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(io::ErrorKind::TimedOut)?;
+        self.socket.set_read_timeout(Some(left))?;
+        self.socket.read(buf)
+    }
+}
+
 // One request per connection. Never interpret a second framing or pipeline a mutation.
-fn receive(
-    socket: &TcpStream,
-    service: &mut Service,
-    token_hash: &[u8],
-    sessions: &mut VecDeque<BrowserSession>,
-) -> Result<Response> {
+fn receive(socket: &TcpStream, server: &Server) -> Result<Response> {
     let addr = socket.local_addr()?;
-    let mut reader = BufReader::new(socket);
+    let mut reader = BufReader::new(Incoming {
+        socket,
+        deadline: Instant::now() + TIMEOUT,
+    });
     let mut headers = String::new();
     let mut limited = reader.by_ref().take(MAX_HEADERS);
     loop {
@@ -215,18 +400,27 @@ fn receive(
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or_default();
     let digest: [u8; 32] = Sha256::digest(bearer).into();
-    let local = bearer.len() == TOKEN_LENGTH && digest == token_hash;
-    let now = Instant::now();
-    sessions.retain(|s| s.expires > now);
-    let browser = sessions
-        .iter()
-        .any(|s| s.host == host && s.digest == digest);
-    if method == "GET" && target == "/api/auth/status" {
-        return Ok(json_response(json!({"locked":!browser && !local})));
-    }
     let phone = path.starts_with("/phone/api/");
-    if !local && !browser && !(phone && !bearer.is_empty()) {
-        return Err(Error::new(401, "management authentication required"));
+    let login = method == "POST" && target == "/api/auth/login";
+    let phone_access = method == "POST" && target == "/api/phone/access";
+    {
+        let mut auth = server.auth.lock().unwrap();
+        let authorized = auth.authorized(host, &digest);
+        if method == "GET" && target == "/api/auth/status" {
+            return Ok(json_response(
+                json!({"locked":!authorized,"password_enabled":!auth.password.is_empty()}),
+            ));
+        }
+        if !authorized
+            && !login
+            && !(phone_access && origin.is_some() && json)
+            && !(phone && !bearer.is_empty())
+        {
+            return Err(unauthorized());
+        }
+    }
+    if login && (origin.is_none() || !json) {
+        return Err(Error::new(403, "same-origin JSON login required"));
     }
     let mut bytes = vec![0; length];
     reader
@@ -237,40 +431,36 @@ fn receive(
     } else {
         serde_json::from_slice(&bytes).map_err(|_| "invalid JSON")?
     };
-    match (method, target) {
-        ("POST", "/api/auth/login") => {
-            if !local || origin.is_none() || !json {
-                return Err(Error::new(403, "same-origin token login required"));
-            }
-            let session = random_hex::<32>()?;
-            if sessions.len() >= 32 {
-                sessions.pop_front();
-            }
-            sessions.push_back(BrowserSession {
-                host: host.to_owned(),
-                digest: Sha256::digest(&session).into(),
-                expires: now + Duration::from_secs(8 * 3600),
-            });
-            Ok(json_response(json!({"session":session})))
-        }
-        ("POST", "/api/auth/logout") => {
-            sessions.retain(|s| s.digest != digest);
-            Ok(json_response(json!({"locked":true})))
-        }
-        ("DELETE", "/api/auth/sessions") => {
-            sessions.clear();
-            Ok(json_response(json!({"revoked":true})))
-        }
-        _ if phone => service
-            .phone_request(
-                (!local && !browser).then_some(bearer),
-                method,
-                &target[6..],
-                body,
-            )
-            .map(json_response),
-        _ => service.handle(method, target, &body).map(json_response),
+    if path.starts_with("/api/auth/") {
+        return server.authenticate(method, target, host, &digest, &body);
     }
+    // A client may have stalled while sending its body. Check revocation
+    // again immediately before dispatch, without locking across socket I/O.
+    let mut auth = server.auth.lock().unwrap();
+    let authorized = auth.authorized(host, &digest);
+    if !authorized && !phone && !(phone_access && body["request"] == true) {
+        return Err(unauthorized());
+    }
+    let mut service = server.service.lock().unwrap();
+    drop(auth);
+    if service.quitting {
+        return Err(Error::new(409, "server stopping"));
+    }
+    let result = if phone {
+        service.phone_request((!authorized).then_some(bearer), method, &target[6..], body)
+    } else {
+        service.handle(method, target, &body)
+    };
+    let job = service.job.take();
+    if service.quitting {
+        server.quit.store(true, Ordering::Release);
+    }
+    drop(service);
+    match (result, job) {
+        (Ok(_), Some(job)) => job(Access::Shared(&server.service)),
+        (result, _) => result,
+    }
+    .map(json_response)
 }
 
 pub fn serve(listener: TcpListener, mut service: Service, token: LocalToken) -> io::Result<()> {
@@ -279,60 +469,103 @@ pub fn serve(listener: TcpListener, mut service: Service, token: LocalToken) -> 
         .awake
         .restore_after_update(&mut service.store)
         .map_err(io::Error::other)?;
-    let token_hash = Sha256::digest(&token.0);
-    let mut sessions = VecDeque::new();
+    let password = service
+        .store
+        .get_settings()
+        .map_err(io::Error::other)?
+        .remove(PASSWORD)
+        .unwrap_or_default();
+    service.http = true;
+    let server = Server {
+        service: Arc::new(Mutex::new(service)),
+        auth: Mutex::new(Auth {
+            token: Sha256::digest(token.0).into(),
+            sessions: VecDeque::new(),
+            password,
+        }),
+        quit: Arc::new(AtomicBool::new(false)),
+    };
     listener.set_nonblocking(true)?;
     let mut readiness = libc::pollfd {
         fd: listener.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
-    let mut tick = Instant::now();
-    loop {
-        let (mut socket, _) = accept_connection(|| {
-            if tick.elapsed() >= Duration::from_secs(1) {
+    thread::scope(|scope| {
+        let server = &server;
+        let scheduler = thread::Builder::new()
+            .name("switcher-scheduler".into())
+            .spawn_scoped(scope, move || loop {
+                thread::park_timeout(Duration::from_secs(1));
+                if server.quit.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut service = server.service.lock().unwrap();
                 service.awake.tick();
-                tick = Instant::now();
+                service.poll_logins();
+            })?;
+        let mut workers: Vec<thread::ScopedJoinHandle<'_, ()>> = Vec::new();
+        let result = loop {
+            workers.retain(|w| !w.is_finished());
+            if server.quit.load(Ordering::Acquire) {
+                break Ok(());
             }
-            // Sleep until a connection or the next power check. Only this thread accepts.
-            // SAFETY: readiness holds one initialized pollfd and the listener remains open.
-            match unsafe { libc::poll(&mut readiness, 1, 1000) } {
-                -1 => Err(io::Error::last_os_error()),
-                0 => Err(io::ErrorKind::Interrupted.into()),
-                _ => listener.accept(),
+            if workers.len() >= 32 {
+                thread::sleep(Duration::from_millis(10));
+                continue;
             }
-        })?;
-        if socket
-            .set_read_timeout(Some(Duration::from_millis(250)))
-            .is_err()
-            || !matches!(socket.peek(&mut [0]), Ok(1))
-        {
-            continue;
-        }
-        if socket_options(&socket).is_err() {
-            continue;
-        }
-        let (code, (mime, body)) = match receive(&socket, &mut service, &token_hash, &mut sessions)
-        {
-            Ok(value) => (200, value),
-            Err(e) => (e.status, json_response(json!({"error":e.message}))),
+            let next = accept_connection(|| {
+                if server.quit.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                // SAFETY: readiness holds one initialized pollfd and the listener remains open.
+                match unsafe { libc::poll(&mut readiness, 1, 50) } {
+                    -1 => Err(io::Error::last_os_error()),
+                    0 => Err(io::ErrorKind::Interrupted.into()),
+                    _ => listener.accept().map(|(socket, _)| Some(socket)),
+                }
+            });
+            match next {
+                Ok(Some(socket)) => match thread::Builder::new()
+                    .spawn_scoped(scope, move || respond(socket, server))
+                {
+                    Ok(worker) => workers.push(worker),
+                    Err(e) => break Err(e),
+                },
+                Ok(None) => break Ok(()),
+                Err(e) => break Err(e),
+            }
         };
-        let reason = match code {
-            200 => "OK",
-            400 => "Bad Request",
-            401 => "Unauthorized",
-            403 => "Forbidden",
-            404 => "Not Found",
-            409 => "Conflict",
-            413 => "Content Too Large",
-            _ => "Internal Server Error",
-        };
-        let challenge = if code == 401 {
-            "WWW-Authenticate: Bearer\r\n"
-        } else {
-            ""
-        };
-        let _ = write!(
+        server.quit.store(true, Ordering::Release);
+        scheduler.thread().unpark();
+        result
+    })
+}
+
+fn respond(mut socket: TcpStream, server: &Server) {
+    if socket_options(&socket).is_err() {
+        return;
+    }
+    let (code, (mime, body)) = match receive(&socket, server) {
+        Ok(value) => (200, value),
+        Err(e) => (e.status, json_response(json!({"error":e.message}))),
+    };
+    let reason = match code {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        413 => "Content Too Large",
+        _ => "Internal Server Error",
+    };
+    let challenge = if code == 401 {
+        "WWW-Authenticate: Bearer\r\n"
+    } else {
+        ""
+    };
+    let _ = write!(
             socket,
             "HTTP/1.1 {code} {reason}\r\nContent-Type: {mime}\r\n{challenge}\
              Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'\r\n\
@@ -340,19 +573,24 @@ pub fn serve(listener: TcpListener, mut service: Service, token: LocalToken) -> 
              Cache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
-        let _ = socket.flush();
-        let _ = socket.shutdown(std::net::Shutdown::Write);
-        if socket.set_nonblocking(true).is_ok() {
-            let mut drain = [0u8; 1024];
-            for _ in 0..8 {
-                match socket.read(&mut drain) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => continue,
-                }
+    let _ = socket.flush();
+    let _ = socket.shutdown(std::net::Shutdown::Write);
+    if matches!(code, 401 | 403 | 413) {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let mut remaining = MAX_BODY;
+        let mut buf = [0; 4096];
+        while remaining > 0 {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if socket.set_read_timeout(Some(left)).is_err() {
+                break;
             }
-        }
-        if service.quitting {
-            return Ok(());
+            let n = remaining.min(buf.len());
+            match socket.read(&mut buf[..n]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => remaining -= n,
+            }
         }
     }
 }
@@ -458,6 +696,18 @@ pub fn request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn argon2_password_round_trip_uses_unique_salts() {
+        let secret = random_hex::<16>().unwrap();
+        let other = random_hex::<16>().unwrap();
+        let first = hash_password(&secret).unwrap();
+        let second = hash_password(&secret).unwrap();
+        assert_ne!(first, second);
+        assert!(first.starts_with("$argon2id$"));
+        assert!(verify(&first, &json!(secret)).is_ok());
+        assert!(verify(&first, &json!(other)).is_err());
+    }
 
     #[test]
     fn accept_retries_transient_errors_and_propagates_fatal_errors() {

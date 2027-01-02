@@ -21,6 +21,9 @@ fn read(path: &Path) -> Value {
 
 #[test]
 fn isolated_terminal_print_sdk_and_resume_keep_caller_data() {
+    if support::isolated_test() {
+        return;
+    }
     let mock = Fixture::new();
     let shared = mock.0.join(".claude");
     for dir in ["projects", "plugins"] {
@@ -141,7 +144,7 @@ fn status_line_preserves_command_input_output_exit_and_settings() {
     assert_eq!(command.matches("switcher-claude-statusline").count(), 1);
     let payload = br#"{"private":"discard","rate_limits":{"five_hour":{"used_percentage":0,"resets_at":42},"seven_day":{"used_percentage":100},"seven_day_sonnet":{"used_percentage":100}}}
 "#;
-    let mut child = Command::new("/bin/sh")
+    let mut child = support::clean(&mut Command::new("/bin/sh"))
         .args(["-c", command])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -178,6 +181,9 @@ fn native_files(dir: &Path, id: &str, generation: u32) {
 
 #[test]
 fn native_import_relogin_cancel_and_switch_preserve_live_fields() {
+    if support::isolated_test() {
+        return;
+    }
     let mock = Fixture::new();
     let dir = &mock.0;
     let store = NativeStore::open(&Profile::SameStore(dir.clone())).unwrap();
@@ -242,6 +248,9 @@ fn native_import_relogin_cancel_and_switch_preserve_live_fields() {
 
 #[test]
 fn busy_invalid_and_linked_stores_fail_without_credential_writes() {
+    if support::isolated_test() {
+        return;
+    }
     let mock = Fixture::new();
     let dir = &mock.0;
     let store = NativeStore::open(&Profile::SameStore(dir.clone())).unwrap();
@@ -344,7 +353,7 @@ fn default_store_and_overrides_are_checked_in_a_private_home() {
         CONFIG_DIR,
     ] {
         let mut command = Command::new(std::env::current_exe().unwrap());
-        command
+        support::clean(&mut command)
             .env_clear()
             .env("HOME", &fixture.0)
             .env(CHILD, &fixture.0)
@@ -362,6 +371,9 @@ fn default_store_and_overrides_are_checked_in_a_private_home() {
 
 #[test]
 fn sync_rejects_another_native_store_before_writing() {
+    if support::isolated_test() {
+        return;
+    }
     let source = Fixture::new();
     let dest = Fixture::new();
     native_files(&source.0, "A", 1);

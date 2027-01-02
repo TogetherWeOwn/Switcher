@@ -11,6 +11,32 @@ use std::{
 use switcher_contract::process::ProcessCase;
 
 pub const SHIM: &str = env!("CARGO_BIN_EXE_switcher-claude");
+pub fn clean(command: &mut Command) -> &mut Command {
+    command
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("ANTHROPIC_AUTH_TOKEN")
+        .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR")
+        .env_remove("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+}
+
+// Adapter APIs that check the current process environment must run in a
+// clean child too. Mutating the test runner environment would race other tests.
+pub fn isolated_test() -> bool {
+    if env::var_os("SWITCHER_CLAUDE_CLEAN_TEST").is_some() {
+        return false;
+    }
+    let thread = std::thread::current();
+    let status = clean(&mut Command::new(env::current_exe().unwrap()))
+        .env("SWITCHER_CLAUDE_CLEAN_TEST", "1")
+        .args(["--exact", thread.name().unwrap()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    true
+}
+
 pub struct Fixture(pub PathBuf);
 
 fn shared_mock_binary() -> &'static Path {
@@ -44,7 +70,8 @@ impl Fixture {
 
     pub fn shim(&self) -> Command {
         let mut cmd = Command::new(SHIM);
-        cmd.env_clear()
+        clean(&mut cmd)
+            .env_clear()
             .env("HOME", &self.0)
             .env("SWITCHER_SHIM_TARGET", self.binary());
         cmd
@@ -78,7 +105,7 @@ fn process_fidelity() {
         ProcessCase::Cancel,
     ] {
         let mut direct = Command::new(mock.binary());
-        direct
+        clean(&mut direct)
             .env_clear()
             .env("HOME", &mock.0)
             .env("PROBE", &fixture);

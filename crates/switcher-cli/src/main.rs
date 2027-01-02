@@ -67,9 +67,10 @@ fn shim(
     let args: Vec<_> = args.collect();
     let mut overrides = CallerOverrides {
         env: database()
-            .and_then(|db| {
-                switcher_control::launch_env(&db, HarnessName::from_argv0(&argv0)?, &args)
-            })
+            .zip(HarnessName::from_argv0(&argv0))
+            .map(|(db, name)| switcher_control::launch_env(&db, name, &args))
+            .transpose()?
+            .flatten()
             .unwrap_or_default(),
         arg0: Some(argv0),
         ..Default::default()
@@ -158,7 +159,7 @@ fn run(args: &[String], json: bool) -> Result<()> {
         }
         ("version", []) => json!({"version":env!("CARGO_PKG_VERSION")}),
         ("licenses", []) => json!({
-            "ed25519-dalek":"BSD-3-Clause","curve25519-dalek":"BSD-3-Clause","SQLite": "Public domain", "libsqlite3-sys": "MIT", "sha2": "MIT OR Apache-2.0",
+            "argon2": "MIT OR Apache-2.0", "ed25519-dalek":"BSD-3-Clause","curve25519-dalek":"BSD-3-Clause","SQLite": "Public domain", "libsqlite3-sys": "MIT", "sha2": "MIT OR Apache-2.0",
             "serde_json": "MIT OR Apache-2.0", "libc": "MIT OR Apache-2.0"
         }),
         _ => {
@@ -191,17 +192,28 @@ fn run(args: &[String], json: bool) -> Result<()> {
                 utilities::start(addr)?
             } else if matches!(cmd, "tray" | "open") && params.is_empty() {
                 utilities::open(addr, cmd == "tray", json)?
-            } else if let ("login", [provider, "--wait"] | ["--wait", provider]) = (cmd, params) {
-                let pending = commands::invoke(addr, cmd, &[*provider])?;
+            } else if cmd == "login" && params.contains(&"--wait") {
+                let args: Vec<_> = params.iter().copied().filter(|p| *p != "--wait").collect();
+                if args.len() + 1 != params.len()
+                    || !matches!(args.as_slice(), [_] | [_, "--harness"])
+                {
+                    return Err(usage("expected login PROVIDER [--harness] --wait"));
+                }
+                let pending = commands::invoke(addr, cmd, &args)?;
                 let state = pending["state"]
                     .as_str()
                     .ok_or_else(|| failure("missing login state"))?;
                 output::print(cmd, &pending, json);
+                let mut last_output = pending["output"].clone();
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(250));
                     let event = commands::invoke(addr, cmd, &["status", state])?;
                     if event["status"] != "pending" {
                         break event;
+                    }
+                    if event["output"] != last_output {
+                        output::print(cmd, &event, json);
+                        last_output = event["output"].clone();
                     }
                 }
             } else {

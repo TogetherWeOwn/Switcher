@@ -3,6 +3,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::os::unix::fs::symlink;
+use std::os::unix::process::CommandExt;
 
 use std::process::{Command, Stdio};
 mod common;
@@ -13,6 +14,7 @@ use switcher_state::SnapshotReader;
 #[test]
 fn cli_to_sqlite_to_stopped_service_shim() {
     let mut service = Instance::new("e2e");
+    service.compare_shim();
     let cli = |args: &[&str]| service.ok(args);
     let add = ["add-key", "codex", "--key", "fixture-one"];
     let first = cli(&add);
@@ -116,7 +118,19 @@ fn cli_to_sqlite_to_stopped_service_shim() {
             .as_str(),
         b
     );
-    service.compare_shim();
+    // An unverified local:key placeholder selection must fail loudly instead of silently falling back.
+    let shim = service.dir.join("codex-unverified");
+    symlink(BIN, &shim).unwrap();
+    let failed = Command::new(&shim)
+        .arg0("codex")
+        .env_clear()
+        .env("SWITCHER_STATE_DB", service.dir.join("state.db"))
+        .env("SWITCHER_SHIM_TARGET", "/bin/sh")
+        .args(["-c", "exit 0"])
+        .output()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(126), "{failed:?}");
+    assert!(!failed.stderr.is_empty());
     service.start();
     let state = service.ok(&["status"]);
     assert_eq!(state["accounts"][0]["id"], b);
@@ -259,7 +273,6 @@ fn waiting_login_streams_each_transition_once() {
 
 #[test]
 fn harness_basenames_bypass_management_even_without_a_database() {
-    use std::os::unix::process::CommandExt;
     for name in [
         "codex",
         "claude",
@@ -294,7 +307,7 @@ fn harness_basenames_bypass_management_even_without_a_database() {
 }
 
 #[test]
-fn corrupt_database_does_not_block_an_unmanaged_launch() {
+fn corrupt_database_fails_loudly_instead_of_silent_fallback() {
     let fixture = Instance::empty("corrupt-shim");
     let db = fixture.dir.join("state.db");
     fs::write(&db, "not a SQLite database").unwrap();
@@ -310,9 +323,9 @@ fn corrupt_database_does_not_block_an_unmanaged_launch() {
         .arg("--switcher-test")
         .output()
         .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout, b"--switcher-test\n");
-    assert!(output.stderr.is_empty());
+    assert_eq!(output.status.code(), Some(126), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert!(!output.stderr.is_empty());
     assert_eq!(fs::read_to_string(db).unwrap(), "not a SQLite database");
 }
 
