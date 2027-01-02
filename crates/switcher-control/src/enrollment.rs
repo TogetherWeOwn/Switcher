@@ -97,24 +97,55 @@ fn prompts(bytes: &[u8]) -> String {
         .join("\n")
 }
 
+enum LoginState {
+    PendingSimulated,
+    PendingHarness {
+        managed_id: AccountId,
+        process: harness::Process,
+    },
+    Completed {
+        account_id: AccountId,
+    },
+    Cancelled,
+    Failed,
+}
+
+impl LoginState {
+    const fn status_str(&self) -> &'static str {
+        match self {
+            Self::PendingSimulated | Self::PendingHarness { .. } => "pending",
+            Self::Completed { .. } => "completed",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+        }
+    }
+
+    const fn is_running_harness(&self) -> bool {
+        matches!(self, Self::PendingHarness { .. })
+    }
+}
+
 pub(super) struct Login {
     provider: Provider,
     email: Option<String>,
     existing: Option<(AccountId, Revision)>,
     idempotency_key: Option<String>,
-    status: &'static str,
-    completed_id: Option<AccountId>,
-    managed: Option<AccountId>,
+    is_harness: bool,
     native: Option<String>,
-    process: Option<harness::Process>,
+    state: LoginState,
     output: String,
 }
 
 impl Login {
     fn view(&self, state: &str) -> Value {
+        let account_id = match &self.state {
+            LoginState::Completed { account_id } => Some(account_id.as_str()),
+            _ => None,
+        };
         json!({
-            "state": state, "provider": self.provider.as_str(), "status": self.status,
-            "account_id": self.completed_id.as_ref().map(AccountId::as_str), "output": self.output,
+            "state": state, "provider": self.provider.as_str(), "status": self.state.status_str(),
+            "harness": self.is_harness,
+            "account_id": account_id, "output": self.output,
         })
     }
 }
@@ -187,7 +218,7 @@ impl Service {
         let pending: Vec<_> = self
             .logins
             .iter()
-            .filter(|(_, l)| l.process.is_some())
+            .filter(|(_, l)| l.state.is_running_harness())
             .map(|(k, _)| k.clone())
             .collect();
         for state in pending {
@@ -196,20 +227,25 @@ impl Service {
     }
 
     fn poll_login(&mut self, state: &str) {
-        let Some(login) = self.logins.get_mut(state) else {
-            return;
+        let exit = {
+            let Some(login) = self.logins.get_mut(state) else {
+                return;
+            };
+            let LoginState::PendingHarness { process, .. } = &mut login.state else {
+                return;
+            };
+            let exit = process.poll();
+            login.output = prompts(&process.output);
+            exit
         };
-        let Some(child) = login.process.as_mut() else {
-            return;
-        };
-        let exit = child.poll();
-        login.output = prompts(&child.output);
         if matches!(exit, Ok(None)) {
             return;
         }
-        login.process.take();
-        if !matches!(exit, Ok(Some(true))) || self.finish(state).is_err() {
-            self.logins.get_mut(state).unwrap().status = "failed";
+        let succeeded = matches!(exit, Ok(Some(true)));
+        if !succeeded || self.finish(state).is_err() {
+            if let Some(login) = self.logins.get_mut(state) {
+                login.state = LoginState::Failed;
+            }
         }
         self.remember_closed(state);
     }
@@ -220,7 +256,12 @@ impl Service {
             .get(state)
             .ok_or(Error::new(404, "unknown login"))?;
         let p = login.provider;
-        let binding = match &login.managed {
+        let managed_id = match &login.state {
+            LoginState::PendingHarness { managed_id, .. } => Some(managed_id.clone()),
+            LoginState::PendingSimulated => None,
+            _ => return Err(Error::new(409, "login already closed")),
+        };
+        let binding = match &managed_id {
             Some(id) => {
                 if let Some(existing) = login
                     .existing
@@ -259,7 +300,7 @@ impl Service {
             }
             self.store.upsert_account(p, a, Some(&binding))?;
             id.clone()
-        } else if let Some(id) = login.managed.clone() {
+        } else if let Some(id) = managed_id {
             let (email, native) = (login.email.clone(), login.native.clone());
             self.save_account(p, id, email.as_deref(), &binding, native.as_deref())?
         } else {
@@ -267,8 +308,7 @@ impl Service {
             self.enroll(p, email.as_deref(), &binding, None)?
         };
         let entry = self.logins.get_mut(state).unwrap();
-        entry.status = "completed";
-        entry.completed_id = Some(id);
+        entry.state = LoginState::Completed { account_id: id };
         Ok(())
     }
 
@@ -298,7 +338,7 @@ impl Service {
                 .iter()
                 .find(|(_, l)| l.idempotency_key.as_deref() == Some(key))
             {
-                if managed != login.managed.is_some()
+                if managed != login.is_harness
                     || native != login.native.as_deref()
                     || provider != login.provider
                     || email != login.email.as_deref()
@@ -328,11 +368,17 @@ impl Service {
             None
         };
         let state = random_hex::<16>()?;
-        let (managed, process) = if managed {
-            if self.logins.values().filter(|l| l.process.is_some()).count() >= 32 {
+        let login_state = if managed {
+            if self
+                .logins
+                .values()
+                .filter(|l| l.state.is_running_harness())
+                .count()
+                >= 32
+            {
                 return Err(Error::new(409, "too many pending harness logins"));
             }
-            let (id, child) = match &existing {
+            let (managed_id, process) = match &existing {
                 Some((id, _)) => match self.profile_home(provider, id) {
                     Ok(home) => (id.clone(), spawn_login_in(&home, provider)?),
                     Err(_) => (id.clone(), spawn_login(self.store.path(), provider, id)?),
@@ -343,28 +389,34 @@ impl Service {
                     (id, child)
                 }
             };
-            (Some(id), Some(child))
+            LoginState::PendingHarness {
+                managed_id,
+                process,
+            }
         } else {
-            (None, None)
+            LoginState::PendingSimulated
         };
         let login = Login {
-            managed,
-            process,
+            is_harness: managed,
             native: native.map(str::to_owned),
             output: String::new(),
             provider,
             existing,
             email: email.map(str::to_owned),
             idempotency_key: key.map(str::to_owned),
-            status: "pending",
-            completed_id: None,
+            state: login_state,
         };
         let result = login.view(&state);
         self.logins.insert(state, login);
         Ok(result)
     }
 
-    pub(super) fn login(&mut self, method: &str, path: &[&str], body: &Value) -> Result<Value> {
+    pub(super) fn login(
+        &mut self,
+        method: &str,
+        path: &[&str],
+        body: &Value,
+    ) -> Result<DispatchOutcome> {
         let (state, action) = match (method, path) {
             ("POST", ["import"]) => {
                 let p: Provider = string(&body["provider"])?.parse()?;
@@ -385,9 +437,11 @@ impl Service {
                     (format!("local:import:{}", email.unwrap_or("default")), None)
                 };
                 let id = self.enroll(p, email, &binding, native)?;
-                return self.account_view(p, &id);
+                return self.account_view(p, &id).map(DispatchOutcome::Immediate);
             }
-            ("POST", []) if body.get("state").is_none() => return self.start_login(body),
+            ("POST", []) if body.get("state").is_none() => {
+                return self.start_login(body).map(DispatchOutcome::Immediate)
+            }
             ("POST", []) => (string(&body["state"])?, string(&body["action"])?),
             ("GET", [state]) => (*state, "poll"),
             ("POST", [state, action]) => (*state, *action),
@@ -401,30 +455,31 @@ impl Service {
             .logins
             .get_mut(state)
             .ok_or(Error::new(404, "unknown login"))?;
-        match (action, login.status) {
-            ("poll", _) | ("finish", "completed") | ("cancel", "cancelled") => (),
-            ("cancel", "pending") => {
-                let process = login.process.take();
-                login.status = "cancelled";
+        match (action, &login.state) {
+            ("poll", _)
+            | ("finish", LoginState::Completed { .. })
+            | ("cancel", LoginState::Cancelled) => (),
+            ("cancel", LoginState::PendingSimulated | LoginState::PendingHarness { .. }) => {
+                let prev = std::mem::replace(&mut login.state, LoginState::Cancelled);
                 let view = login.view(state);
                 self.remember_closed(state);
-                if let Some(child) = process {
+                if let LoginState::PendingHarness { process, .. } = prev {
                     return self.submit(move |_| {
-                        child.cancel();
+                        process.cancel();
                         Ok(view)
                     });
                 }
             }
-            ("finish", "pending") => {
-                if login.managed.is_some() {
-                    return Err(Error::new(409, "wait for the official harness to finish"));
-                }
+            ("finish", LoginState::PendingHarness { .. }) => {
+                return Err(Error::new(409, "wait for the official harness to finish"));
+            }
+            ("finish", LoginState::PendingSimulated) => {
                 self.finish(state)?;
                 self.remember_closed(state);
             }
             ("cancel" | "finish", _) => return Err(Error::new(409, "login already closed")),
             _ => return Err("unknown login action".into()),
         }
-        Ok(self.logins[state].view(state))
+        Ok(DispatchOutcome::Immediate(self.logins[state].view(state)))
     }
 }

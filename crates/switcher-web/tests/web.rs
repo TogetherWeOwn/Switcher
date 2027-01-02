@@ -130,18 +130,13 @@ fn embedded_pages_assets_and_controls() {
     let server = Server::new();
     assert!(server.get("/favicon.ico", 200).starts_with("<svg"));
     let mut pages = HashMap::new();
-    for path in [
-        "/",
-        "/login",
-        "/compact",
-        "/phone",
-        "/assets/phone.js",
-        "/assets/app.css",
-        "/assets/themes.css",
-        "/assets/app.js",
-        "/assets/compact.js",
-    ] {
-        let body = server.get(path, 200);
+    for spec in switcher_web::ASSETS {
+        if spec.route == "/favicon.ico" {
+            continue;
+        }
+        let (mime, _) = switcher_web::get(spec.route).unwrap();
+        assert_eq!(mime, spec.mime);
+        let body = server.get(spec.route, 200);
         assert!(!body.is_empty());
         for external in [
             "http:",
@@ -151,11 +146,16 @@ fn embedded_pages_assets_and_controls() {
             "@import",
             "url(//",
         ] {
-            assert!(!body.contains(external), "{path} contains {external}");
+            assert!(
+                !body.contains(external),
+                "{} contains {external}",
+                spec.route
+            );
         }
-        pages.insert(path, body);
+        pages.insert(spec.route, body);
     }
-    for path in ["/", "/compact", "/login", "/phone"] {
+    for spec in switcher_web::ASSETS.iter().filter(|s| s.is_html_page) {
+        let path = spec.route;
         let html = pages[path].to_ascii_lowercase();
         assert!(!html.contains("<style"));
         for element in html.split('<').skip(1) {

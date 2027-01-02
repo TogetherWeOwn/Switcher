@@ -266,7 +266,11 @@ function accountCard(account) {
   const actions = el("div", null, "actions");
   const path = accountPath(account);
   actions.append(
-    button("Reauthenticate", () => startLogin({provider: account.provider, account_id: account.id})),
+    button("Reauthenticate", () => startLogin({
+      provider: account.provider,
+      account_id: account.id,
+      ...(account.profile_ready ? {harness: true} : {})
+    })),
     button("Use banked reset", () => confirmAction("Use a banked reset?",
       reset.message, "Use reset", () =>
         mutate(async () => {
@@ -396,13 +400,28 @@ function editPolicy(account) {
 
 let login;
 
+function renderPendingOutput(output) {
+  const box = $("#login-output");
+  if (!box) return;
+  const text = typeof output === "string" ? output.trim() : "";
+  box.textContent = text;
+  box.hidden = !text;
+}
+
 function showPending(value) {
   login = value;
   $("#enrollment").hidden = !!login;
   $("#pending").hidden = !login;
   if (login) {
-    $("#login-provider").textContent = providers[login.provider] + " · Finish or cancel this simulated sign-in.";
-    $("#finish").focus();
+    const harness = !!login.harness;
+    $("#login-provider").textContent = providers[login.provider] + (harness
+      ? " · Complete sign-in in the official harness or cancel below."
+      : " · Finish or cancel this simulated sign-in.");
+    renderPendingOutput(login.output);
+    $("#finish").hidden = harness;
+    (harness ? $("#cancel-login") : $("#finish"))?.focus();
+  } else {
+    renderPendingOutput("");
   }
 }
 
@@ -951,7 +970,11 @@ async function readView(signal) {
   if (login) {
     const result = await get("login/" + encodeURIComponent(login.state));
     return () => {
-      if (result?.status === "pending") return;
+      if (result?.status === "pending") {
+        login = result;
+        renderPendingOutput(result.output);
+        return;
+      }
       closeLogin();
       banner(result ? "Login " + result.status : "Login expired. Start again.", !result);
     };

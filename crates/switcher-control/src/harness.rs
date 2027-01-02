@@ -160,6 +160,84 @@ fn open_codex(db: &Path, a: &AccountRecord, binding: &str) -> Result<AppServer> 
     )?)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ResetReceipt {
+    Pending,
+    Redeemed,
+    AlreadyRedeemed,
+    Rejected,
+}
+
+impl ResetReceipt {
+    fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "pending" => Ok(Self::Pending),
+            "redeemed" => Ok(Self::Redeemed),
+            "already_redeemed" => Ok(Self::AlreadyRedeemed),
+            "rejected" => Ok(Self::Rejected),
+            _ => Err(Error::new(409, "invalid reset receipt")),
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Redeemed => "redeemed",
+            Self::AlreadyRedeemed => "already_redeemed",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+struct ResetConfirmation {
+    credit_id: Option<String>,
+    account_revision: Revision,
+    quota_revision: Revision,
+    idempotency_key: Option<String>,
+}
+
+impl ResetConfirmation {
+    fn parse(body: &Value) -> Result<Self> {
+        confirmed(body)?;
+        let credit_id = match body.get("credit_id") {
+            None => return Err("credit_id required for reset confirmation".into()),
+            Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.is_empty() && s.len() <= 256 => Some(s.clone()),
+            Some(_) => return Err("unconfirmed or invalid reset".into()),
+        };
+        let quota_revision = Revision(
+            body.get("quota_revision")
+                .and_then(Value::as_u64)
+                .ok_or("quota_revision required for reset confirmation")?,
+        );
+        let account_revision = Revision(
+            body.get("account_revision")
+                .and_then(Value::as_u64)
+                .ok_or("account_revision required for reset confirmation")?,
+        );
+        if body
+            .get("kind")
+            .is_some_and(|v| v != "codexRateLimits" && v != "weekly")
+        {
+            return Err(Error::new(409, "credit or kind changed"));
+        }
+        let idempotency_key = body
+            .get("idempotency_key")
+            .map(string)
+            .transpose()?
+            .map(String::from);
+        if idempotency_key.as_deref().is_some_and(|k| k.len() > 256) {
+            return Err("unconfirmed or invalid reset".into());
+        }
+        Ok(Self {
+            credit_id,
+            account_revision,
+            quota_revision,
+            idempotency_key,
+        })
+    }
+}
+
 fn read_reset_journal(store: &StateStore) -> Result<Vec<Value>> {
     let settings = store.get_settings()?;
     serde_json::from_str(settings.get(RESET_JOURNAL).map_or("[]", String::as_str))
@@ -172,20 +250,22 @@ fn reserve_reset(
     a: &AccountRecord,
     credit_id: &str,
     key: &str,
-) -> Result<(String, bool)> {
+) -> Result<(ResetReceipt, bool)> {
     let mut entries = read_reset_journal(store)?;
     for entry in &entries {
         let b = &entry["binding"];
-        let receipt = entry["receipt"].as_str().ok_or("invalid reset receipt")?;
+        let receipt =
+            ResetReceipt::parse(entry["receipt"].as_str().ok_or("invalid reset receipt")?)?;
         if b == binding {
-            return Ok((receipt.into(), false));
+            return Ok((receipt, false));
         }
         if b["attempt"] == key || b["key"] == key {
             return Err("reset attempt or key conflict".into());
         }
         if b["provider"] == "codex"
             && b["account"] == a.id.as_str()
-            && (receipt == "pending" || (receipt != "rejected" && b["credit"] == credit_id))
+            && (receipt == ResetReceipt::Pending
+                || (receipt != ResetReceipt::Rejected && b["credit"] == credit_id))
         {
             return Err("pending reset or spent credit".into());
         }
@@ -202,27 +282,30 @@ fn reserve_reset(
     {
         return Err("stale or ineligible reset".into());
     }
-    entries.push(json!({"binding": binding, "receipt": "pending", "at": now().0}));
+    entries.push(
+        json!({"binding": binding, "receipt": ResetReceipt::Pending.as_str(), "at": now().0}),
+    );
     store.set_setting(RESET_JOURNAL, Value::Array(entries))?;
-    Ok(("pending".into(), true))
+    Ok((ResetReceipt::Pending, true))
 }
 
-fn acknowledge_reset(store: &mut StateStore, binding: &Value, receipt: &str) -> Result<String> {
+fn acknowledge_reset(
+    store: &mut StateStore,
+    binding: &Value,
+    receipt: ResetReceipt,
+) -> Result<ResetReceipt> {
     let mut entries = read_reset_journal(store)?;
     let entry = entries
         .iter_mut()
         .find(|e| &e["binding"] == binding)
         .ok_or("unmatched reset receipt")?;
-    let existing = entry["receipt"]
-        .as_str()
-        .ok_or("invalid reset receipt")?
-        .to_owned();
-    if existing != "pending" || receipt == "pending" {
+    let existing = ResetReceipt::parse(entry["receipt"].as_str().ok_or("invalid reset receipt")?)?;
+    if existing != ResetReceipt::Pending || receipt == ResetReceipt::Pending {
         return Ok(existing);
     }
-    entry["receipt"] = json!(receipt);
+    entry["receipt"] = json!(receipt.as_str());
     store.set_setting(RESET_JOURNAL, Value::Array(entries))?;
-    Ok(receipt.into())
+    Ok(receipt)
 }
 
 // Nonblocking pipe avoids blocking on a descendant that inherited stdout.
@@ -337,6 +420,18 @@ fn report(mut cmd: Command, args: &[&str], deadline: Instant) -> Result<Vec<u8>>
         }
     }
     Err(Error::new(409, "official harness report timed out"))
+}
+
+pub(super) fn run_bounded_status(cmd: Command, timeout: Duration) -> Result<bool> {
+    let deadline = Instant::now() + timeout;
+    let mut process = Process::spawn(cmd, false)?;
+    while Instant::now() < deadline {
+        match process.poll()? {
+            Some(ok) => return Ok(ok),
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    Err(Error::new(409, "subprocess timed out"))
 }
 
 struct Probe {
@@ -535,7 +630,7 @@ impl Service {
         })
     }
 
-    pub(super) fn test_codex(&mut self) -> Result<Value> {
+    pub(super) fn test_codex(&mut self) -> Result<DispatchOutcome> {
         let state = self.store.load_provider_state(Provider::Codex)?;
         let a = state
             .active
@@ -550,7 +645,7 @@ impl Service {
         })
     }
 
-    pub(super) fn refresh_all(&mut self) -> Result<Value> {
+    pub(super) fn refresh_all(&mut self) -> Result<DispatchOutcome> {
         let mut accounts = vec![];
         for p in Provider::ALL {
             for a in self
@@ -593,7 +688,7 @@ impl Service {
         &mut self,
         state: &ProviderPolicyState,
         a: &AccountRecord,
-    ) -> Result<Value> {
+    ) -> Result<DispatchOutcome> {
         let probe = self.probe(state, a)?;
         self.submit(move |mut access| probe.refresh(&mut access))
     }
@@ -667,27 +762,19 @@ impl Service {
         state: &ProviderPolicyState,
         a: &AccountRecord,
         body: &Value,
-    ) -> Result<Value> {
+    ) -> Result<DispatchOutcome> {
         let p = state.provider;
-        confirmed(body)?;
         if p != Provider::Codex {
+            confirmed(body)?;
             return Err(Error::new(
                 409,
                 "no official reset adapter configured for this provider",
             ));
         }
-        let requested = body
-            .get("credit_id")
-            .ok_or("credit_id required for reset confirmation")?;
-        let quota_rev = body
-            .get("quota_revision")
-            .and_then(Value::as_u64)
-            .ok_or("quota_revision required for reset confirmation")?;
-        let account_rev = body
-            .get("account_revision")
-            .and_then(Value::as_u64)
-            .ok_or("account_revision required for reset confirmation")?;
-        if quota_rev != a.quota_revision.0 || account_rev != a.account_revision.0 {
+        let confirm = ResetConfirmation::parse(body)?;
+        if confirm.quota_revision != a.quota_revision
+            || confirm.account_revision != a.account_revision
+        {
             return Err(Error::new(409, "stale reset confirmation"));
         }
         if a.inactive || a.health.needs_relogin {
@@ -700,19 +787,13 @@ impl Service {
             .remove(&format!("credit.{}", a.id.as_str()))
             .filter(|s| !s.is_empty())
             .ok_or_else(|| Error::new(409, "refresh with the official harness to observe an available Codex reset credit first"))?;
-        if requested != &credit
-            || body
-                .get("kind")
-                .is_some_and(|v| v != "codexRateLimits" && v != "weekly")
-        {
+        if confirm.credit_id.as_deref() != Some(credit.as_str()) {
             return Err(Error::new(409, "credit or kind changed"));
         }
-        let key = body
-            .get("idempotency_key")
-            .map(string)
-            .transpose()?
-            .map_or_else(|| format!("codex:{}:{credit}", a.id.as_str()), String::from);
-        if key.len() > 256 || credit.len() > 256 {
+        let key = confirm
+            .idempotency_key
+            .unwrap_or_else(|| format!("codex:{}:{credit}", a.id.as_str()));
+        if key.len() > 256 {
             return Err("unconfirmed or invalid reset".into());
         }
         let binding = json!({
@@ -725,32 +806,62 @@ impl Service {
             let mut codex = open_codex(&probe.db, &probe.a, &probe.binding)?;
             let (mut receipt, reserved) = access.with(|s| {
                 probe.check(s)?;
-                if s.store.get_settings()?.get(&format!("credit.{}", probe.a.id.as_str())) != Some(&credit) {
+                if s.store
+                    .get_settings()?
+                    .get(&format!("credit.{}", probe.a.id.as_str()))
+                    != Some(&credit)
+                {
                     return Err(Error::new(409, "credit changed"));
                 }
                 reserve_reset(&mut s.store, &binding, &probe.a, &credit, &key)
             })?;
             if reserved {
-                let outcome = codex.consume_reset_credit(probe.a.native_account_id.as_deref().unwrap_or_default(), &credit, &key);
-                let label = match outcome {
-                    Ok(ResetOutcome::Reset) => "redeemed",
-                    Ok(ResetOutcome::AlreadyRedeemed) => "already_redeemed",
+                let outcome = codex.consume_reset_credit(
+                    probe.a.native_account_id.as_deref().unwrap_or_default(),
+                    &credit,
+                    &key,
+                );
+                let next = match outcome {
+                    Ok(ResetOutcome::Reset) => ResetReceipt::Redeemed,
+                    Ok(ResetOutcome::AlreadyRedeemed) => ResetReceipt::AlreadyRedeemed,
                     Ok(ResetOutcome::NoCredit | ResetOutcome::NothingToReset)
-                    | Err(CodexError::UnauthorizedReset | CodexError::IdentityMismatch | CodexError::Rpc(-32601 | -32602)) => "rejected",
-                    Err(_) => "pending",
+                    | Err(
+                        CodexError::UnauthorizedReset
+                        | CodexError::IdentityMismatch
+                        | CodexError::Rpc(-32601 | -32602),
+                    ) => ResetReceipt::Rejected,
+                    Err(_) => ResetReceipt::Pending,
                 };
-                receipt = access.with(|s| acknowledge_reset(&mut s.store, &binding, label))?;
+                receipt = access.with(|s| acknowledge_reset(&mut s.store, &binding, next))?;
             }
-            match receipt.as_str() {
-                "pending" => Err(Error::new(409, "official reset receipt unknown, further spending blocked")),
-                "rejected" => Err(Error::new(409, "official harness rejected reset")),
-                "redeemed" => Ok(json!({"account_id": probe.a.id.as_str(), "receipt": "Redeemed", "windows_verified": false, "idempotency_key": key})),
-                _ => Ok(json!({"account_id": probe.a.id.as_str(), "receipt": "AlreadyRedeemed", "windows_verified": false, "idempotency_key": key})),
+            match receipt {
+                ResetReceipt::Pending => Err(Error::new(
+                    409,
+                    "official reset receipt unknown, further spending blocked",
+                )),
+                ResetReceipt::Rejected => Err(Error::new(409, "official harness rejected reset")),
+                ResetReceipt::Redeemed => Ok(json!({
+                    "account_id": probe.a.id.as_str(),
+                    "receipt": "Redeemed",
+                    "windows_verified": false,
+                    "idempotency_key": key
+                })),
+                ResetReceipt::AlreadyRedeemed => Ok(json!({
+                    "account_id": probe.a.id.as_str(),
+                    "receipt": "AlreadyRedeemed",
+                    "windows_verified": false,
+                    "idempotency_key": key
+                })),
             }
         })
     }
 
-    pub(super) fn hub(&mut self, method: &str, path: &str, body: &Value) -> Result<Value> {
+    pub(super) fn hub(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: &Value,
+    ) -> Result<DispatchOutcome> {
         let mut request = body.clone();
         let path = if method == "POST" && path == "/v0/management/quota" {
             if let Some(fields) = request.as_object_mut() {
@@ -768,7 +879,7 @@ impl Service {
                     .into_iter()
                     .map(|(p, id, email)| json!({"provider": p.as_str(), "id": id.as_str(), "email": email}))
                     .collect();
-                return Ok(json!({"files": files}));
+                return Ok(DispatchOutcome::Immediate(json!({"files": files})));
             }
             ("POST", "/v0/management/reset-quota") => false,
             ("POST", "/v0/management/api-call") => true,
@@ -797,7 +908,9 @@ impl Service {
                 updated.exhausted_until = None;
                 self.store.upsert_account(p, &updated, Some(&binding))?;
             }
-            return Ok(json!({"account_id": id.as_str(), "local_exhaustion_cleared": true}));
+            return Ok(DispatchOutcome::Immediate(
+                json!({"account_id": id.as_str(), "local_exhaustion_cleared": true}),
+            ));
         }
         if account.inactive || !account.has_binding || account.health.needs_relogin {
             return Err(unavailable());
@@ -822,20 +935,27 @@ impl Service {
         })
     }
 
+    fn antigravity_view(&self) -> Result<Value> {
+        let settings = self.store.get_settings()?;
+        let mode =
+            AntigravityMode::from_setting(settings.get("agy.mode").map(String::as_str)).as_str();
+        let usage = settings
+            .get("agy.usage")
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+        Ok(json!({"mode": mode, "enabled": matches!(mode, "local" | "multi"), "usage": usage}))
+    }
+
     pub(super) fn antigravity(
         &mut self,
         method: &str,
         rest: &[&str],
         body: &Value,
-    ) -> Result<Value> {
+    ) -> Result<DispatchOutcome> {
         let settings = self.store.get_settings()?;
         let mut mode =
             AntigravityMode::from_setting(settings.get("agy.mode").map(String::as_str)).as_str();
-        let mut usage = settings
-            .get("agy.usage")
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
         match (method, rest) {
-            ("GET", []) => (),
+            ("GET", []) => return self.antigravity_view().map(DispatchOutcome::Immediate),
             ("POST", ["enable"]) => {
                 if !matches!(mode, "local" | "multi") {
                     mode = "local";
@@ -876,7 +996,11 @@ impl Service {
                     } else {
                         let cmd = Command::new(executable(Provider::Antigravity)?);
                         let bytes = report(cmd, &["login", "--status"], Instant::now() + TIMEOUT)?;
-                        if mode != "unprompted" || adapters::parse_agy_login(&bytes).map_err(|_| unavailable())?.is_none() {
+                        if mode != "unprompted"
+                            || adapters::parse_agy_login(&bytes)
+                                .map_err(|_| unavailable())?
+                                .is_none()
+                        {
                             return Err(Error::new(409, "no Antigravity offer to dismiss"));
                         }
                         ("dismissed", String::new())
@@ -886,18 +1010,20 @@ impl Service {
                         if s.store.revision()? != revision {
                             return Err(Error::new(409, "Antigravity state changed"));
                         }
-                        s.store.set_settings(&[("agy.usage", usage), ("agy.mode", state.to_owned())])?;
-                        s.antigravity("GET", &[], &Value::Null)
+                        s.store.set_settings(&[
+                            ("agy.usage", usage),
+                            ("agy.mode", state.to_owned()),
+                        ])?;
+                        s.antigravity_view()
                     })
                 });
             }
             _ => return Err(missing()),
         }
         if method == "POST" {
-            usage = None;
             self.store
                 .set_settings(&[("agy.usage", String::new()), ("agy.mode", mode.to_owned())])?;
         }
-        Ok(json!({"mode": mode, "enabled": matches!(mode, "local" | "multi"), "usage": usage}))
+        self.antigravity_view().map(DispatchOutcome::Immediate)
     }
 }

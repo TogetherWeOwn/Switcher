@@ -216,7 +216,7 @@ impl Service {
         query: &str,
         action: &[&str],
         body: &Value,
-    ) -> Result<Value> {
+    ) -> Result<DispatchOutcome> {
         let (p, id) = self.lookup(query)?;
         let s = self.store.load_provider_state(p)?;
         let a = s.account(&id).ok_or(StateError::NotFound)?;
@@ -224,10 +224,13 @@ impl Service {
         match (method, action) {
             ("POST", ["refresh" | "recheck"]) => return self.refresh(&s, a),
             ("POST", ["use-reset"]) => return self.reset(&s, a, body),
-            ("GET", []) => return view(&self.store, &self.store.get_settings()?, &s, a, time),
+            ("GET", []) => {
+                return view(&self.store, &self.store.get_settings()?, &s, a, time)
+                    .map(DispatchOutcome::Immediate);
+            }
             ("DELETE", []) => {
                 self.store.remove_account(&id, time, &day_ends(&s)?)?;
-                return Ok(json!({"removed":id.as_str()}));
+                return Ok(DispatchOutcome::Immediate(json!({"removed":id.as_str()})));
             }
             ("POST", ["inactive"]) => {
                 self.store
@@ -259,6 +262,6 @@ impl Service {
             }
             _ => return Err(Error::new(404, "unknown account action")),
         }
-        self.account_view(p, &id)
+        self.account_view(p, &id).map(DispatchOutcome::Immediate)
     }
 }

@@ -8,7 +8,8 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
 use std::{env, io};
 use switcher_core::fs_util::{random_hex, FileLock, StagedFile};
 
@@ -86,19 +87,25 @@ fn atomic_symlink(path: &Path, target: &str) -> Result<()> {
 }
 
 fn systemctl(args: &[&str]) -> Result<()> {
-    let ok = Command::new("systemctl")
-        .arg("--user")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| Error::new(409, format!("systemctl failed: {e}")))?
-        .success();
+    let mut cmd = Command::new("systemctl");
+    cmd.arg("--user").args(args);
+    let ok = harness::run_bounded_status(cmd, Duration::from_secs(10))
+        .map_err(|e| Error::new(409, format!("systemctl failed: {}", e.message)))?;
     if !ok {
         return Err(Error::new(409, "systemctl --user command failed"));
     }
     Ok(())
+}
+
+/// Read an optional JSON file without swallowing non-NotFound I/O or parse errors.
+fn read_optional_json(path: &Path, invalid_msg: &'static str) -> Result<Option<Value>> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| Error::new(409, invalid_msg)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[derive(Clone)]
@@ -213,13 +220,11 @@ impl InstallPlan {
     }
 
     fn load_manifest(&self) -> Result<Option<BTreeMap<PathBuf, Value>>> {
-        let bytes = match fs::read(self.state.join("install.json")) {
-            Ok(b) => b,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
+        let Some(v) =
+            read_optional_json(&self.state.join("install.json"), "invalid install manifest")?
+        else {
+            return Ok(None);
         };
-        let v: Value = serde_json::from_slice(&bytes)
-            .map_err(|_| Error::new(409, "invalid install manifest"))?;
         self.check_layout(&v)?;
         let obj = v["files"]
             .as_object()
@@ -326,26 +331,44 @@ impl InstallPlan {
             return Ok(Vec::new());
         };
         let hb_path = self.state.join("hand-back.json");
-        match fs::read(&hb_path) {
-            Ok(bytes) => {
-                let v: Value = serde_json::from_slice(&bytes)
-                    .map_err(|_| Error::new(409, "invalid hand-back record"))?;
-                self.check_layout(&v)?;
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
+        if let Some(v) = read_optional_json(&hb_path, "invalid hand-back record")? {
+            self.check_layout(&v)?;
         }
         let mut preserved = Vec::new();
+        let mut remaining = BTreeMap::new();
+        let mut failed_error = None;
         for (path, expected) in &files {
             let current = fingerprint(path)?;
             if &current == expected {
-                let _ = fs::remove_file(path);
+                match fs::remove_file(path) {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                    Err(e) => {
+                        remaining.insert(path.clone(), expected.clone());
+                        failed_error.get_or_insert_with(|| format!("{}: {e}", path.display()));
+                    }
+                }
             } else if !current.is_null() {
                 preserved.push(path.clone());
             }
         }
-        let _ = fs::remove_file(hb_path);
-        let _ = fs::remove_file(self.state.join("install.json"));
+        if let Some(msg) = failed_error {
+            self.save_manifest(&remaining)?;
+            return Err(Error::new(
+                500,
+                format!("failed to remove owned files: {msg}"),
+            ));
+        }
+        match fs::remove_file(&hb_path) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        match fs::remove_file(self.state.join("install.json")) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
         if use_systemd {
             let _ = systemctl(&["stop", "switcher.service"]);
             let _ = systemctl(&["daemon-reload"]);
@@ -696,17 +719,26 @@ impl InstallPlan {
 }
 
 impl Service {
-    pub(super) fn lifecycle(&mut self, method: &str, path: &[&str], body: &Value) -> Result<Value> {
+    pub(super) fn lifecycle(
+        &mut self,
+        method: &str,
+        path: &[&str],
+        body: &Value,
+    ) -> Result<DispatchOutcome> {
         if method == "GET" && env::var_os("HOME").is_none() {
             return match path {
-                ["cli-setup"] => {
-                    Ok(json!({"codex":"HOME unavailable","model_relay_available":false}))
-                }
-                ["update"] => {
-                    Ok(json!({"version":env!("CARGO_PKG_VERSION"),"status":"HOME unavailable"}))
-                }
-                ["handback"] => Ok(json!({"handed_back":null,"installed":null})),
-                ["autostart"] => Ok(json!({"enabled":null,"status":"HOME unavailable"})),
+                ["cli-setup"] => Ok(DispatchOutcome::Immediate(
+                    json!({"codex":"HOME unavailable","model_relay_available":false}),
+                )),
+                ["update"] => Ok(DispatchOutcome::Immediate(
+                    json!({"version":env!("CARGO_PKG_VERSION"),"status":"HOME unavailable"}),
+                )),
+                ["handback"] => Ok(DispatchOutcome::Immediate(
+                    json!({"handed_back":null,"installed":null}),
+                )),
+                ["autostart"] => Ok(DispatchOutcome::Immediate(
+                    json!({"enabled":null,"status":"HOME unavailable"}),
+                )),
                 _ => Err(missing()),
             };
         }
@@ -741,9 +773,9 @@ impl Service {
                 .get_settings()?
                 .get("codex.managed")
                 .is_some_and(|s| s == "false");
-            return Ok(
+            return Ok(DispatchOutcome::Immediate(
                 json!({"codex": format!("{:?}", setup::inspect_config(&native)?), "managed_profiles": managed, "model_relay_available": false}),
-            );
+            ));
         }
         let plan = InstallPlan::from_env()?;
         match (method, path) {
@@ -756,11 +788,13 @@ impl Service {
                         env::var_os("XDG_RUNTIME_DIR").is_some(),
                     )?
                 };
-                Ok(json!({"enabled": status == "Enabled", "status": status}))
+                Ok(DispatchOutcome::Immediate(
+                    json!({"enabled": status == "Enabled", "status": status}),
+                ))
             }
-            ("GET", ["handback"]) => Ok(
+            ("GET", ["handback"]) => Ok(DispatchOutcome::Immediate(
                 json!({"handed_back": plan.handed_back(), "installed": plan.load_manifest()?.is_some()}),
-            ),
+            )),
             ("POST", ["handback"]) => {
                 let enabled = boolean(&body["enabled"])?;
                 let codex_home = env::var_os("CODEX_HOME")
@@ -786,9 +820,11 @@ impl Service {
                     self.awake.cancel();
                     self.logins.clear();
                 }
-                Ok(json!({"handed_back": enabled, "login": login}))
+                Ok(DispatchOutcome::Immediate(
+                    json!({"handed_back": enabled, "login": login}),
+                ))
             }
-            ("GET", ["update"]) => Ok(json!({
+            ("GET", ["update"]) => Ok(DispatchOutcome::Immediate(json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "installed": plan.load_manifest()?.is_some(),
                 "status": if env::var_os("SWITCHER_UPDATE_DIR").is_some() && env::var_os("SWITCHER_UPDATE_KEY").is_some() {
@@ -796,7 +832,7 @@ impl Service {
                 } else {
                     "signed update source not configured"
                 },
-            })),
+            }))),
             ("POST", ["update"] | ["update", "check"]) => {
                 if path.len() == 1 {
                     confirmed(body)?;
@@ -817,6 +853,7 @@ impl Service {
                     &configured("SWITCHER_UPDATE_KEY")?,
                     path.len() == 1,
                 )
+                .map(DispatchOutcome::Immediate)
             }
             _ => Err(missing()),
         }

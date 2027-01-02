@@ -25,7 +25,7 @@ const COMMANDS: &[(&str, &str)] = &[
         "Finish, cancel or poll a login",
     ),
     (
-        "login import PROVIDER [--native|--profile DIR]",
+        "login import PROVIDER [--native|--profile DIR [--native-id ID]]",
         "Bind or import profile",
     ),
     ("remove ACCOUNT --yes", "Remove a local account"),
@@ -67,8 +67,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     ("tray", "Open the compact panel"),
     ("refresh [ACCOUNT]", "Refresh account usage"),
-    ("reset ACCOUNT --yes", "Spend a banked reset"),
-    ("use-reset ACCOUNT --yes", "Alias for reset"),
+    ("reset ACCOUNT [--kind KIND] --yes", "Spend a banked reset"),
+    ("use-reset ACCOUNT [--kind KIND] --yes", "Alias for reset"),
     ("load [this|fleet] [--apps]", "Show host and fleet load"),
     (
         "insights [--range N|all] [--full]",
@@ -112,7 +112,7 @@ const COMMANDS: &[(&str, &str)] = &[
         "Manage local/multi modes",
     ),
     (
-        "awake [on [DURATION]|off] [--battery N]",
+        "awake [on [DURATION]|off] [--lid on|off] [--display-sleep on|off] [--battery N]",
         "Manage keep-awake schedules",
     ),
     ("start", "Start the background service"),
@@ -516,9 +516,10 @@ pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value
                 }
             }
             while let Some(flag) = args.next() {
-                let v = args
-                    .next()
-                    .ok_or_else(|| usage("missing power option value"))?;
+                let v = plain(
+                    args.next()
+                        .ok_or_else(|| usage("missing power option value"))?,
+                )?;
                 match flag {
                     "--lid" => data["lid"] = json!(toggle(v)?),
                     "--display-sleep" => data["display_sleep"] = json!(toggle(v)?),

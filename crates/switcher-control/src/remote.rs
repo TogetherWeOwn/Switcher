@@ -517,10 +517,12 @@ impl Service {
         method: &str,
         path: &str,
         body: Value,
-    ) -> Result<Value> {
+    ) -> Result<DispatchOutcome> {
         self.ensure_remote_loaded()?;
         if let (Some(bearer), Some(target)) = (token, path.strip_prefix("/api/peer/")) {
-            return self.peer_request(bearer, method, target, &body);
+            return self
+                .peer_request(bearer, method, target, &body)
+                .map(DispatchOutcome::Immediate);
         }
         if let Some(t) = token {
             self.remote.phone.check(t)?;
@@ -536,13 +538,16 @@ impl Service {
                 return Err(denied("Stale"));
             }
         }
-        let mut result = self.handle(method, path, &body)?;
         if is_state {
-            if let Some(obj) = result.as_object_mut() {
-                obj.remove("settings");
-            }
+            let state = self.state()?;
+            // Positive projection: phone clients only receive revision, providers, and accounts.
+            return Ok(DispatchOutcome::Immediate(json!({
+                "revision": state["revision"],
+                "providers": state["providers"],
+                "accounts": state["accounts"],
+            })));
         }
-        Ok(result)
+        self.dispatch(method, path, &body)
     }
 
     fn ensure_remote_loaded(&mut self) -> Result<()> {
@@ -935,6 +940,7 @@ mod tests {
         assert!(restarted
             .phone_request(Some(bearer), "GET", "/api/state", Value::Null)
             .unwrap()
+            .into_immediate()
             .get("settings")
             .is_none());
         let status = restarted
@@ -999,7 +1005,7 @@ mod tests {
         };
         assert_eq!(pair(&mut s).unwrap_err().status, 403);
         post(&mut s, "/api/remote/tailnet", json!({"enabled":true}));
-        let peer = pair(&mut s).unwrap();
+        let peer = pair(&mut s).unwrap().into_immediate();
         let peer_token = peer["token"].as_str();
         let status = "/api/peer/tailnet/api/remote";
         assert!(s

@@ -465,24 +465,23 @@ fn receive(socket: &TcpStream, server: &Server) -> Result<Response> {
     if service.quitting {
         return Err(Error::new(409, "server stopping"));
     }
-    let result = if phone {
+    let outcome = if phone {
         service.phone_request((!authorized).then_some(bearer), method, &target[6..], body)
     } else {
-        service.handle(method, target, &body)
+        service.dispatch(method, target, &body)
     };
-    let job = service.job.take();
     if service.quitting {
         server.quit.store(true, Ordering::Release);
     }
     drop(service);
-    match (result, job) {
-        (Ok(_), Some(job)) => job(Access::Shared(&server.service)),
-        (result, _) => result,
+    match outcome? {
+        DispatchOutcome::Immediate(value) => Ok(value),
+        DispatchOutcome::Deferred(job) => job(Access::Shared(&server.service)),
     }
     .map(json_response)
 }
 
-pub fn serve(listener: TcpListener, mut service: Service, token: LocalToken) -> io::Result<()> {
+pub fn serve(listener: TcpListener, service: Service, token: LocalToken) -> io::Result<()> {
     check_address(listener.local_addr()?)?;
     let password = service
         .store
@@ -490,7 +489,6 @@ pub fn serve(listener: TcpListener, mut service: Service, token: LocalToken) -> 
         .map_err(io::Error::other)?
         .remove(PASSWORD)
         .unwrap_or_default();
-    service.http = true;
     let server = Server {
         service: Arc::new(Mutex::new(service)),
         auth: Mutex::new(Auth {
