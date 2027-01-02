@@ -5,7 +5,7 @@ EXTENDS Naturals
  * Faithful model of Switcher's streaming usage ingestion, device identity
  * deduplication, and quota pool forecasting.
  *
- * Code covered (sync commit 285e8d933689f44a1921c5e792fd46fe18272565):
+ * Code covered (sync commit 99e6ae7807d659045b292a67474ac86b6ebd484c):
  *   - crates/switcher-control/src/usage.rs (Archive::import_file, read_line,
  *       parse_claude, Archive::insights_json, Archive::forecast_json,
  *       Service::device, Service::usage)

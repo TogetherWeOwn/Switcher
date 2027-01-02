@@ -1,7 +1,7 @@
 ---- MODULE LifecycleHandback ----
 (*
  * crates/switcher-control/src/{lifecycle,codex,lib}.rs
- * Sync commit 285e8d933689f44a1921c5e792fd46fe18272565
+ * Sync commit 99e6ae7807d659045b292a67474ac86b6ebd484c
  *
  * One lifecycle caller. Each publication, unlink and SQLite commit is a
  * separate step. A crash loses the call stack and releases lifecycle.lock.
@@ -10,7 +10,7 @@
 VARIABLES pc, s
 vars == <<pc, s>>
 
-Plan == {"binary", "shim", "unit"}
+Plan == {"binary", "shimBin", "shim", "unit"}
 Links == {"shim", "link"}
 Paths == Plan \cup Links
 Configs == {"clean", "legacy", "managed"}
@@ -50,7 +50,8 @@ FirstFile(paths) ==
     IF "link" \in paths THEN "link"
     ELSE IF "unit" \in paths THEN "unit"
     ELSE IF "binary" \in paths THEN "binary"
-    ELSE "shim"
+    ELSE IF "shim" \in paths THEN "shim"
+    ELSE "shimBin"
 
 RecoverFile ==
     /\ pc \in {"retryInstall", "recovering"} /\ Leftovers /= {}
@@ -73,7 +74,8 @@ PlanInstall ==
 PublishFile ==
     /\ pc \in Plan
     /\ s' = [s EXCEPT !.disk[pc] = "match"]
-    /\ pc' = CASE pc = "binary" -> "shim"
+    /\ pc' = CASE pc = "binary" -> "shimBin"
+               [] pc = "shimBin" -> "shim"
                [] pc = "shim" -> "unit"
                [] OTHER -> "saveInstall"
 

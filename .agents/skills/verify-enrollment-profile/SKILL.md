@@ -21,7 +21,7 @@ Check what happens when two sign-ins share a managed profile or a simulated acco
 
 ## Coverage and sync commit
 
-Sync commit `285e8d933689f44a1921c5e792fd46fe18272565`
+Sync commit `99e6ae7807d659045b292a67474ac86b6ebd484c`
 
 - `crates/switcher-control/src/enrollment.rs` covers `spawn_login`, `spawn_login_in`, `Service::start_login`, `Service::poll_login`, `Service::finish`, `Service::login`, and `Service::remember_closed`.
 - `crates/switcher-control/src/harness.rs` covers `Process::poll` and `Process::cancel`. The model uses the profile lookup behavior of `Service::profile_home` and `directory`.
@@ -29,7 +29,7 @@ Sync commit `285e8d933689f44a1921c5e792fd46fe18272565`
 Compare the covered code with the sync commit.
 
 ```bash
-git diff 285e8d933689f44a1921c5e792fd46fe18272565..HEAD -- \
+git diff 99e6ae7807d659045b292a67474ac86b6ebd484c..HEAD -- \
   crates/switcher-control/src/enrollment.rs \
   crates/switcher-control/src/harness.rs
 ```

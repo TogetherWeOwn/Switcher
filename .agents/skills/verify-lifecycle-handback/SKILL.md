@@ -20,26 +20,26 @@ The model checks what survives a process crash between filesystem changes and SQ
 
 ## Coverage and sync commit
 
-Sync commit `285e8d933689f44a1921c5e792fd46fe18272565`
+Sync commit `99e6ae7807d659045b292a67474ac86b6ebd484c`
 
-- [lifecycle.rs](../../../crates/switcher-control/src/lifecycle.rs) covers `InstallPlan::lock_and_recover` (install branch), `install`, `uninstall`, `autostart_status`, `set_autostart`, `hand_back`, `reenable`, and the autostart and hand-back branches of `Service::lifecycle`. The model uses the fingerprint, conflict and manifest checks in this file.
+- [lifecycle.rs](../../../crates/switcher-control/src/lifecycle.rs) covers `InstallPlan::lock_and_recover` (install branch), `shim_binary`, `install`, `uninstall`, `autostart_status`, `set_autostart`, `hand_back`, `reenable`, and the autostart and hand-back branches of `Service::lifecycle`. The model uses the fingerprint, conflict and manifest checks in this file.
 - [codex.rs](../../../crates/switcher-control/src/codex.rs) covers `setup::hand_back`, `inspect_config`, `remove_legacy`, `restore_config`, `remove_config` and `install_config`. The lifecycle module imports `codex` as `setup`.
 - [lib.rs](../../../crates/switcher-control/src/lib.rs) covers `Service::ensure_running` and the hand-back exemption in `Service::dispatch`.
 - [main.rs](../../../crates/switcher-cli/src/main.rs) covers the direct install and uninstall calls in `cmd_install`.
 
 ```bash
-git diff --name-only 285e8d933689f44a1921c5e792fd46fe18272565..HEAD -- \
+git diff --name-only 99e6ae7807d659045b292a67474ac86b6ebd484c..HEAD -- \
   crates/switcher-control/src/{lifecycle,codex,lib}.rs \
   crates/switcher-cli/src/main.rs
 ```
 
 ## Scope, bounds and assumptions
 
-- TLC reaches 482 states and 628 steps. Four starting layouts cover a fresh install and installed systems with clean, managed or legacy Codex settings. The legacy case starts with autostart on. One shim represents the provider links.
+- TLC reaches 555 states and 687 non-stuttering steps (767 transitions including idle stuttering). Because 555 states exceeds the `/statechart` 500-state full-chart budget, `/statechart` checks all six rules and draws the bug paths (6 states and 7 arrows). Four starting layouts cover a fresh install and installed systems with clean, managed or legacy Codex settings. The legacy case starts with autostart on. One shim represents the provider links.
 - One caller runs at a time. Each rename, link publication, removal and SQLite commit takes a separate step. A process crash releases the lock. Completed writes remain visible. Login transfer uses a selected profile with a nonempty file and permits one short write.
 - Each interrupted operation gets a crash-free retry period. Weak fairness (`WF_vars(Recover)`) rules out waiting forever when retry work is available. `Done` lets idle states stutter. A successful return ends recovery even if a separate safety check fails.
-- One outside edit may change a destination between calls. The ownership check covers the binary, shim, service unit and autostart link. It assumes stable paths during each call and excludes races between a fingerprint check and replacement.
-- The model omits signed updates, systemd execution, power loss, malformed records, ordinary I/O error rollbacks and concurrent service or CLI calls. All login data is abstract.
+- One outside edit may change a destination between calls. The ownership check covers the binary, shim binary (`lib/switcher/switcher-shim`), shim link, service unit and autostart link. It assumes stable paths during each call and excludes races between a fingerprint check and replacement.
+- The model omits signed updates (`InstallPlan::update`, which replaces only `bin/switcher` and `switcher.prev`, not `lib/switcher/switcher-shim`), systemd execution, power loss, malformed records, ordinary I/O error rollbacks and concurrent service or CLI calls. All login data is abstract.
 
 ## Run the check
 

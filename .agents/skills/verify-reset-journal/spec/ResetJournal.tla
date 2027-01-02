@@ -2,7 +2,7 @@
 EXTENDS Naturals
 
 (*
- * Banked Codex reset journal at 285e8d933689f44a1921c5e792fd46fe18272565.
+ * Banked Codex reset journal at 99e6ae7807d659045b292a67474ac86b6ebd484c.
  * enrollment.rs: finish and login/import can bind the same directory as
  * harness:codex:<id> and profile:<path>. Both accounts have observed the
  * same native identity and credit. Fix the two valid confirmations, so each

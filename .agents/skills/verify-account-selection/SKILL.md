@@ -21,7 +21,7 @@ This skill model-checks Switcher's account lifecycle, failover, and switching po
 
 ## Coverage and sync commit
 
-- Sync commit: `285e8d933689f44a1921c5e792fd46fe18272565`
+- Sync commit: `99e6ae7807d659045b292a67474ac86b6ebd484c`
 - Covered files and functions:
   - `crates/switcher-core/src/state/mod.rs`: `remove_account`, `set_inactive`, `change_status`, `commit_selection`, `commit_auto_switch`, `select`, `read_launch_snapshot`
   - `crates/switcher-core/src/state/accounts.rs`: `upsert_account`, `record_observation`
@@ -32,7 +32,7 @@ This skill model-checks Switcher's account lifecycle, failover, and switching po
 Check whether your change touches covered code:
 
 ```bash
-git diff --name-only 285e8d933689f44a1921c5e792fd46fe18272565..HEAD -- \
+git diff --name-only 99e6ae7807d659045b292a67474ac86b6ebd484c..HEAD -- \
   crates/switcher-core/src/state/mod.rs \
   crates/switcher-core/src/state/accounts.rs \
   crates/switcher-core/src/state/upsert.sql \
@@ -44,7 +44,7 @@ git diff --name-only 285e8d933689f44a1921c5e792fd46fe18272565..HEAD -- \
 
 - Bounds: one provider, two accounts (`a1` primary and `a2` standby), one in-flight edit snapshot, one in-flight standby observation, and binary cooldown/hold states (120 distinct states, 358 transitions).
 - Assumptions: SQLite transactions are atomic and serializable (`BEGIN IMMEDIATE`). Time advances fairly so `CooldownExpires` eventually fires (`WF_vars(CooldownExpires)`).
-- Left out: Antigravity manual-only rejection (covered by `switcher-core/tests/state.rs` and `switcher-control/tests/regressions.rs`), multi-window quota ranking math, and filesystem profile validation during shim `exec`.
+- Left out: Antigravity manual-only rejection (covered by `switcher-core/tests/state.rs` and `switcher-control/tests/regressions.rs`), the SQLite-stamped `<db>.launch` sidecar cache (`crates/switcher-core/src/launch_cache.rs`, `StateStore::refresh_launch_cache` and `Drop`, `read_launch_cache`, and `crates/switcher-control/shim/switcher_shim.c`, covered by `switcher-core/tests/state.rs` and `switcher-cli/tests/integration_e2e.rs`), multi-window quota ranking math, and filesystem profile validation during shim `exec`.
 
 ## Run the check
 
