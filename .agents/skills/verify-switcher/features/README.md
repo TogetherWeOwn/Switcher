@@ -42,8 +42,8 @@ Keep internal implementation details out of feature files. Name only user paths,
 
 ## Features
 
-- [Local auth and onboarding](./local-auth-and-onboarding.md) covers `/login` lock enforcement, token unlock, OpenCode Go key enrollment, profile import, simulated sign-in, local password auth, and session locking.
-- [Account switching and policies](./account-switching-and-policies.md) covers selecting accounts in the browser and CLI, editing reserve limits and end dates, deactivating and reactivating accounts, and hiding or reordering providers.
-- [Dashboard tabs and settings](./dashboard-tabs-and-settings.md) covers keyboard and pointer navigation across `Accounts`, `Usage`, `Insights`, and `Load`, on-demand per-app load, boolean settings, appearance preview/save, and Desktop pins.
+- [Local auth and onboarding](./local-auth-and-onboarding.md) covers `/login` and `/login?compact` lock enforcement, token unlock, OpenCode Go key enrollment, profile import, simulated sign-in, local password auth, management token rotation, and session locking.
+- [Account switching and policies](./account-switching-and-policies.md) covers selecting accounts in the browser and CLI, editing reserve limits, end dates, and reset overrides, deactivating, reactivating, and removing accounts, and hiding or reordering providers.
+- [Dashboard tabs and settings](./dashboard-tabs-and-settings.md) covers keyboard and pointer navigation across `Accounts`, `Usage`, `Insights`, and `Load`, on-demand per-app load, boolean settings, header color mode and appearance preview/save, and Desktop pins.
 - [Phone pairing and compact panel](./phone-pairing-and-compact.md) covers `/compact` quick switching and the mobile `/phone` pairing, approval, restricted tab views, reserve edits, and revocation flow.
-- [Transparent harness shim](./transparent-harness-shim.md) covers invoking Switcher through named symlinks (`codex`, `claude`, `opencode`), profile env injection, Claude auth-override stripping, stopped-service selection reads, and fail-loud exit `126` on unverified accounts.
+- [Transparent harness shim](./transparent-harness-shim.md) covers invoking Switcher through direct and installed static `switcher-shim` symlinks (`codex`, `claude`, `opencode`, `agy`, `antigravity`, `grok`, `gemini`, `copilot`), profile env injection, Claude auth-override stripping, stopped-service selection reads, and fail-loud exit `126` on unverified accounts.

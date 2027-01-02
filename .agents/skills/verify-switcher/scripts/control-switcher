@@ -92,6 +92,7 @@ function parseFlags(argv) {
             "seed",
             "no-build",
             "no-browser",
+            "installed",
             "aria",
             "full-page",
             "from-token-file",
@@ -588,7 +589,7 @@ async function resolveScopeObjectId(cdp, flags, optional = false) {
     ? `document.querySelector(${JSON.stringify(flags.within)})`
     : `(() => {
         const needle = ${JSON.stringify(String(flags["within-text"]).toLowerCase())};
-        const candidates = [...document.querySelectorAll("dialog[open], article, section, li, form")];
+        const candidates = [...document.querySelectorAll("dialog[open], article, section, li, form, .pin-row")];
         const matching = candidates.filter(el => {
           const rect = el.getBoundingClientRect();
           return rect.width > 0 && rect.height > 0 && (el.innerText || "").toLowerCase().includes(needle);
@@ -1133,23 +1134,46 @@ async function cmdShim(flags, multi, positionals, afterDash) {
   const run = loadRun(runId);
   const harness = positionals[0];
   if (!harness || !/^[a-z0-9_-]+$/.test(harness)) {
-    die("specify a harness name (e.g. codex, claude, opencode, agy, grok, gemini, copilot)", 2);
+    die(
+      "specify a harness name (e.g. codex, claude, opencode, agy, antigravity, grok, gemini, copilot)",
+      2,
+    );
   }
 
-  const shimPath = path.join(run.binDir, harness);
-  try {
-    fs.unlinkSync(shimPath);
-  } catch {}
-  fs.symlinkSync(run.binary, shimPath);
+  let shimPath;
+  if (flags.installed) {
+    shimPath = path.join(run.homeDir, ".local", "lib", "switcher", "bin", harness);
+    if (!fs.existsSync(shimPath)) {
+      die(
+        `installed shim not found at ${shimPath}; run "control-switcher cli -- install --files-only --json" first`,
+        2,
+      );
+    }
+  } else {
+    shimPath = path.join(run.binDir, harness);
+    try {
+      fs.unlinkSync(shimPath);
+    } catch {}
+    fs.symlinkSync(run.binary, shimPath);
+  }
 
   let target = flags.target ? path.resolve(String(flags.target)) : null;
   if (!target) {
     target = path.join(run.binDir, "local-probe");
-    if (!fs.existsSync(target)) {
-      const probeScript = `#!/usr/bin/env node
+    const probeScript = `#!/usr/bin/env node
 const keys = [
-  "CODEX_HOME", "CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
-  "CLAUDE_CODE_OAUTH_TOKEN", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+  "HOME",
+  "CODEX_HOME", "OPENAI_API_KEY", "CODEX_API_KEY",
+  "CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+  "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+  "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+  "GEMINI_HOME",
+  "GROK_HOME", "GROK_API_KEY", "XAI_API_KEY",
+  "OPENCODE_AUTH_CONTENT", "OPENCODE_GO_API_KEY", "OPENCODE_CONFIG",
+  "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT", "OPENCODE_TEST_HOME",
+  "GEMINI_CLI_HOME", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
+  "COPILOT_HOME", "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN",
+  "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
   "XDG_CACHE_HOME", "SWITCHER_SHIM_TARGET"
 ];
 const env = {};
@@ -1163,8 +1187,7 @@ process.stdout.write(JSON.stringify({
   env
 }) + "\\n");
 `;
-      fs.writeFileSync(target, probeScript, { mode: 0o700 });
-    }
+    fs.writeFileSync(target, probeScript, { mode: 0o700 });
   }
 
   const env = {
@@ -1204,6 +1227,7 @@ process.stdout.write(JSON.stringify({
           kind: "shim",
           runId: run.runId,
           harness,
+          installed: Boolean(flags.installed),
           target,
           args: redactArgs(run, afterDash),
           exitCode,
