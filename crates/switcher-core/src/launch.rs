@@ -54,6 +54,36 @@ fn id(m: &Metadata) -> (u64, u64) {
     (m.dev(), m.ino())
 }
 
+// On fallback /proc/self/exe is switcher, but PATH still contains the original
+// shim. Reject both identities, including hard links and script interpreters.
+#[derive(Clone, Copy)]
+struct Launchers {
+    binary: (u64, u64),
+    shim: Option<(u64, u64)>,
+}
+
+impl Launchers {
+    fn current() -> Result<Self, String> {
+        let binary =
+            id(&fs::metadata("/proc/self/exe").map_err(|e| format!("/proc/self/exe: {e}"))?);
+        let shim = env::current_exe().ok().and_then(|exe| {
+            let dir = exe.parent()?;
+            if dir.ends_with("bin") {
+                let path = dir.parent()?.join("lib/switcher/switcher-shim");
+                if let Ok(meta) = path.metadata() {
+                    return Some(id(&meta));
+                }
+            }
+            dir.join("switcher-shim").metadata().ok().map(|m| id(&m))
+        });
+        Ok(Self { binary, shim })
+    }
+
+    fn contains(self, file: (u64, u64)) -> bool {
+        file == self.binary || self.shim == Some(file)
+    }
+}
+
 #[derive(Debug)]
 enum TargetError {
     NotFound(PathBuf),
@@ -80,7 +110,7 @@ pub fn resolve_target(
     configured: Option<&Path>,
     path: Option<&OsStr>,
 ) -> Result<PathBuf, String> {
-    let launcher = id(&fs::metadata("/proc/self/exe").map_err(|e| format!("/proc/self/exe: {e}"))?);
+    let launcher = Launchers::current()?;
     if let Some(configured) = configured {
         if !configured.is_absolute() {
             return Err(format!("target path must be absolute: {configured:?}"));
@@ -102,7 +132,7 @@ pub fn resolve_target(
 }
 
 fn search(
-    launcher: (u64, u64),
+    launcher: Launchers,
     name: &OsStr,
     alias: Option<&OsStr>,
     path: Option<&OsStr>,
@@ -140,7 +170,7 @@ fn search(
 }
 
 fn validate(
-    launcher: (u64, u64),
+    launcher: Launchers,
     path: PathBuf,
     search: Option<&OsStr>,
 ) -> Result<PathBuf, TargetError> {
@@ -151,7 +181,7 @@ fn validate(
             TargetError::Io(path.clone(), e)
         }
     })?;
-    if id(&meta) == launcher {
+    if launcher.contains(id(&meta)) {
         return Err(TargetError::SelfReference(path));
     }
     if !meta.is_file() {
@@ -164,7 +194,7 @@ fn validate(
             TargetError::Io(path, e)
         });
     }
-    if script_interpreter(&path, search, launcher) == Some(launcher) {
+    if script_interpreter(&path, search, launcher).is_some_and(|file| launcher.contains(file)) {
         return Err(TargetError::SelfReference(path));
     }
     Ok(path)
@@ -197,7 +227,7 @@ fn check_executable(path: &Path) -> io::Result<()> {
 fn script_interpreter(
     path: &Path,
     search: Option<&OsStr>,
-    launcher: (u64, u64),
+    launcher: Launchers,
 ) -> Option<(u64, u64)> {
     let mut file = OpenOptions::new()
         .read(true)
@@ -223,7 +253,8 @@ fn script_interpreter(
     let end = line.iter().position(space).unwrap_or(line.len());
     let interp = Path::new(OsStr::from_bytes(&line[..end]));
     let ident = id(&fs::metadata(interp).ok()?);
-    if ident == launcher || !matches!(interp.as_os_str().as_bytes(), b"/usr/bin/env" | b"/bin/env")
+    if launcher.contains(ident)
+        || !matches!(interp.as_os_str().as_bytes(), b"/usr/bin/env" | b"/bin/env")
     {
         return Some(ident);
     }
@@ -249,7 +280,7 @@ mod tests {
 
     #[test]
     fn unset_path_searches_standard_linux_directories() {
-        let launcher = id(&fs::metadata("/proc/self/exe").unwrap());
+        let launcher = Launchers::current().unwrap();
         let resolved = search(launcher, OsStr::new("sh"), None, None).unwrap();
         let expected_dirs = [
             "/usr/local/sbin",

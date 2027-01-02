@@ -13,6 +13,7 @@ use std::{env, io};
 use switcher_core::fs_util::{random_hex, FileLock, StagedFile};
 
 const UNIT: &str = include_str!("../../../packaging/systemd/switcher.service");
+const SHIM_BINARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/switcher-shim"));
 
 fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -139,6 +140,10 @@ impl InstallPlan {
 
     pub fn binary(&self) -> PathBuf {
         self.prefix.join("bin/switcher")
+    }
+
+    pub fn shim_binary(&self) -> PathBuf {
+        self.prefix.join("lib/switcher/switcher-shim")
     }
 
     pub fn shim_dir(&self) -> PathBuf {
@@ -285,14 +290,20 @@ impl InstallPlan {
             ));
         }
         let unit = self.units.join("switcher.service");
-        let target = path_text(&binary)?.to_owned();
+        let shim_bin = self.shim_binary();
+        let shim_fp = json!({"file": sha256_hex(SHIM_BINARY), "mode": 0o755});
+        let target = path_text(&shim_bin)?;
         let unit_bytes = self.render_unit()?;
         let link_fp = json!({"link": target, "sha256": sha256_hex(target.as_bytes())});
         let unit_fp = json!({"file": sha256_hex(&unit_bytes), "mode": 0o644});
-        let planned: Vec<(PathBuf, Value)> = std::iter::once((binary.clone(), bin_fp.clone()))
-            .chain(Provider::all_shim_names().map(|n| (self.shim_dir().join(n), link_fp.clone())))
-            .chain(std::iter::once((unit.clone(), unit_fp.clone())))
-            .collect();
+        let planned: Vec<(PathBuf, Value)> =
+            [(binary.clone(), bin_fp), (shim_bin.clone(), shim_fp)]
+                .into_iter()
+                .chain(
+                    Provider::all_shim_names().map(|n| (self.shim_dir().join(n), link_fp.clone())),
+                )
+                .chain(std::iter::once((unit.clone(), unit_fp)))
+                .collect();
         for (path, _) in &planned {
             check_conflict(path, files.get(path))?;
         }
@@ -307,14 +318,12 @@ impl InstallPlan {
             0o600,
         )?;
         atomic_write(&binary, &bytes, 0o755)?;
-        files.insert(binary, bin_fp);
+        atomic_write(&shim_bin, SHIM_BINARY, 0o755)?;
         for name in Provider::all_shim_names() {
-            let p = self.shim_dir().join(name);
-            atomic_symlink(&p, &target)?;
-            files.insert(p, link_fp.clone());
+            atomic_symlink(&self.shim_dir().join(name), target)?;
         }
         atomic_write(&unit, &unit_bytes, 0o644)?;
-        files.insert(unit, unit_fp);
+        files.extend(planned);
         self.save_manifest(&files)?;
         let _ = fs::remove_file(self.state.join("install.pending"));
         if use_systemd {
@@ -881,12 +890,23 @@ mod tests {
         assert_eq!(fs::read(plan.shim_dir().join("codex")).unwrap(), b"user");
         fs::remove_file(plan.shim_dir().join("codex")).unwrap();
         plan.install(&artifact, false).unwrap();
+        plan.install(&plan.binary(), false).unwrap();
         let manifest: Value =
             serde_json::from_slice(&fs::read(plan.state.join("install.json")).unwrap()).unwrap();
         assert!(manifest["files"][plan.binary().to_str().unwrap()]["file"].is_string());
-        assert!(
-            manifest["files"][plan.shim_dir().join("codex").to_str().unwrap()]["link"].is_string()
+        assert_eq!(fs::read(plan.shim_binary()).unwrap(), SHIM_BINARY);
+        assert_eq!(
+            manifest["files"][plan.shim_binary().to_str().unwrap()],
+            fingerprint(&plan.shim_binary()).unwrap()
         );
+        for name in Provider::all_shim_names() {
+            let link = plan.shim_dir().join(name);
+            assert_eq!(fs::read_link(&link).unwrap(), plan.shim_binary());
+            assert_eq!(
+                manifest["files"][link.to_str().unwrap()],
+                fingerprint(&link).unwrap()
+            );
+        }
         let codex_home = dir.join(".codex");
         fs::create_dir_all(&codex_home).unwrap();
         fs::write(
@@ -918,6 +938,7 @@ mod tests {
             managed_cfg
         );
         assert!(plan.uninstall(false).unwrap().is_empty());
+        assert!(!plan.shim_binary().exists());
         let partial = b"partial";
         atomic_write(&plan.binary(), partial, 0o755).unwrap();
         let partial_fp = json!({"file": sha256_hex(partial), "mode": 0o755});
@@ -1013,7 +1034,7 @@ mod tests {
 
         #[test]
         fn prop_bug26_install_preflights_all_conflicts_before_mutating(
-            target_idx in 0usize..10,
+            target_idx in 0usize..11,
             user_bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..=64),
         ) {
             let (dir, plan) = temp_plan("bug26");
@@ -1026,20 +1047,23 @@ mod tests {
             let shims = ["claude", "codex", "agy", "antigravity", "grok", "opencode", "gemini", "copilot"];
             let conflict_path = match target_idx {
                 0 => plan.binary(),
-                1..=8 => plan.shim_dir().join(shims[target_idx - 1]),
+                1 => plan.shim_binary(),
+                2..=9 => plan.shim_dir().join(shims[target_idx - 2]),
                 _ => plan.units.join("switcher.service"),
             };
-            let use_systemd = target_idx == 9;
+            let use_systemd = target_idx == 10;
             fs::write(&conflict_path, &user_bytes).unwrap();
 
             let res = plan.install(&artifact, use_systemd);
             let preserved = fs::read(&conflict_path).unwrap();
             let bin_written = target_idx != 0 && plan.binary().exists();
+            let shim_written = target_idx != 1 && plan.shim_binary().exists();
             let _ = fs::remove_dir_all(&dir);
 
             proptest::prop_assert!(res.is_err());
             proptest::prop_assert_eq!(preserved, user_bytes);
             proptest::prop_assert!(!bin_written, "binary was written despite downstream conflict");
+            proptest::prop_assert!(!shim_written, "shim was written despite downstream conflict");
         }
     }
 
@@ -1207,7 +1231,7 @@ mod tests {
             for shim in &pre_restore_subset {
                 let p = plan.shim_dir().join(shim);
                 if !p.exists() {
-                    symlink(plan.binary(), &p).unwrap();
+                    symlink(plan.shim_binary(), &p).unwrap();
                 }
             }
             let reenabled = plan.reenable(&codex_home);

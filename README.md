@@ -4,6 +4,8 @@ Switcher is a Linux Rust port of [00xmario/Switcher](https://github.com/00xmario
 
 ## Build and run
 
+Building on x86-64 or ARM64 Linux requires a C11 compiler and Linux development headers for the embedded shim. Cargo uses `cc` by default. Set `CC` to the target compiler when cross-compiling.
+
 Build and start the local loopback service:
 
 ```sh
