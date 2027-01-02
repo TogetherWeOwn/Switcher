@@ -329,31 +329,27 @@ fn observe(case: u8, mut cmd: Command, cwd: &Path) -> io::Result<Obs> {
             }
             Err(io::Error::new(io::ErrorKind::TimedOut, "fixture exit"))
         };
-        let status = match case {
+        match case {
             3 => {
                 // SAFETY: caller_pid is the spawned child's pid.
                 unsafe { kill(caller_pid as c_int, 15) };
-                let st = wait(&mut child)?;
-                drop(stdin);
-                Some(st)
             }
             0 => {
-                stdin.unwrap().write_all(&(0..=255).collect::<Vec<_>>())?;
-                None
+                stdin
+                    .take()
+                    .unwrap()
+                    .write_all(&(0..=255).collect::<Vec<_>>())?;
             }
             2 => {
                 pty.as_mut().unwrap().write_all(b"\x04")?;
-                None
             }
-            _ => None,
-        };
+            _ => (),
+        }
         let mut stdout = Vec::new();
         out.read_to_end(&mut stdout)?;
         let stderr = err_h.join().unwrap()?;
-        let status = match status {
-            Some(st) => st,
-            None => wait(&mut child)?,
-        };
+        drop(stdin);
+        let status = wait(&mut child)?;
         Ok((same_pid, tty, stdout, stderr, status))
     })
 }
