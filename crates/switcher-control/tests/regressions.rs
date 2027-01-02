@@ -69,6 +69,28 @@ fn select_profile(db: &Path, provider: Provider, profile: &Path) -> AccountId {
 #[test]
 fn managed_launch_strips_ambient_auth_overrides_across_all_providers() {
     // Replays PR #11 (Gemini ambient auth), PR #12/#21 (Claude auth overrides), and Codex key leaks.
+    // Re-exec in a clean environment so ambient CODEX_HOME or CLAUDE_CONFIG_DIR on the host
+    // cannot conflict with the synthetic managed profile paths.
+    if std::env::var_os("SWITCHER_REG_ISOLATED").is_none() {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .env("SWITCHER_REG_ISOLATED", "1")
+            .args([
+                "--exact",
+                "managed_launch_strips_ambient_auth_overrides_across_all_providers",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "isolated env-strip regression failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+
     let f = Fixture::new("env-strip");
     for provider in Provider::ALL {
         if provider.spec().auth_env_overrides.is_empty() {
@@ -133,7 +155,37 @@ fn antigravity_requires_explicit_multi_mode_before_switching() {
 
 #[test]
 fn reset_confirmation_requires_credit_and_revisions_and_rejects_corrupt_journal() {
-    // Replays PR #16 (acb4fca -> dd55ca5) and strict ResetReceipt parsing.
+    // Replays PR #16 (acb4fca -> dd55ca5) and strict ResetReceipt parsing against a corrupt journal.
+    // Re-exec with isolated SWITCHER_CODEX_BIN pointing to a minimal synthetic app-server stub so
+    // the reset path actually executes reserve_reset and validates the persisted receipt.
+    if std::env::var_os("SWITCHER_REG_RESET_ISOLATED").is_none() {
+        let f = Fixture::new("reset-stub");
+        let stub = f.0.join("mock-codex");
+        fs::write(
+            &stub,
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}'\ndone\n",
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .env("SWITCHER_REG_RESET_ISOLATED", "1")
+            .env("SWITCHER_CODEX_BIN", &stub)
+            .args([
+                "--exact",
+                "reset_confirmation_requires_credit_and_revisions_and_rejects_corrupt_journal",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "isolated reset regression failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+
     let f = Fixture::new("reset-confirm");
     let profile = f.private_profile("codex-reset");
     let id = select_profile(&f.db(), Provider::Codex, &profile);
@@ -143,6 +195,25 @@ fn reset_confirmation_requires_credit_and_revisions_and_rejects_corrupt_journal(
         .unwrap();
     let state = store.load_provider_state(Provider::Codex).unwrap();
     let account = state.account(&id).unwrap().clone();
+    let key = format!("codex:{}:cred-1", id.as_str());
+    let corrupt_journal = json!([{
+        "binding": {
+            "attempt": key,
+            "key": key,
+            "provider": "codex",
+            "account": id.as_str(),
+            "credit": "cred-1",
+            "kind": "weekly",
+            "account_revision": account.account_revision.0,
+            "quota_revision": account.quota_revision.0,
+            "automatic": false,
+        },
+        "receipt": "corrupt_unknown_receipt",
+        "at": 1000,
+    }]);
+    store
+        .set_setting("continuity.reset_attempts.v1", corrupt_journal.to_string())
+        .unwrap();
     let mut service = Service::new(store);
     let route = format!("/api/accounts/{}/use-reset", id.as_str());
 
@@ -169,6 +240,27 @@ fn reset_confirmation_requires_credit_and_revisions_and_rejects_corrupt_journal(
         )
         .unwrap_err();
     assert_eq!(err.status, 409);
+
+    // Valid confirmation against a corrupt persisted receipt must fail loudly with 409
+    // instead of silently returning AlreadyRedeemed.
+    let err = service
+        .handle(
+            "POST",
+            &route,
+            &json!({
+                "confirmed": true,
+                "credit_id": "cred-1",
+                "quota_revision": account.quota_revision.0,
+                "account_revision": account.account_revision.0,
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.status, 409);
+    assert!(
+        err.message.contains("invalid reset receipt"),
+        "unexpected error: {}",
+        err.message
+    );
 }
 
 #[test]

@@ -47,17 +47,83 @@ class Violation:
 
 
 def split_prod_and_test_lines(text: str) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
-    """Split a Rust file into production lines and #[cfg(test)] lines."""
+    """Split a Rust file into production lines and #[cfg(test)] item lines using brace-depth tracking."""
     prod: list[tuple[int, str]] = []
     tests: list[tuple[int, str]] = []
-    in_test = False
+    pending_test_attr = False
+    in_test_item = False
+    brace_depth = 0
+    saw_open_brace = False
+
+    def count_braces(src: str) -> tuple[int, int]:
+        # Strip line comments and simple double-quoted strings for brace counting.
+        stripped = src.split("//", 1)[0]
+        opens = 0
+        closes = 0
+        in_str = False
+        esc = False
+        for ch in stripped:
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    opens += 1
+                elif ch == "}":
+                    closes += 1
+        return opens, closes
+
     for idx, line in enumerate(text.splitlines(), start=1):
-        if not in_test and re.match(r"^\s*#\[cfg\(test\)\]", line):
-            in_test = True
-        if in_test:
+        stripped = line.strip()
+        if not in_test_item and re.match(r"^#\[cfg\(test\)\]", stripped):
+            pending_test_attr = True
             tests.append((idx, line))
-        else:
-            prod.append((idx, line))
+            continue
+
+        if pending_test_attr:
+            tests.append((idx, line))
+            if stripped.startswith("#[") or stripped.startswith("//") or not stripped:
+                continue
+            pending_test_attr = False
+            opens, closes = count_braces(line)
+            if opens > 0:
+                in_test_item = True
+                saw_open_brace = True
+                brace_depth = opens - closes
+                if brace_depth <= 0:
+                    in_test_item = False
+                    saw_open_brace = False
+                    brace_depth = 0
+            elif stripped.endswith(";"):
+                # Single-line #[cfg(test)] item (e.g. `mod tests;` or `use ...;`)
+                pass
+            else:
+                in_test_item = True
+                saw_open_brace = False
+                brace_depth = 0
+            continue
+
+        if in_test_item:
+            tests.append((idx, line))
+            opens, closes = count_braces(line)
+            if opens > 0:
+                saw_open_brace = True
+            brace_depth += opens - closes
+            if (saw_open_brace and brace_depth <= 0) or (
+                not saw_open_brace and stripped.endswith(";")
+            ):
+                in_test_item = False
+                saw_open_brace = False
+                brace_depth = 0
+            continue
+
+        prod.append((idx, line))
     return prod, tests
 
 
@@ -327,17 +393,21 @@ def check_r08_approved_kdf(root: pathlib.Path, today: datetime.date) -> list[Vio
         rel = path.relative_to(root).as_posix()
         raw = path.read_text(encoding="utf-8", errors="replace")
         all_lines = raw.splitlines()
-        for idx, line in enumerate(all_lines, start=1):
+        prod, _ = split_prod_and_test_lines(raw)
+        has_ipad = any("^ 0x36" in line.split("//", 1)[0] for _, line in prod)
+        has_opad = any("^ 0x5c" in line.split("//", 1)[0] for _, line in prod)
+        for idx, line in prod:
             code = line.split("//", 1)[0]
-            if re.search(r"\bfn\s+pbkdf2", code, re.IGNORECASE) and not has_valid_exception(
-                all_lines, idx, today
-            ):
+            if (
+                re.search(r"pbkdf2", code, re.IGNORECASE)
+                or (has_ipad and has_opad and "^ 0x36" in code)
+            ) and not has_valid_exception(all_lines, idx, today):
                 violations.append(
                     Violation(
                         "R08-approved-kdf",
                         rel,
                         idx,
-                        "handwritten PBKDF2 password hashing is disallowed; use the approved Argon2id crate (`argon2`)",
+                        "handwritten PBKDF2/HMAC password hashing is disallowed; use the approved Argon2id crate (`argon2`)",
                     )
                 )
     return violations
@@ -350,12 +420,19 @@ def check_r09_web_assets(root: pathlib.Path, today: datetime.date) -> list[Viola
     if not assets_dir.is_dir() or not web_lib.is_file():
         return violations
     lib_text = web_lib.read_text(encoding="utf-8", errors="replace")
+    assets_block = re.search(r"pub const ASSETS\s*:\s*&\[AssetSpec\]\s*=\s*&\[(.*?)\];", lib_text, re.S)
+    frags_block = re.search(r"pub const EMBEDDED_FRAGMENTS\s*:\s*&&?\[&str\]\s*=\s*&\[(.*?)\];", lib_text, re.S)
+    registered: set[str] = set()
+    if assets_block:
+        registered.update(re.findall(r'asset_file\s*:\s*Some\(\s*"([^"]+)"\s*\)', assets_block.group(1)))
+    if frags_block:
+        registered.update(re.findall(r'"([^"]+)"', frags_block.group(1)))
     for asset in sorted(assets_dir.iterdir()):
         if not asset.is_file():
             continue
         rel = asset.relative_to(root).as_posix()
         name = asset.name
-        if name not in lib_text:
+        if not assets_block or name not in registered:
             violations.append(
                 Violation(
                     "R09-web-assets",
@@ -413,21 +490,25 @@ def check_r09_web_assets(root: pathlib.Path, today: datetime.date) -> list[Viola
 
 def check_r10_ci_locked(root: pathlib.Path, today: datetime.date) -> list[Violation]:
     violations: list[Violation] = []
-    ci = root / ".github/workflows/ci.yml"
-    if not ci.is_file():
-        return violations
-    lines = ci.read_text(encoding="utf-8", errors="replace").splitlines()
-    for idx, line in enumerate(lines, start=1):
-        m = re.search(r"\bcargo\s+(check|clippy|test|build|run)\b", line)
-        if m and "--locked" not in line and not has_valid_exception(lines, idx, today):
-            violations.append(
-                Violation(
-                    "R10-ci-locked",
-                    ".github/workflows/ci.yml",
-                    idx,
-                    f"`cargo {m.group(1)}` in CI must pass `--locked` so stale lockfiles fail instead of mutating",
+    for rel in (".github/workflows/ci.yml", "scripts/check.sh"):
+        target = root / rel
+        if not target.is_file():
+            continue
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+        for idx, line in enumerate(lines, start=1):
+            code = line.split("#", 1)[0]
+            if re.match(r"^\s*echo\b", code):
+                continue
+            m = re.search(r"\bcargo\s+(check|clippy|test|build|run)\b", code)
+            if m and "--locked" not in code and not has_valid_exception(lines, idx, today):
+                violations.append(
+                    Violation(
+                        "R10-ci-locked",
+                        rel,
+                        idx,
+                        f"`cargo {m.group(1)}` in {rel} must pass `--locked` so stale lockfiles fail instead of mutating",
+                    )
                 )
-            )
     return violations
 
 
