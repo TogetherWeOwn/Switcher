@@ -349,10 +349,14 @@ impl InstallPlan {
             return Ok(Vec::new());
         };
         let hb_path = self.state.join("hand-back.json");
-        if let Ok(bytes) = fs::read(&hb_path) {
-            let v: Value = serde_json::from_slice(&bytes)
-                .map_err(|_| Error::new(409, "invalid hand-back record"))?;
-            self.check_layout(&v)?;
+        match fs::read(&hb_path) {
+            Ok(bytes) => {
+                let v: Value = serde_json::from_slice(&bytes)
+                    .map_err(|_| Error::new(409, "invalid hand-back record"))?;
+                self.check_layout(&v)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
         }
         let mut preserved = Vec::new();
         for (path, expected) in &files {
@@ -530,6 +534,25 @@ impl InstallPlan {
                 }
             }
         };
+        let mut removed = Vec::new();
+        for path in &to_remove {
+            match fs::remove_file(path) {
+                Ok(()) => removed.push(path.clone()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => {
+                    for p in &removed {
+                        if let Some(t) = files.get(p).and_then(|v| v["link"].as_str()) {
+                            let _ = atomic_symlink(p, t);
+                        }
+                    }
+                    if transferred_auth {
+                        let _ = fs::remove_file(codex_home.join("auth.json"));
+                    }
+                    rollback_cfg();
+                    return Err(e.into());
+                }
+            }
+        }
         let write_marker = atomic_write(
             &marker,
             &serde_json::to_vec(&json!({
@@ -544,6 +567,11 @@ impl InstallPlan {
             0o600,
         );
         if let Err(e) = write_marker {
+            for p in &removed {
+                if let Some(t) = files.get(p).and_then(|v| v["link"].as_str()) {
+                    let _ = atomic_symlink(p, t);
+                }
+            }
             if transferred_auth {
                 let _ = fs::remove_file(codex_home.join("auth.json"));
             }
@@ -551,14 +579,6 @@ impl InstallPlan {
             return Err(e);
         }
         for path in to_remove {
-            match fs::remove_file(&path) {
-                Ok(()) => (),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                Err(e) => {
-                    let _ = self.save_manifest(&files);
-                    return Err(e.into());
-                }
-            }
             files.remove(&path);
         }
         self.save_manifest(&files)?;
@@ -599,8 +619,11 @@ impl InstallPlan {
         for (path_s, entry) in record["suspended"].as_object().into_iter().flatten() {
             let path = PathBuf::from(path_s);
             if let Some(target) = entry["link"].as_str() {
-                if fingerprint(&path)?.is_null() {
+                let cur = fingerprint(&path)?;
+                if cur.is_null() {
                     atomic_symlink(&path, target)?;
+                    files.insert(path, entry.clone());
+                } else if &cur == entry {
                     files.insert(path, entry.clone());
                 }
             }
