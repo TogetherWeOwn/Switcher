@@ -112,6 +112,20 @@ fn isolated_terminal_print_sdk_and_resume_keep_caller_data() {
             .unwrap();
         assert!(!conflict.status.success());
         assert!(String::from_utf8_lossy(&conflict.stderr).contains(CONFIG_DIR));
+        let stripped = profile.env_patch(Mode::Terminal, None).unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.env("ANTHROPIC_API_KEY", "caller-key")
+            .env("ANTHROPIC_AUTH_TOKEN", "caller-token")
+            .env("CLAUDE_CODE_OAUTH_TOKEN", "caller-oauth")
+            .env("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "9")
+            .args([
+                "-c",
+                "printf '%s|%s|%s|%s' \"${ANTHROPIC_API_KEY:-}\" \"${ANTHROPIC_AUTH_TOKEN:-}\" \"${CLAUDE_CODE_OAUTH_TOKEN:-}\" \"${CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR:-}\"",
+            ]);
+        stripped.apply(&mut cmd);
+        let stripped_out = cmd.output().unwrap();
+        assert!(stripped_out.status.success());
+        assert_eq!(stripped_out.stdout, b"|||");
         fs::write(dir.join("auth.json"), r#"{"loggedIn":false}"#).unwrap();
         fs::write(dir.join("signed-out"), "").unwrap();
         assert_eq!(

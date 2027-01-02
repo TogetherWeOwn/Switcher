@@ -91,6 +91,14 @@ impl Profile {
             return Ok(env);
         }
         env.set(CONFIG_DIR, self.checked_dir(caller)?);
+        for key in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+        ] {
+            env.unset(key);
+        }
         Ok(env)
     }
 

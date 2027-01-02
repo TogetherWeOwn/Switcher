@@ -129,6 +129,12 @@ pub struct StateStore {
     _writer_lock: File,
 }
 
+impl Drop for StateStore {
+    fn drop(&mut self) {
+        let _ = self._writer_lock.unlock();
+    }
+}
+
 impl StateStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();

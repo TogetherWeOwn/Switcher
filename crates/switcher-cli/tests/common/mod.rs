@@ -76,8 +76,12 @@ impl Instance {
             .read_line(&mut line)
             .unwrap();
         self.service = Some(child);
-        let ready: Value = serde_json::from_str(&line).unwrap();
-        self.addr = ready["addr"].as_str().unwrap().into();
+        let ready: Value = serde_json::from_str(&line)
+            .unwrap_or_else(|e| panic!("invalid ready JSON {line:?}: {e}"));
+        self.addr = ready["addr"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected listening addr, got: {ready}"))
+            .into();
         assert_ne!(self.addr, "127.0.0.1:0");
     }
 

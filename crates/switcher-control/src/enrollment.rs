@@ -21,6 +21,18 @@ fn native_dir(p: Provider) -> &'static str {
     }
 }
 
+fn spawn_login_in(home: &std::path::Path, p: Provider) -> Result<harness::Process> {
+    let mut cmd = harness::command(p, home)?;
+    let args: &[&str] = match p {
+        Provider::Codex | Provider::Antigravity | Provider::Copilot => &["login"],
+        Provider::Claude => &["auth", "login"],
+        Provider::Grok => &["login", "--device-auth"],
+        Provider::OpenCode | Provider::Gemini => &[],
+    };
+    cmd.args(args);
+    harness::Process::spawn(cmd, true)
+}
+
 fn spawn_login(db: &std::path::Path, p: Provider, id: &AccountId) -> Result<harness::Process> {
     use std::os::unix::fs::PermissionsExt;
     if matches!(id.as_str(), "." | "..") || id.as_str().contains('/') {
@@ -44,15 +56,7 @@ fn spawn_login(db: &std::path::Path, p: Provider, id: &AccountId) -> Result<harn
             builder.create(home.join(name))?;
         }
     }
-    let mut cmd = harness::command(p, &home)?;
-    let args: &[&str] = match p {
-        Provider::Codex | Provider::Antigravity | Provider::Copilot => &["login"],
-        Provider::Claude => &["auth", "login"],
-        Provider::Grok => &["login", "--device-auth"],
-        Provider::OpenCode | Provider::Gemini => &[],
-    };
-    cmd.args(args);
-    harness::Process::spawn(cmd, true)
+    spawn_login_in(&home, p)
 }
 
 // Show short sign-in instructions and device prompts only. Do not retain
@@ -256,11 +260,21 @@ impl Service {
         let p = login.provider;
         let binding = match &login.managed {
             Some(id) => {
-                let path = harness::profile_root(self.store.path())
-                    .join(p.as_str())
-                    .join(id.as_str());
-                harness::checked_profile(path).ok_or("unsafe login profile")?;
-                format!("harness:{}:{}", p.as_str(), id.as_str())
+                if let Some(existing_binding) = login
+                    .existing
+                    .as_ref()
+                    .and_then(|(eid, _)| self.store.binding(eid).ok().flatten())
+                    .filter(|b| b.starts_with("profile:"))
+                {
+                    self.profile_home(p, id)?;
+                    existing_binding
+                } else {
+                    let path = harness::profile_root(self.store.path())
+                        .join(p.as_str())
+                        .join(id.as_str());
+                    harness::checked_profile(path).ok_or("unsafe login profile")?;
+                    format!("harness:{}:{}", p.as_str(), id.as_str())
+                }
             }
             None => format!("local:login:{state}"),
         };
@@ -330,10 +344,11 @@ impl Service {
         let existing = if let Some(id) = account_id {
             let s = self.store.load_provider_state(provider)?;
             let a = s.account(&id).ok_or(StateError::NotFound)?;
-            if self
-                .store
-                .binding(&id)?
-                .is_some_and(|b| !b.starts_with("local:"))
+            if !managed
+                && self
+                    .store
+                    .binding(&id)?
+                    .is_some_and(|b| !b.starts_with("local:"))
             {
                 return Err(Error::new(
                     409,
@@ -349,11 +364,17 @@ impl Service {
             if self.logins.values().filter(|l| l.process.is_some()).count() >= 32 {
                 return Err(Error::new(409, "too many pending harness logins"));
             }
-            let id = match &existing {
-                Some((id, _)) => id.clone(),
-                None => AccountId::new(random_hex::<16>()?)?,
+            let (id, child) = match &existing {
+                Some((id, _)) => match self.profile_home(provider, id) {
+                    Ok(home) => (id.clone(), spawn_login_in(&home, provider)?),
+                    Err(_) => (id.clone(), spawn_login(self.store.path(), provider, id)?),
+                },
+                None => {
+                    let id = AccountId::new(random_hex::<16>()?)?;
+                    let child = spawn_login(self.store.path(), provider, &id)?;
+                    (id, child)
+                }
             };
-            let child = spawn_login(self.store.path(), provider, &id)?;
             (Some(id), Some(child))
         } else {
             (None, None)
