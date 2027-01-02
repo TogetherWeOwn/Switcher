@@ -463,6 +463,43 @@ pub(crate) fn inspect_config(home: &Path) -> Result<ConfigStatus> {
     })
 }
 
+pub(crate) fn install_config(home: &Path) -> Result<()> {
+    let lock = File::open(home)?;
+    lock.lock()?;
+    let path = home.join("config.toml");
+    let old = read_regular(&path)?;
+    let mut text = old.clone().unwrap_or_default();
+    let layout = Layout::parse(&text)?;
+    if layout.block.is_some() {
+        let _ = layout.backup.ok_or(CodexError::ConfigConflict)?;
+        if layout
+            .selector
+            .clone()
+            .is_some_and(|r| &text[r] == "\"switcher\"")
+        {
+            return Ok(());
+        }
+        return Err(CodexError::ConfigConflict.into());
+    }
+    let previous_selector = if let Some(range) = layout.selector {
+        let token = text[range.clone()].to_owned();
+        text.replace_range(range, "\"switcher\"");
+        Some(token)
+    } else {
+        text.insert_str(0, SELECT);
+        None
+    };
+    let backup = ConfigBackup {
+        previous_selector,
+        created_file: old.is_none(),
+    };
+    text.push('\n');
+    text.push_str(&backup.marker());
+    text.push_str(&provider_block(8787));
+    Layout::parse(&text)?;
+    replace_file(&path, old.as_deref(), Some(&text)).map_err(Into::into)
+}
+
 pub(crate) fn restore_config(home: &Path) -> Result<()> {
     remove_config(home, false).map_err(Into::into)
 }

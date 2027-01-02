@@ -113,6 +113,7 @@ fn systemctl(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 pub struct InstallPlan {
     home: PathBuf,
     prefix: PathBuf,
@@ -155,33 +156,80 @@ impl InstallPlan {
         self.state.join("hand-back.json").symlink_metadata().is_ok()
     }
 
-    fn recover_pending(&self) -> Result<()> {
-        let pending_path = self.state.join("install.pending");
-        let bytes = match fs::read(&pending_path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
-        let owned: BTreeMap<PathBuf, Value> = fs::read(self.state.join("install.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .and_then(|v| v["files"].as_object().cloned())
-            .map(|o| o.into_iter().map(|(k, v)| (PathBuf::from(k), v)).collect())
-            .unwrap_or_default();
-        if let Ok(paths) = serde_json::from_slice::<Vec<String>>(&bytes) {
-            for p in paths {
-                let path = PathBuf::from(p);
-                if !owned.contains_key(&path) {
-                    let _ = fs::remove_file(&path);
-                }
+    fn layout(&self) -> Value {
+        json!({"prefix": self.prefix, "units": self.units, "home": self.home})
+    }
+
+    fn check_layout(&self, v: &Value) -> Result<()> {
+        if v["schema"].as_u64() != Some(1) {
+            return Err(Error::new(409, "invalid lifecycle record"));
+        }
+        if let Some(layout) = v.get("layout") {
+            if layout != &self.layout() {
+                return Err(Error::new(
+                    409,
+                    "lifecycle record belongs to a different installation",
+                ));
             }
         }
-        let _ = fs::remove_file(pending_path);
         Ok(())
     }
 
+    fn lock_and_recover(&self) -> Result<fs::File> {
+        ensure_dir(&self.state, 0o700)?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(self.state.join("lifecycle.lock"))?;
+        lock.lock()?;
+        let pending_path = self.state.join("install.pending");
+        if let Ok(bytes) = fs::read(&pending_path) {
+            if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                match v["kind"].as_str() {
+                    Some("install") => {
+                        let owned = self.load_manifest()?.unwrap_or_default();
+                        for (p, expected) in v["files"].as_object().into_iter().flatten() {
+                            let path = PathBuf::from(p);
+                            if !owned.contains_key(&path)
+                                && fingerprint(&path).ok().as_ref() == Some(expected)
+                            {
+                                let _ = fs::remove_file(&path);
+                            }
+                        }
+                    }
+                    Some("update") => {
+                        if let (Some(bin), Some(bak), Some(mut files)) = (
+                            v["binary"].as_str().map(PathBuf::from),
+                            v["backup"].as_str().map(PathBuf::from),
+                            self.load_manifest()?,
+                        ) {
+                            let (new_fp, old_fp) = (&v["new_fp"], &v["old_fp"]);
+                            if fingerprint(&bin).ok().as_ref() == Some(new_fp)
+                                && fingerprint(&bak).ok().as_ref() == Some(old_fp)
+                            {
+                                files.insert(bak, old_fp.clone());
+                                files.insert(bin, new_fp.clone());
+                                self.save_manifest(&files)?;
+                            } else if fingerprint(&bin).ok().as_ref() == Some(old_fp)
+                                && fingerprint(&bak).ok().as_ref() == Some(old_fp)
+                                && !files.contains_key(&bak)
+                            {
+                                let _ = fs::remove_file(&bak);
+                            }
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            let _ = fs::remove_file(pending_path);
+        }
+        Ok(lock)
+    }
+
     fn load_manifest(&self) -> Result<Option<BTreeMap<PathBuf, Value>>> {
-        self.recover_pending()?;
         let bytes = match fs::read(self.state.join("install.json")) {
             Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -189,6 +237,7 @@ impl InstallPlan {
         };
         let v: Value = serde_json::from_slice(&bytes)
             .map_err(|_| Error::new(409, "invalid install manifest"))?;
+        self.check_layout(&v)?;
         let obj = v["files"]
             .as_object()
             .ok_or_else(|| Error::new(409, "invalid install manifest"))?;
@@ -207,7 +256,7 @@ impl InstallPlan {
             .collect();
         atomic_write(
             &self.state.join("install.json"),
-            &serde_json::to_vec(&json!({"schema": 1, "files": map}))?,
+            &serde_json::to_vec(&json!({"schema": 1, "layout": self.layout(), "files": map}))?,
             0o600,
         )
     }
@@ -235,6 +284,7 @@ impl InstallPlan {
     }
 
     pub fn install(&self, artifact: &Path, use_systemd: bool) -> Result<()> {
+        let _lock = self.lock_and_recover()?;
         if self.handed_back() {
             return Err(Error::new(409, "Switcher is handed back"));
         }
@@ -249,41 +299,40 @@ impl InstallPlan {
             ));
         }
         let unit = self.units.join("switcher.service");
-        let all_paths: Vec<PathBuf> = std::iter::once(binary.clone())
-            .chain(SHIM_NAMES.into_iter().map(|n| self.shim_dir().join(n)))
-            .chain(std::iter::once(unit.clone()))
-            .collect();
-        for path in &all_paths {
-            check_conflict(path, files.get(path))?;
-        }
-        let pending: Vec<String> = all_paths
-            .iter()
-            .filter(|p| !files.contains_key(*p))
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
         let target = path_text(&binary)?.to_owned();
         let unit_bytes = self.render_unit()?;
-        ensure_dir(&self.state, 0o700)?;
+        let link_fp = json!({"link": target, "sha256": sha256_hex(target.as_bytes())});
+        let unit_fp = json!({"file": sha256_hex(&unit_bytes), "mode": 0o644});
+        let planned: Vec<(PathBuf, Value)> = std::iter::once((binary.clone(), bin_fp.clone()))
+            .chain(
+                SHIM_NAMES
+                    .into_iter()
+                    .map(|n| (self.shim_dir().join(n), link_fp.clone())),
+            )
+            .chain(std::iter::once((unit.clone(), unit_fp.clone())))
+            .collect();
+        for (path, _) in &planned {
+            check_conflict(path, files.get(path))?;
+        }
+        let pending: BTreeMap<String, Value> = planned
+            .iter()
+            .filter(|(p, _)| !files.contains_key(p))
+            .map(|(p, fp)| (p.to_string_lossy().into_owned(), fp.clone()))
+            .collect();
         atomic_write(
             &self.state.join("install.pending"),
-            &serde_json::to_vec(&pending)?,
+            &serde_json::to_vec(&json!({"kind": "install", "files": pending}))?,
             0o600,
         )?;
         atomic_write(&binary, &bytes, 0o755)?;
         files.insert(binary, bin_fp);
-
-        let link_fp = json!({"link": target, "sha256": sha256_hex(target.as_bytes())});
         for name in SHIM_NAMES {
             let p = self.shim_dir().join(name);
             atomic_symlink(&p, &target)?;
             files.insert(p, link_fp.clone());
         }
-
         atomic_write(&unit, &unit_bytes, 0o644)?;
-        files.insert(
-            unit,
-            json!({"file": sha256_hex(&unit_bytes), "mode": 0o644}),
-        );
+        files.insert(unit, unit_fp);
         self.save_manifest(&files)?;
         let _ = fs::remove_file(self.state.join("install.pending"));
         if use_systemd {
@@ -293,6 +342,7 @@ impl InstallPlan {
     }
 
     pub fn uninstall(&self, use_systemd: bool) -> Result<Vec<PathBuf>> {
+        let _lock = self.lock_and_recover()?;
         let Some(files) = self.load_manifest()? else {
             return Ok(Vec::new());
         };
@@ -332,6 +382,7 @@ impl InstallPlan {
     }
 
     fn set_autostart(&self, enable: bool, use_systemd: bool) -> Result<&'static str> {
+        let _lock = self.lock_and_recover()?;
         if self.handed_back() {
             return Err(Error::new(409, "Switcher is handed back"));
         }
@@ -373,15 +424,16 @@ impl InstallPlan {
         codex_home: &Path,
         selected: Option<(&AccountId, &Path)>,
     ) -> Result<String> {
+        let _lock = self.lock_and_recover()?;
         let marker = self.state.join("hand-back.json");
         if self.handed_back() {
             let v: Value = serde_json::from_slice(&fs::read(&marker)?)?;
+            self.check_layout(&v)?;
             return Ok(v["codex_login"].as_str().unwrap_or("preserved").into());
         }
         let Some(mut files) = self.load_manifest()? else {
             return Err(Error::new(409, "Switcher is not installed"));
         };
-        // Validate and clean Codex config BEFORE removing any shims or autostart links.
         let config_path = codex_home.join("config.toml");
         let orig_cfg = fs::read(&config_path).ok().and_then(|bytes| {
             let mode = fs::metadata(&config_path).ok()?.permissions().mode() & 0o777;
@@ -395,32 +447,30 @@ impl InstallPlan {
                 setup::restore_config(codex_home)?;
             }
         }
+        let rollback_cfg = || {
+            if let Some((bytes, mode, _)) = &orig_cfg {
+                let _ = atomic_write(&config_path, bytes, *mode);
+            }
+        };
         let clean_cfg_fp = fingerprint(&config_path)?;
-        let config_backup = match orig_cfg {
-            Some((bytes, mode, fp)) if fp != clean_cfg_fp => {
-                let text = std::str::from_utf8(&bytes)
-                    .map_err(|_| Error::new(409, "invalid Codex config encoding"))?;
+        let config_backup = match &orig_cfg {
+            Some((bytes, mode, fp)) if fp != &clean_cfg_fp => {
+                let Ok(text) = std::str::from_utf8(bytes) else {
+                    rollback_cfg();
+                    return Err(Error::new(409, "invalid Codex config encoding"));
+                };
                 json!({"text": text, "mode": mode, "fingerprint": fp})
             }
             _ => Value::Null,
         };
-        let hb_plan = setup::hand_back(codex_home, selected.map(|(id, _)| id))?;
-        let mut suspended = BTreeMap::new();
-        for path in SHIM_NAMES
-            .into_iter()
-            .map(|n| self.shim_dir().join(n))
-            .chain(std::iter::once(
-                self.units.join("default.target.wants/switcher.service"),
-            ))
-        {
-            if let Some(expected) = files.get(&path) {
-                if &fingerprint(&path)? == expected {
-                    let _ = fs::remove_file(&path);
-                    suspended.insert(path.to_string_lossy().into_owned(), expected.clone());
-                    files.remove(&path);
-                }
+        let hb_plan = match setup::hand_back(codex_home, selected.map(|(id, _)| id)) {
+            Ok(plan) => plan,
+            Err(e) => {
+                rollback_cfg();
+                return Err(e);
             }
-        }
+        };
+        let mut transferred_auth = false;
         let outcome = match hb_plan {
             HandBack::PreserveExisting => "Preserved",
             HandBack::NoInstallation => "NoInstallation",
@@ -431,24 +481,48 @@ impl InstallPlan {
                     .ok()
                     .filter(|b| !b.is_empty())
                 {
-                    let mut f = OpenOptions::new()
+                    let res = OpenOptions::new()
                         .create_new(true)
                         .write(true)
                         .mode(0o600)
-                        .open(codex_home.join("auth.json"))?;
-                    f.write_all(&bytes)?;
-                    f.sync_all()?;
+                        .open(codex_home.join("auth.json"))
+                        .and_then(|mut f| {
+                            f.write_all(&bytes)?;
+                            f.sync_all()
+                        });
+                    if let Err(e) = res {
+                        let _ = fs::remove_file(codex_home.join("auth.json"));
+                        rollback_cfg();
+                        return Err(e.into());
+                    }
+                    transferred_auth = true;
                     "Transferred"
                 } else {
                     "NoFileLogin"
                 }
             }
         };
-        ensure_dir(&self.state, 0o700)?;
-        atomic_write(
+        let mut to_remove = Vec::new();
+        let mut suspended = BTreeMap::new();
+        for path in SHIM_NAMES
+            .into_iter()
+            .map(|n| self.shim_dir().join(n))
+            .chain(std::iter::once(
+                self.units.join("default.target.wants/switcher.service"),
+            ))
+        {
+            if let Some(expected) = files.get(&path) {
+                if &fingerprint(&path)? == expected {
+                    suspended.insert(path.to_string_lossy().into_owned(), expected.clone());
+                    to_remove.push(path);
+                }
+            }
+        }
+        let write_marker = atomic_write(
             &marker,
             &serde_json::to_vec(&json!({
                 "schema": 1,
+                "layout": self.layout(),
                 "codex_home": codex_home,
                 "suspended": suspended,
                 "codex_config": clean_cfg_fp,
@@ -456,12 +530,24 @@ impl InstallPlan {
                 "codex_login": outcome,
             }))?,
             0o600,
-        )?;
+        );
+        if let Err(e) = write_marker {
+            if transferred_auth {
+                let _ = fs::remove_file(codex_home.join("auth.json"));
+            }
+            rollback_cfg();
+            return Err(e);
+        }
+        for path in to_remove {
+            let _ = fs::remove_file(&path);
+            files.remove(&path);
+        }
         self.save_manifest(&files)?;
         Ok(outcome.into())
     }
 
     fn reenable(&self, codex_home: &Path) -> Result<()> {
+        let _lock = self.lock_and_recover()?;
         if !self.handed_back() {
             return Ok(());
         }
@@ -470,6 +556,15 @@ impl InstallPlan {
         };
         let marker = self.state.join("hand-back.json");
         let record: Value = serde_json::from_slice(&fs::read(&marker)?)?;
+        self.check_layout(&record)?;
+        if let Some(recorded_home) = record.get("codex_home").and_then(Value::as_str) {
+            if Some(recorded_home) != codex_home.to_str() {
+                return Err(Error::new(
+                    409,
+                    "hand-back belongs to a different Codex home",
+                ));
+            }
+        }
         if let Some(backup) = record.get("config_backup").filter(|v| v.is_object()) {
             let config_path = codex_home.join("config.toml");
             if fingerprint(&config_path)? == record["codex_config"] {
@@ -478,6 +573,8 @@ impl InstallPlan {
                     .ok_or_else(|| Error::new(409, "invalid Codex config backup"))?;
                 let mode = backup["mode"].as_u64().unwrap_or(0o600) as u32 & 0o777;
                 atomic_write(&config_path, text.as_bytes(), mode)?;
+            } else {
+                setup::install_config(codex_home)?;
             }
         }
         for (path_s, entry) in record["suspended"].as_object().into_iter().flatten() {
@@ -494,6 +591,7 @@ impl InstallPlan {
     }
 
     fn update(&self, dir: &Path, key_path: &Path, install: bool) -> Result<Value> {
+        let _lock = self.lock_and_recover()?;
         let Some(mut files) = self.load_manifest()? else {
             return Err(Error::new(409, "Switcher is not installed"));
         };
@@ -552,11 +650,24 @@ impl InstallPlan {
             }
             let backup = binary.with_file_name("switcher.prev");
             check_conflict(&backup, files.get(&backup))?;
+            let new_fp = json!({"file": digest, "mode": 0o755});
+            atomic_write(
+                &self.state.join("install.pending"),
+                &serde_json::to_vec(&json!({
+                    "kind": "update",
+                    "binary": binary,
+                    "new_fp": new_fp,
+                    "backup": backup,
+                    "old_fp": current_fp,
+                }))?,
+                0o600,
+            )?;
             atomic_write(&backup, &fs::read(&binary)?, 0o755)?;
             atomic_write(&binary, &artifact, 0o755)?;
             files.insert(backup, current_fp);
-            files.insert(binary, json!({"file": digest, "mode": 0o755}));
+            files.insert(binary, new_fp);
             self.save_manifest(&files)?;
+            let _ = fs::remove_file(self.state.join("install.pending"));
             installed = true;
         }
         Ok(
@@ -756,15 +867,23 @@ mod tests {
             managed_cfg
         );
         assert!(plan.uninstall(false).unwrap().is_empty());
-        // Simulated interrupted install recovers cleanly on retry.
-        fs::write(plan.binary(), b"partial").unwrap();
+        // Simulated interrupted install recovers only fingerprint-matched files (never user replacements).
+        let partial = b"partial";
+        atomic_write(&plan.binary(), partial, 0o755).unwrap();
+        let partial_fp = json!({"file": sha256_hex(partial), "mode": 0o755});
         fs::write(
             plan.state.join("install.pending"),
-            serde_json::to_vec(&vec![plan.binary().to_string_lossy().into_owned()]).unwrap(),
+            serde_json::to_vec(&json!({"kind": "install", "files": {plan.binary().to_string_lossy().into_owned(): partial_fp}})).unwrap(),
         )
         .unwrap();
         plan.install(&artifact, false).unwrap();
         assert_eq!(fs::read(plan.binary()).unwrap(), b"bin");
+        // Different prefix must be rejected by layout validation.
+        let other = InstallPlan {
+            prefix: dir.join(".other"),
+            ..plan.clone()
+        };
+        assert!(other.load_manifest().is_err());
         assert!(plan.uninstall(false).unwrap().is_empty());
         fs::remove_dir_all(dir).unwrap();
     }

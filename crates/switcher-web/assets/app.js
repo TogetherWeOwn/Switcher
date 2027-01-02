@@ -1,9 +1,5 @@
 const $ = s => document.querySelector(s), all = s => [...document.querySelectorAll(s)];
-export const providers = {
-  claude: "Claude", codex: "Codex", antigravity: "Antigravity", grok: "Grok",
-  opencode: "OpenCode Go", gemini: "Gemini", copilot: "GitHub Copilot"
-};
-
+export const providers = { claude: "Claude", codex: "Codex", antigravity: "Antigravity", grok: "Grok", opencode: "OpenCode Go", gemini: "Gemini", copilot: "GitHub Copilot" };
 export function el(tag, text, className) {
   const n = document.createElement(tag);
   if (text != null) n.textContent = text;
@@ -11,19 +7,14 @@ export function el(tag, text, className) {
   return n;
 }
 export function button(text, action, className) {
-  const n = el("button", text, className);
-  n.type = "button"; n.onclick = action;
-  return n;
+  const n = el("button", text, className); n.type = "button"; n.onclick = action; return n;
 }
 function banner(message = "", error = false) {
   const n = $("#banner");
   ($("#confirm[open]") || $("#settings[open] > .heading") || $("dialog[open]") || $("#notifications")).prepend(n);
   n.hidden = !message; n.classList.toggle("error", error); n.textContent = message;
 }
-class ApiError extends Error {
-  constructor(status, message) { super(message); this.status = status; }
-}
-
+class ApiError extends Error { constructor(status, message) { super(message); this.status = status; } }
 async function api(path, method = "GET", data, signal) {
   const headers = data ? { "Content-Type": "application/json" } : {};
   const token = path === "auth/login" ? data.token : sessionStorage.getItem("switcher.session");
@@ -43,22 +34,14 @@ async function api(path, method = "GET", data, signal) {
   }
   return result;
 }
-async function optional(path, signal) {
-  try { return await api(path, "GET", undefined, signal); }
-  catch (e) { if (e.status === 404) return null; throw e; }
-}
-
+const optional = (path, signal) => api(path, "GET", undefined, signal).catch(e => { if (e.status === 404) return null; throw e; });
 let requestSeq = 0, timer, controller, snapshot, compactCard, retry = 0, busy = false, stopped = false, tab = "accounts", login;
-function invalidate() { requestSeq++; clearTimeout(timer); controller?.abort(); }
-export function connection(text, online = false) {
-  $("#connection").textContent = text; $("#connection").classList.toggle("online", online);
-}
-
+const invalidate = () => { requestSeq++; clearTimeout(timer); controller?.abort(); };
+export const connection = (text, online = false) => { $("#connection").textContent = text; $("#connection").classList.toggle("online", online); };
 async function refresh() {
   invalidate();
   if (document.hidden || busy || stopped) return;
-  const seq = requestSeq;
-  controller = new AbortController();
+  const seq = requestSeq; controller = new AbortController();
   const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]);
   try {
     if ($("#groups")) {
@@ -69,18 +52,13 @@ async function refresh() {
     const render = await readView(signal);
     if (seq !== requestSeq) return;
     if (retry) banner();
-    render?.();
-    retry = 0; connection("Local", true);
+    render?.(); retry = 0; connection("Local", true);
   } catch (error) {
     if (seq !== requestSeq) return;
-    retry = Math.min(30000, retry ? retry * 2 : 1000);
-    connection("Retrying", false);
+    retry = Math.min(30000, retry ? retry * 2 : 1000); connection("Retrying", false);
     banner(error instanceof ApiError ? error.message : `Service disconnected. Retrying in ${retry / 1000}s…`, true);
-  } finally {
-    if (seq === requestSeq) timer = setTimeout(refresh, retry || (tab === "load" || login ? 3000 : 10000));
-  }
+  } finally { if (seq === requestSeq) timer = setTimeout(refresh, retry || (tab === "load" || login ? 3000 : 10000)); }
 }
-
 async function mutate(task, success = "Saved") {
   if (busy || stopped) return;
   invalidate(); busy = true; document.body.setAttribute("aria-busy", "true"); banner("Working…");
@@ -91,33 +69,21 @@ async function mutate(task, success = "Saved") {
   } finally { busy = false; document.body.removeAttribute("aria-busy"); refresh(); }
 }
 const write = (path, data = {}, method = "POST") => api(path, method, data, AbortSignal.timeout(12000));
-
 function confirmAction(title, message, label, action) {
   if (busy || $("#confirm").open) return;
   $("#question").textContent = title; $("#consequence").textContent = message; $("#proceed").textContent = label;
-  $("#proceed").onclick = () => { $("#confirm").close(); action(); };
-  $("#confirm").showModal();
+  $("#proceed").onclick = () => { $("#confirm").close(); action(); }; $("#confirm").showModal();
 }
-function quit() {
-  confirmAction("Quit Switcher?", "This stops the local service and closes pending logins.", "Quit", () =>
-    mutate(async () => {
-      await write("quit"); stopped = true; $("dialog[open]")?.close();
-      connection("Stopped", false); $("#groups").replaceChildren();
-    }, "Switcher stopped. You can close this window."));
-}
-
+const quit = () => confirmAction("Quit Switcher?", "This stops the local service and closes pending logins.", "Quit", () =>
+  mutate(async () => { await write("quit"); stopped = true; $("dialog[open]")?.close(); connection("Stopped", false); $("#groups").replaceChildren(); }, "Switcher stopped. You can close this window."));
 export const accountPath = a => "accounts/" + encodeURIComponent(a.id);
 export function activate(a) {
   const use = button(a.active ? "Active" : "Activate", () => mutate(async () => {
-    use.disabled = true;
-    try { await write(accountPath(a) + "/activate"); }
-    catch (e) { use.disabled = false; throw e; }
+    use.disabled = true; try { await write(accountPath(a) + "/activate"); } catch (e) { use.disabled = false; throw e; }
   }, "Account selected"), a.active ? "selected" : "primary");
-  use.disabled = a.inactive || a.active;
-  return use;
+  use.disabled = a.inactive || a.active; return use;
 }
-export const inactive = a => button(a.inactive ? "Reactivate" : "Make inactive", () =>
-  mutate(() => write(accountPath(a) + "/inactive", { inactive: !a.inactive })));
+export const inactive = a => button(a.inactive ? "Reactivate" : "Make inactive", () => mutate(() => write(accountPath(a) + "/inactive", { inactive: !a.inactive })));
 export const localTime = s => new Date(s * 1000).toLocaleString(undefined, {
   month: "short", day: "numeric", hour: "numeric", minute: "2-digit"
 });
@@ -552,36 +518,30 @@ function initAccess() {
 function initSettings() {
   renderSettings();
   $("#open-settings").onclick = () => { $("#settings").showModal(); refresh(); };
-  $("#import-logs").onclick = () => mutate(() => write("tokens/refresh"), "Local log import complete");
   $("#check-update").onclick = () => mutate(async () => {
     const r = await write("update/check");
     $("#release").textContent = r.version + (r.available ? " available" : " installed");
   }, "Signature verified");
-  $("#install-update").onclick = () => confirmAction("Install signed update?",
-    "Replace the installed binary with the verified local bundle. Restart to use the new version.", "Install",
-    () => mutate(() => write("update", { confirmed: true }), "Installation checked"));
-  $("#test-codex").onclick = () => mutate(() => write("cli-setup/codex/test"), "Codex identity and rate limits verified");
-  $("#enable-codex").onclick = () => mutate(() => write("cli-setup/codex/install"));
-  $("#restore-codex").onclick = () => confirmAction("Restore Codex?",
-    "Undo managed config edits and stop overriding CODEX_HOME on new launches.", "Restore",
-    () => mutate(() => write("cli-setup/codex/restore")));
-  $("#agy-local").onclick = () => mutate(() => write("antigravity/local/mode", { mode: "local" }));
-  $("#agy-multi").onclick = () => confirmAction("Use multiple profiles?",
-    "Allow the selected profile to control new Antigravity launches.", "Enable",
-    () => mutate(() => write("antigravity/local/mode", { mode: "multi", confirmed: true })));
-  $("#agy-sync").onclick = () => mutate(() => write("antigravity/local/sync"));
-  $("#agy-off").onclick = () => mutate(() => write("antigravity/local/disable"));
+  for (const [id, path, body, msg] of [
+    ["import-logs", "tokens/refresh", {}, "Local log import complete"],
+    ["test-codex", "cli-setup/codex/test", {}, "Codex identity and rate limits verified"],
+    ["enable-codex", "cli-setup/codex/install", {}],
+    ["agy-local", "antigravity/local/mode", { mode: "local" }],
+    ["agy-sync", "antigravity/local/sync", {}],
+    ["agy-off", "antigravity/local/disable", {}],
+  ]) $("#" + id).onclick = () => mutate(() => write(path, body), msg);
+  for (const [id, title, desc, label, path, body, msg] of [
+    ["install-update", "Install signed update?", "Replace the installed binary with the verified local bundle. Restart to use the new version.", "Install", "update", { confirmed: true }, "Installation checked"],
+    ["restore-codex", "Restore Codex?", "Undo managed config edits and stop overriding CODEX_HOME on new launches.", "Restore", "cli-setup/codex/restore", {}],
+    ["agy-multi", "Use multiple profiles?", "Allow the selected profile to control new Antigravity launches.", "Enable", "antigravity/local/mode", { mode: "multi", confirmed: true }],
+  ]) $("#" + id).onclick = () => confirmAction(title, desc, label, () => mutate(() => write(path, body), msg));
   initPower(); initPins(); initAccess();
   const lock = allSessions => mutate(async () => {
     await write(allSessions ? "auth/sessions" : "auth/logout", {}, allSessions ? "DELETE" : "POST");
     sessionStorage.removeItem("switcher.session"); location.replace("/login");
   }, "Locked");
-  $("#logout").onclick = () => lock(false);
-  $("#revoke-all").onclick = () => lock(true);
-  $("#preferences").onchange = e => {
-    if (busy) return renderSettings();
-    mutate(() => write("settings", { [e.target.name]: e.target.checked }, "PATCH"));
-  };
+  $("#logout").onclick = () => lock(false); $("#revoke-all").onclick = () => lock(true);
+  $("#preferences").onchange = e => busy ? renderSettings() : mutate(() => write("settings", { [e.target.name]: e.target.checked }, "PATCH"));
   $("#skill").onsubmit = e => {
     e.preventDefault();
     const action = e.submitter.value, dir = $("#directory").value.trim();
@@ -602,29 +562,16 @@ export function table(rows, empty) {
 }
 function renderUsage(data) {
   const measure = $("#measure").value, by = $("#breakdown").value;
-  const rows = data?.[by]?.map(i => {
-    let v = i[measure];
-    if (Number.isFinite(v)) v = v.toLocaleString(undefined, measure === "cost" ? { style: "currency", currency: "USD" } : {});
-    return [i[by] ?? i.date ?? i.name, v];
-  });
-  $("#ledger").replaceChildren(el("h2", $("#breakdown").selectedOptions[0].text + " · " + $("#measure").selectedOptions[0].text),
-    table(rows, "No usage collected for this range yet."));
+  const rows = data?.[by]?.map(i => [i[by] ?? i.date ?? i.name, Number.isFinite(i[measure]) ? i[measure].toLocaleString(undefined, measure === "cost" ? { style: "currency", currency: "USD" } : {}) : i[measure]]);
+  $("#ledger").replaceChildren(el("h2", $("#breakdown").selectedOptions[0].text + " · " + $("#measure").selectedOptions[0].text), table(rows, "No usage collected for this range yet."));
 }
 function renderInsights(data, limits) {
-  const panels = [
-    ["Archive totals", data?.totals], ["Activity", data?.activity], ["Streaks", data?.streaks],
-    ["Heatmap", data?.heatmap], ["Busiest hours", data?.hours], ["Model use", data?.models],
-    ["Burn rate", limits?.burn_rate], ["Forecast", limits?.forecast], ["Drain", limits?.drain],
-    ["Reset history", data?.resets], ["Switch history", data?.switches]
-  ];
+  const panels = [["Archive totals", data?.totals], ["Activity", data?.activity], ["Streaks", data?.streaks], ["Heatmap", data?.heatmap], ["Busiest hours", data?.hours], ["Model use", data?.models], ["Burn rate", limits?.burn_rate], ["Forecast", limits?.forecast], ["Drain", limits?.drain], ["Reset history", data?.resets], ["Switch history", data?.switches]];
   $("#history").replaceChildren(...panels.map(([title, value]) => {
     const card = el("article", null, "card"); card.append(el("h2", title));
     if (title === "Heatmap" && value?.length) {
       const map = el("div", null, "heatmap");
-      for (const d of value) {
-        const cell = el("span", d.count ?? "–");
-        cell.title = d.date; cell.classList.toggle("filled", d.count > 0); map.append(cell);
-      }
+      for (const d of value) { const cell = el("span", d.count ?? "–"); cell.title = d.date; cell.classList.toggle("filled", d.count > 0); map.append(cell); }
       card.append(map);
     } else if (Array.isArray(value)) card.append(table(value.map(i => [i.date ?? i.label, i.value]), "No activity recorded"));
     else if (value && typeof value === "object") card.append(table(Object.entries(value), "No data collected"));
@@ -636,9 +583,7 @@ function machine(title, r) {
   const card = el("article", null, "card machine"); card.append(el("h2", title));
   const metrics = [["CPU", r?.cpu], ["Memory", r?.memory], ["GPU", r?.gpu]];
   if ($("#layout").value === "peak") metrics.sort((a, b) => (b[1] ?? -1) - (a[1] ?? -1));
-  for (const [label, v] of metrics) {
-    const row = meter(label, v); if (Number.isFinite(v)) row.dataset.percent = v; card.append(row);
-  }
+  for (const [label, v] of metrics) { const row = meter(label, v); if (Number.isFinite(v)) row.dataset.percent = v; card.append(row); }
   return card;
 }
 function renderLoad(host, fleet, apps, peers) {
@@ -646,10 +591,7 @@ function renderLoad(host, fleet, apps, peers) {
   machines.dataset.layout = layout === "auto" ? (machines.clientWidth >= 640 && cards.length < 3 ? "rings" : "rows") : layout;
   machines.replaceChildren(machine("This computer", host), ...cards);
   if (!cards.length) machines.append(machine("Fleet · awaiting reports", null));
-  if ($("#apps").open) {
-    const rows = [...(apps?.apps || []), ...(peers?.apps || [])].map(a => [a.name, Number.isFinite(a.cpu) ? a.cpu + "% CPU" : "Unknown"]);
-    $("#programs").replaceChildren(table(rows, "Per-app readings unavailable"));
-  }
+  if ($("#apps").open) $("#programs").replaceChildren(table([...(apps?.apps || []), ...(peers?.apps || [])].map(a => [a.name, Number.isFinite(a.cpu) ? a.cpu + "% CPU" : "Unknown"]), "Per-app readings unavailable"));
 }
 
 async function readView(signal) {
@@ -661,24 +603,18 @@ async function readView(signal) {
   if ($("#unlock")) {
     const status = await get("auth/status");
     return () => {
-      $("#access").textContent = !status ? "Password protection unavailable on this local service."
-        : status.locked ? "Use your private state.db.token file or the local password if configured." : "Unlocked";
+      $("#access").textContent = !status ? "Password protection unavailable on this local service." : status.locked ? "Use your private state.db.token file or the local password if configured." : "Unlocked";
       $("#unlock").hidden = !status?.locked; $("#add").hidden = !!status?.locked;
     };
   }
   if ($("#settings")?.open) {
-    const [awake, autostart, update, setup, handback, agy, remote, phone, relay] = await Promise.all([
-      get("awake"), get("autostart"), get("update"), get("cli-setup"), get("handback"),
-      get("antigravity/local"), get("remote"), get("phone"), readPins(get)
-    ]);
+    const [awake, autostart, update, setup, handback, agy, remote, phone, relay] = await Promise.all(["awake", "autostart", "update", "cli-setup", "handback", "antigravity/local", "remote", "phone"].map(get).concat(readPins(get)));
     return () => {
       if (!$("#settings").open) return;
       renderPower(awake, autostart); renderPins(relay); renderAccess(remote, phone);
       $("#setup-status").textContent = "Codex · " + setup.codex + (setup.managed_profiles ? " · Managed profiles" : " · Native launch");
       $("#handback").textContent = handback.handed_back ? "Re-enable management" : "Hand back";
-      $("#handback").onclick = () => confirmAction($("#handback").textContent + "?",
-        handback.handed_back ? "Restore managed launchers." : "Suspend launchers and restore native configuration. An eligible selected file login may be transferred if the native login is missing.",
-        "Continue", () => mutate(() => write("handback", { enabled: !handback.handed_back, confirmed: true })));
+      $("#handback").onclick = () => confirmAction($("#handback").textContent + "?", handback.handed_back ? "Restore managed launchers." : "Suspend launchers and restore native configuration. An eligible selected file login may be transferred if the native login is missing.", "Continue", () => mutate(() => write("handback", { enabled: !handback.handed_back, confirmed: true })));
       $("#agy-status").textContent = "Antigravity · " + agy.mode + (agy.usage ? " · " + agy.usage.status_line : "");
       $("#update").textContent = update?.status || "Update status unavailable";
     };
@@ -690,8 +626,7 @@ async function readView(signal) {
     return () => renderInsights(...data);
   }
   if (tab === "load") {
-    const paths = ["system", "system/fleet"];
-    if ($("#apps").open && !document.hidden) paths.push("system/apps", "system/fleet/apps");
+    const paths = ["system", "system/fleet"].concat($("#apps").open && !document.hidden ? ["system/apps", "system/fleet/apps"] : []);
     const data = await Promise.all(paths.map(get));
     return () => renderLoad(...data);
   }
@@ -732,14 +667,8 @@ export function start(card) {
   if ($("#accounts")) initDashboard();
   if ($("#quit")) $("#quit").onclick = quit;
   if ($("#refresh")) $("#refresh").onclick = refresh;
-  for (const c of all("[data-close]")) c.onclick = () => {
-    if (busy) return;
-    if (login && c.closest("#enroll")) return endLogin("cancel");
-    c.closest("dialog").close();
-  };
-  document.addEventListener("click", e => {
-    if (e.detail > 1 && e.target.closest(".account button, #proceed, #begin, #finish, #quit")) { e.preventDefault(); e.stopPropagation(); }
-  }, true);
+  for (const c of all("[data-close]")) c.onclick = () => { if (!busy) login && c.closest("#enroll") ? endLogin("cancel") : c.closest("dialog").close(); };
+  document.addEventListener("click", e => { if (e.detail > 1 && e.target.closest(".account button, #proceed, #begin, #finish, #quit")) { e.preventDefault(); e.stopPropagation(); } }, true);
   document.addEventListener("visibilitychange", refresh);
   window.addEventListener("focus", refresh); window.addEventListener("online", refresh);
   window.addEventListener("pageshow", e => { if (e.persisted) refresh(); });
