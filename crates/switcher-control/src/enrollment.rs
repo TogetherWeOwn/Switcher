@@ -2,10 +2,6 @@ use super::*;
 use local_file::random_hex;
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::DirBuilderExt;
-use switcher_harness_providers::{
-    opencode::{KeyInput, OpenCodeGo},
-    HarnessAdapter,
-};
 
 const MAX_CLOSED_LOGINS: usize = 64;
 
@@ -208,11 +204,8 @@ impl Service {
         if p == Provider::OpenCode {
             let root = harness::private_root(self.store.path())?;
             let id = AccountId::new(random_hex::<16>()?)?;
-            let profile = OpenCodeGo::profile(&root, id.clone())
-                .map_err(|_| Error::new(409, "cannot create private OpenCode profile"))?;
-            OpenCodeGo::enroll_key(&profile, KeyInput::Web(key))
-                .map_err(|e| Error::new(400, e.to_string()))?;
-            self.save_account(p, id.clone(), email, &profile.binding_ref(), None)?;
+            let binding = adapters::enroll_opencode_key(&root, &id, key)?;
+            self.save_account(p, id.clone(), email, &binding, None)?;
             return self.account_view(p, &id);
         }
         // Other providers still use synthetic identities for offline enrollment.

@@ -105,7 +105,6 @@ pub(super) fn statusline(other: bool) -> Result<Value> {
             .map_err(failure)?
             .as_secs() as i64,
     );
-    let usage =
-        switcher_harness_antigravity::observe::Usage::parse(&input, at, other).map_err(failure)?;
-    Ok(json!(usage.status_line()))
+    let line = switcher_control::antigravity_statusline(&input, at, other).map_err(failure)?;
+    Ok(json!(line))
 }

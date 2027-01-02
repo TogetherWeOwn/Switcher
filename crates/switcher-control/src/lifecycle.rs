@@ -1,5 +1,6 @@
 //! Linux installation, systemd autostart, Codex setup/hand-back, and signed updates.
 use super::*;
+use crate::codex::{self as setup, ConfigStatus, HandBack};
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -9,7 +10,6 @@ use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::{env, io};
-use switcher_harness_codex::setup::{self, ConfigStatus, HandBack};
 
 const UNIT: &str = include_str!("../../../packaging/systemd/switcher.service");
 const SHIM_NAMES: [&str; 8] = [
