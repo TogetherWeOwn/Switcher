@@ -1,0 +1,14 @@
+# Enforced on all production code (`cargo clippy --workspace --lib --bins --locked -- -D warnings`).
+# Each rule points to the single-owner Switcher API that prevents the recurring mistake class.
+disallowed-methods = [
+  { path = "std::fs::write", reason = "use switcher_core::StagedFile::write for atomic explicit-mode publication (immune to restrictive umask)" },
+  { path = "std::fs::File::lock", reason = "use switcher_core::FileLock so flock unlocks explicitly on Drop before fork/exec fd inheritance" },
+  { path = "std::fs::File::try_lock", reason = "use switcher_core::FileLock so flock unlocks explicitly on Drop before fork/exec fd inheritance" },
+  { path = "std::fs::File::lock_shared", reason = "use switcher_core::FileLock so flock unlocks explicitly on Drop before fork/exec fd inheritance" },
+  { path = "std::fs::File::try_lock_shared", reason = "use switcher_core::FileLock so flock unlocks explicitly on Drop before fork/exec fd inheritance" },
+  { path = "std::process::Command::output", reason = "use bounded subprocess execution (harness::Process) with an explicit deadline" },
+  { path = "std::process::Command::status", reason = "use bounded subprocess execution (harness::run_bounded_status) with an explicit deadline" },
+  { path = "std::net::TcpStream::connect", reason = "provider calls must originate in the official harness (AGENTS.md); only switcher_control::http may open management/peer sockets" },
+  { path = "std::net::TcpStream::connect_timeout", reason = "provider calls must originate in the official harness (AGENTS.md); only switcher_control::http may open management/peer sockets" },
+  { path = "std::net::UdpSocket::bind", reason = "provider calls must originate in the official harness (AGENTS.md); avoid raw sockets outside switcher_control::http" },
+]

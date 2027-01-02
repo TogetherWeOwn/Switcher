@@ -941,4 +941,53 @@ mod tests {
         assert!(plan.uninstall(false).unwrap().is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn lifecycle_rejects_missing_layout_unreadable_handback_and_keeps_failed_uninstall_ownership() {
+        let dir = std::env::temp_dir().join(format!(
+            "switcher-life-fault-{}",
+            random_hex::<8>().unwrap()
+        ));
+        let plan = InstallPlan {
+            home: dir.clone(),
+            prefix: dir.join(".local"),
+            units: dir.join(".config/systemd/user"),
+            state: dir.join(".local/state/switcher/lifecycle"),
+        };
+        let artifact = dir.join("artifact");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&artifact, b"bin").unwrap();
+        plan.install(&artifact, false).unwrap();
+
+        // Missing layout field in install.json must be rejected (c78ab13 -> 195b505).
+        let orig_manifest = fs::read(plan.state.join("install.json")).unwrap();
+        fs::write(
+            plan.state.join("install.json"),
+            serde_json::to_vec(&json!({"schema": 1, "files": {}})).unwrap(),
+        )
+        .unwrap();
+        assert!(plan.load_manifest().is_err());
+        fs::write(plan.state.join("install.json"), &orig_manifest).unwrap();
+
+        // Unreadable hand-back.json (directory at marker path) must fail uninstall instead of skipping (195b505 -> 6839b28).
+        let hb_path = plan.state.join("hand-back.json");
+        fs::create_dir(&hb_path).unwrap();
+        assert!(plan.uninstall(false).is_err());
+        assert!(plan.state.join("install.json").is_file());
+        fs::remove_dir(&hb_path).unwrap();
+
+        // Failed removal during uninstall retains failed paths in install.json instead of dropping ownership.
+        let bin_dir = plan.binary().parent().unwrap().to_path_buf();
+        fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let err = plan.uninstall(false);
+        fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(err.is_err());
+        let remaining = plan.load_manifest().unwrap().expect("manifest retained");
+        assert!(remaining.contains_key(&plan.binary()));
+
+        // Retrying uninstall after fixing permissions finishes cleanly.
+        assert!(plan.uninstall(false).unwrap().is_empty());
+        assert!(!plan.state.join("install.json").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

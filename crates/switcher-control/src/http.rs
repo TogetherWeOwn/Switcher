@@ -623,6 +623,7 @@ fn accept_connection<T>(mut accept: impl FnMut() -> io::Result<T>) -> io::Result
     }
 }
 
+#[allow(clippy::disallowed_methods)]
 pub(super) fn send_json(
     addr: SocketAddr,
     method: &str,
