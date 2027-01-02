@@ -73,12 +73,11 @@ pub fn launch_env(
     {
         return Ok(None);
     }
-    let Some(id) = reader.read_selection(p).map_err(invalid)?.active else {
+    let selection = reader.read_selection(p).map_err(invalid)?;
+    let Some(id) = selection.active else {
         return Ok(None);
     };
-    let binding = reader
-        .read_selection(p)
-        .map_err(invalid)?
+    let binding = selection
         .binding_ref
         .ok_or("managed account is missing its profile binding")?;
     if binding.starts_with("local:") {
@@ -449,7 +448,7 @@ impl Probe {
                 r.native = limits.account_id;
                 r.plan = limits.plan;
                 r.windows = limits.windows;
-                r.credit = limits.available_credit;
+                r.credit = limits.available_credits.into_iter().next();
             }
             Provider::Claude => {
                 let bytes = report(

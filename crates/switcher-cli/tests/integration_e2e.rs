@@ -55,6 +55,12 @@ impl Instance {
     fn api(&self, method: &str, path: &str, body: Value, status: u16) -> Value {
         serde_json::from_str(&self.http(method, path, &self.token(), "", &body, status)).unwrap()
     }
+    fn get(&self, path: &str, status: u16) -> Value {
+        self.api("GET", path, Value::Null, status)
+    }
+    fn post(&self, path: &str, body: Value, status: u16) -> Value {
+        self.api("POST", path, body, status)
+    }
 
     fn seed(&self, accounts: &[(Provider, &str)]) {
         let mut db = StateStore::open(self.dir.join("state.db")).unwrap();
@@ -110,23 +116,25 @@ fn unified_service_browser_phone_hub_and_stopped_shim() {
         &Value::Null,
         403,
     );
-    let response: Value = serde_json::from_str(&s.http(
+    let raw = s.http(
         "POST",
         "/api/auth/login",
         &s.token(),
         &origin,
         &json!({}),
         200,
-    ))
-    .unwrap();
-    let session = response["session"].as_str().unwrap();
+    );
+    let session = serde_json::from_str::<Value>(&raw).unwrap()["session"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert!(s
-        .http("GET", "/api/state", session, "", &Value::Null, 200)
+        .http("GET", "/api/state", &session, "", &Value::Null, 200)
         .contains("alpha"));
     s.http(
         "PATCH",
         "/api/settings",
-        session,
+        &session,
         &origin,
         &json!({"compact_accounts":true}),
         200,
@@ -135,12 +143,12 @@ fn unified_service_browser_phone_hub_and_stopped_shim() {
     s.http(
         "POST",
         "/api/auth/logout",
-        session,
+        &session,
         &origin,
         &json!({}),
         200,
     );
-    s.http("GET", "/api/state", session, "", &Value::Null, 401);
+    s.http("GET", "/api/state", &session, "", &Value::Null, 401);
     for (name, key) in [
         ("load", "memory"),
         ("insights", "totals"),
@@ -234,26 +242,23 @@ fn unified_service_browser_phone_hub_and_stopped_shim() {
     s.ok(&["phone", "revoke", id, "--yes"]);
     s.http("GET", "/phone/api/state", token, "", &Value::Null, 403);
     assert_eq!(
-        s.api("GET", "/v0/management/auth-files", Value::Null, 200)["files"][0]["id"],
+        s.get("/v0/management/auth-files", 200)["files"][0]["id"],
         "alpha"
     );
     assert_eq!(
-        s.api(
-            "POST",
+        s.post(
             "/v0/management/reset-quota",
             json!({"account_id":"alpha"}),
             200
         )["local_exhaustion_cleared"],
         true
     );
-    s.api(
-        "POST",
+    s.post(
         "/v0/management/api-call",
         json!({"account_id":"alpha","operation":"quota","url":"forbidden"}),
         403,
     );
-    s.api(
-        "POST",
+    s.post(
         "/v0/management/api-call",
         json!({"account_id":"alpha","operation":"quota"}),
         409,
@@ -329,33 +334,26 @@ fn utilities_local_pairing_archive_and_desktop() {
     fs::write(logs.join("test.jsonl"),concat!(r#"{"type":"assistant","timestamp":"2020-07-15T07:11:12Z","sessionId":"fixture","requestId":"req","message":{"id":"m1","model":"offline","usage":{"input_tokens":10,"output_tokens":5}}}"#,"\n")).unwrap();
     for added in [1, 0] {
         assert_eq!(
-            s.api("POST", "/api/tokens/refresh", json!({}), 200)["added_records"],
+            s.post("/api/tokens/refresh", json!({}), 200)["added_records"],
             added
-        )
+        );
     }
     assert_eq!(
         s.ok(&["insights", "--range", "all"])["totals"]["tokens"],
         15
     );
     assert_eq!(
-        s.api("GET", "/api/tokens/ledgers", Value::Null, 200)["ledgers"][0]["computer"],
+        s.get("/api/tokens/ledgers", 200)["ledgers"][0]["computer"],
         "lab"
     );
-    s.api("GET", "/api/insights/codex-days", Value::Null, 200);
-    s.api(
-        "POST",
-        "/api/desktop-relay/scopes",
-        json!({"scope":"sample"}),
-        200,
-    );
-    s.api(
-        "POST",
+    s.get("/api/insights/codex-days", 200);
+    s.post("/api/desktop-relay/scopes", json!({"scope":"sample"}), 200);
+    s.post(
         "/api/desktop-relay/scopes/sample/sessions/x/account",
         json!({"account_id":"abc"}),
         200,
     );
-    s.api(
-        "POST",
+    s.post(
         "/api/claude/sync",
         json!({"confirmed":true,"sessions":{"x":"local-ref"}}),
         200,
@@ -364,16 +362,14 @@ fn utilities_local_pairing_archive_and_desktop() {
     s.start();
     assert_eq!(s.ok(&["desktop"])["scopes"][0]["sessions"]["x"], "abc");
     for action in ["configure", "start", "restart-desktop"] {
-        s.api(
-            "POST",
+        s.post(
             &format!("/api/desktop-relay/{action}"),
             json!({"confirmed":true}),
             409,
         );
     }
     for action in ["restore", "stop"] {
-        s.api(
-            "POST",
+        s.post(
             &format!("/api/desktop-relay/{action}"),
             json!({"confirmed":true}),
             200,
@@ -381,7 +377,7 @@ fn utilities_local_pairing_archive_and_desktop() {
     }
     let scope = "/api/desktop-relay/scopes/sample";
     let pin = format!("{scope}/conversations/y/account");
-    s.api("POST", &pin, json!({"account_id":"xyz"}), 200);
+    s.post(&pin, json!({"account_id":"xyz"}), 200);
     s.api("DELETE", &pin, json!({}), 200);
     s.api(
         "DELETE",
@@ -488,26 +484,16 @@ for line in sys.stdin:
     assert_eq!(view["credit_id"], "one");
     assert_eq!(view["profile_ready"], true);
     let mut confirmation = json!({"confirmed":true,"quota_revision":view["quota_revision"],"account_revision":view["account_revision"]});
-    s.api(
-        "POST",
-        "/api/accounts/alpha/use-reset",
-        confirmation.clone(),
-        400,
-    );
+    s.post("/api/accounts/alpha/use-reset", confirmation.clone(), 400);
     confirmation["credit_id"] = json!("another");
-    s.api("POST", "/api/accounts/alpha/use-reset", confirmation, 409);
+    s.post("/api/accounts/alpha/use-reset", confirmation, 409);
     assert_eq!(
-        s.api(
-            "POST",
-            "/v0/management/quota",
-            json!({"account_id":"alpha"}),
-            200
-        )["windows"][0]["used_percent"],
+        s.post("/v0/management/quota", json!({"account_id":"alpha"}), 200)["windows"][0]
+            ["used_percent"],
         71
     );
     assert_eq!(
-        s.api(
-            "POST",
+        s.post(
             "/v0/management/api-call",
             json!({"account_id":"alpha","operation":"quota"}),
             200
@@ -515,14 +501,12 @@ for line in sys.stdin:
         71
     );
     assert_eq!(s.ok(&["forecast"])["forecast"][0]["remaining"], 29);
-    s.api(
-        "POST",
+    s.post(
         "/api/accounts/alpha/use-reset",
         json!({"confirmed":true}),
         400,
     );
-    s.api(
-        "POST",
+    s.post(
         "/api/accounts/alpha/use-reset",
         json!({"confirmed":true,"quota_revision":0,"account_revision":0,"credit_id":"one"}),
         409,

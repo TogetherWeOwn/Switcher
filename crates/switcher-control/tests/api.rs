@@ -46,23 +46,23 @@ fn raw(addr: SocketAddr, method: &str, path: &str, headers: &str) -> u16 {
     response.split_whitespace().nth(1).unwrap().parse().unwrap()
 }
 
-#[test]
-fn loopback_host_origin_and_framing() {
+fn start_server(f: &Fixture) -> (SocketAddr, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
+    let token = LocalToken::load_or_create(&f.db()).unwrap();
+    let service = Service::new(f.store());
+    (
+        addr,
+        thread::spawn(move || serve(listener, service, token).unwrap()),
+    )
+}
+
+#[test]
+fn loopback_host_origin_and_framing() {
     let fixture = Fixture::new("loopback");
     let db = fixture.db();
-    let token = LocalToken::load_or_create(&db).unwrap();
+    let (addr, thread) = start_server(&fixture);
     let auth = fs::read_to_string(db.with_added_extension("token")).unwrap();
-    let server_db = db.clone();
-    let thread = thread::spawn(move || {
-        serve(
-            listener,
-            Service::new(StateStore::open(server_db).unwrap()),
-            token,
-        )
-        .unwrap();
-    });
     let host = format!("Host: {addr}\r\nAuthorization: Bearer {auth}");
     assert_eq!(
         raw(addr, "GET", "/api/state", "Host: attacker.invalid"),
@@ -85,35 +85,14 @@ fn loopback_host_origin_and_framing() {
             "http://127.0.0.1:1",
             "https://localhost",
         ] {
-            assert_eq!(
-                raw(
-                    addr,
-                    method,
-                    "/api/quit",
-                    &format!("{host}\r\nOrigin: {origin}\r\nContent-Type: application/json")
-                ),
-                403
-            );
+            let hdr = format!("{host}\r\nOrigin: {origin}\r\nContent-Type: application/json");
+            assert_eq!(raw(addr, method, "/api/quit", &hdr), 403);
         }
     }
-    assert_eq!(
-        raw(
-            addr,
-            "POST",
-            "/api/quit",
-            &format!("{host}\r\nOrigin: http://{addr}\r\nTransfer-Encoding: chunked")
-        ),
-        400
-    );
-    assert_eq!(
-        raw(
-            addr,
-            "POST",
-            "/api/providers/codex/hide",
-            &format!("{host}\r\nOrigin: http://{addr}")
-        ),
-        200
-    );
+    let te = format!("{host}\r\nOrigin: http://{addr}\r\nTransfer-Encoding: chunked");
+    assert_eq!(raw(addr, "POST", "/api/quit", &te), 400);
+    let ok = format!("{host}\r\nOrigin: http://{addr}");
+    assert_eq!(raw(addr, "POST", "/api/providers/codex/hide", &ok), 200);
     let status = request(addr, &db, "GET", "/api/state", &Value::Null).unwrap();
     assert_eq!(status["providers"][1]["hidden"], true);
     request(addr, &db, "POST", "/api/quit", &json!({})).unwrap();
@@ -125,7 +104,7 @@ fn local_auth_protects_reads_mutations_and_shutdown() {
     let fixture = Fixture::new("auth");
     let db = fixture.db();
     let token_path = db.with_added_extension("token");
-    let token = LocalToken::load_or_create(&db).unwrap();
+    let (addr, server) = start_server(&fixture);
     let value = fs::read(&token_path).unwrap();
     assert_eq!(value.len(), 64);
     assert_eq!(
@@ -133,23 +112,11 @@ fn local_auth_protects_reads_mutations_and_shutdown() {
         0o600
     );
     assert!(LocalToken::load_or_create(&db).is_ok());
-    assert!(fs::read(&token_path).unwrap() == value);
+    assert_eq!(fs::read(&token_path).unwrap(), value);
     let second_db = fixture.0.join("other.db");
     assert!(LocalToken::load_or_create(&second_db).is_ok());
     let other = fs::read_to_string(second_db.with_added_extension("token")).unwrap();
-    assert!(other.as_bytes() != value);
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server_db = db.clone();
-    let server = thread::spawn(move || {
-        serve(
-            listener,
-            Service::new(StateStore::open(server_db).unwrap()),
-            token,
-        )
-        .unwrap();
-    });
+    assert_ne!(other.as_bytes(), value);
     let host = format!("Host: {addr}\r\nContent-Type: application/json");
     for (method, path) in [
         ("GET", "/api/state"),
@@ -291,8 +258,7 @@ fn lookup_and_atomic_patches_preserve_state_on_errors() {
             )
             .unwrap();
         assert_eq!(account["provider"], provider);
-        assert!(account["usage"].is_null());
-        assert!(!account.to_string().contains("fixture"));
+        assert!(account["usage"].is_null() && !account.to_string().contains("fixture"));
     }
     for selector in [email, "shared"] {
         assert_eq!(
@@ -303,14 +269,15 @@ fn lookup_and_atomic_patches_preserve_state_on_errors() {
         );
     }
     let path = format!("/api/accounts/codex:{email}");
-    let account = s
-        .handle(
+    assert_eq!(
+        s.handle(
             "PATCH",
             &path,
-            &json!({"reserve_limit":20,"auto_use_fable":true}),
+            &json!({"reserve_limit":20,"auto_use_fable":true})
         )
-        .unwrap();
-    assert_eq!(account["provider"], "codex");
+        .unwrap()["provider"],
+        "codex"
+    );
     let before = s.handle("GET", "/api/state", &json!({})).unwrap();
     for patch in [
         json!({"reserve_limit":96}),
@@ -560,17 +527,6 @@ fn reauthentication_retains_policy_and_late_completion_cannot_resurrect() {
     );
 }
 
-fn start_server(f: &Fixture) -> (SocketAddr, thread::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let token = LocalToken::load_or_create(&f.db()).unwrap();
-    let service = Service::new(f.store());
-    (
-        addr,
-        thread::spawn(move || serve(listener, service, token).unwrap()),
-    )
-}
-
 fn browser(addr: SocketAddr, endpoint: &str, token: &str, body: Value, status: u16) -> Value {
     let mut socket = TcpStream::connect(addr).unwrap();
     socket
@@ -604,13 +560,14 @@ fn password_lifecycle_and_atomic_device_rotation() {
     let (addr, server) = start_server(&f);
     let path = f.db().with_added_extension("token");
     let token = fs::read_to_string(&path).unwrap();
-    let password = json!({"new_password":"long passphrase"});
+    let pw = json!({"new_password":"long passphrase"});
+    let b = |a, e, t, body, st| browser(a, e, t, body, st);
     assert_eq!(
-        browser(addr, "auth/status", "", Value::Null, 200),
+        b(addr, "auth/status", "", Value::Null, 200),
         json!({"locked":true,"password_enabled":false})
     );
-    browser(addr, "auth/password", "", password.clone(), 401);
-    browser(
+    b(addr, "auth/password", "", pw.clone(), 401);
+    b(
         addr,
         "auth/password",
         &token,
@@ -618,10 +575,10 @@ fn password_lifecycle_and_atomic_device_rotation() {
         400,
     );
     assert_eq!(
-        browser(addr, "auth/password", &token, password, 200)["password_enabled"],
+        b(addr, "auth/password", &token, pw, 200)["password_enabled"],
         true
     );
-    browser(addr, "quit", &token, json!({}), 200);
+    b(addr, "quit", &token, json!({}), 200);
     server.join().unwrap();
     let hash = f
         .store()
@@ -629,16 +586,18 @@ fn password_lifecycle_and_atomic_device_rotation() {
         .unwrap()
         .remove("auth.password_hash")
         .unwrap();
-    assert!(hash.starts_with("$argon2id$"));
-    assert!(hash.split('$').nth(4).unwrap().len() >= 22);
-    assert!(!hash.contains("long passphrase"));
+    assert!(
+        hash.starts_with("$argon2id$")
+            && hash.split('$').nth(4).unwrap().len() >= 22
+            && !hash.contains("long passphrase")
+    );
     let (addr, server) = start_server(&f);
     assert_eq!(
-        browser(addr, "auth/status", "", Value::Null, 200),
+        b(addr, "auth/status", "", Value::Null, 200),
         json!({"locked":true,"password_enabled":true})
     );
-    browser(addr, "auth/login", "", json!({"password":"bad"}), 403);
-    let login = browser(
+    b(addr, "auth/login", "", json!({"password":"bad"}), 403);
+    let login = b(
         addr,
         "auth/login",
         "",
@@ -648,34 +607,34 @@ fn password_lifecycle_and_atomic_device_rotation() {
     let session = login["session"].as_str().unwrap();
     assert_eq!(session.len(), 64);
     assert_eq!(
-        browser(addr, "auth/status", session, Value::Null, 200)["locked"],
+        b(addr, "auth/status", session, Value::Null, 200)["locked"],
         false
     );
-    assert!(!browser(addr, "state", session, Value::Null, 200)
+    assert!(!b(addr, "state", session, Value::Null, 200)
         .to_string()
         .contains(&hash));
-    browser(
+    b(
         addr,
         "auth/password",
         session,
         json!({"current_password":"wrong","new_password":"new passphrase"}),
         403,
     );
-    browser(
+    b(
         addr,
         "auth/password",
         session,
         json!({"current_password":"long passphrase","new_password":"new passphrase"}),
         200,
     );
-    browser(
+    b(
         addr,
         "auth/disable",
         session,
         json!({"current_password":"new passphrase"}),
         400,
     );
-    browser(
+    b(
         addr,
         "auth/disable",
         session,
@@ -683,7 +642,7 @@ fn password_lifecycle_and_atomic_device_rotation() {
         403,
     );
     assert_eq!(
-        browser(
+        b(
             addr,
             "auth/disable",
             session,
@@ -692,16 +651,16 @@ fn password_lifecycle_and_atomic_device_rotation() {
         )["password_enabled"],
         false
     );
-    browser(
+    b(
         addr,
         "auth/login",
         "",
         json!({"password":"new passphrase"}),
         401,
     );
-    browser(addr, "auth/rotate-device-token", session, json!({}), 400);
+    b(addr, "auth/rotate-device-token", session, json!({}), 400);
     assert_eq!(
-        browser(
+        b(
             addr,
             "auth/rotate-device-token",
             session,
@@ -711,15 +670,15 @@ fn password_lifecycle_and_atomic_device_rotation() {
         true
     );
     let fresh = fs::read_to_string(&path).unwrap();
-    assert!(fresh != token && fresh.len() == 64 && fresh.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(fresh != token && fresh.len() == 64 && fresh.bytes().all(|x| x.is_ascii_hexdigit()));
     assert_eq!(
         fs::metadata(path).unwrap().permissions().mode() & 0o777,
         0o600
     );
     for obsolete in [session, &token] {
-        browser(addr, "state", obsolete, Value::Null, 401);
+        b(addr, "state", obsolete, Value::Null, 401);
     }
-    browser(addr, "state", &fresh, Value::Null, 200);
+    b(addr, "state", &fresh, Value::Null, 200);
     request(addr, &f.db(), "POST", "/api/quit", &json!({})).unwrap();
     server.join().unwrap();
 }

@@ -4,49 +4,35 @@ import {
   meter, providers, resetConfirmation, table, usage
 } from "./app.js";
 
-const $ = selector => document.querySelector(selector);
-const tokenKey = "switcher.phone";
-const idKey = "switcher.phone.id";
-let token = sessionStorage.getItem(tokenKey);
-let tab = "accounts";
-let requestSeq = 0;
-let timer, controller, lastView;
-let busy = false;
+const $ = s => document.querySelector(s);
+const tokenKey = "switcher.phone", idKey = "switcher.phone.id";
+let token = sessionStorage.getItem(tokenKey), tab = "accounts", requestSeq = 0, timer, controller, lastView, busy = false;
 
 function message(text = "", error = false) {
-  $("#banner").hidden = !text;
-  $("#banner").classList.toggle("error", error);
-  $("#banner").textContent = text;
+  const b = $("#banner");
+  b.hidden = !text; b.classList.toggle("error", error); b.textContent = text;
 }
-
-function invalidate() {
-  requestSeq++;
-  controller?.abort();
-  clearTimeout(timer);
-}
+function invalidate() { requestSeq++; controller?.abort(); clearTimeout(timer); }
 
 function showPairing() {
   invalidate();
   const id = sessionStorage.getItem(idKey);
   $("#views").hidden = $("#refresh").hidden = true;
   $("#pair").hidden = false;
-  $("#waiting").hidden = !token;
+  $("#waiting").hidden = $("#forget").hidden = !token;
   $("#request-access").hidden = !!token;
-  $("#forget").hidden = !token;
   $("#device-id").textContent = id || "";
   $("#waiting p").hidden = !id;
   connection(token ? "Pending" : "Unpaired");
   lastView = null;
-  for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
-  for (const node of document.querySelectorAll("#views .grid, #programs")) node.replaceChildren();
+  for (const d of document.querySelectorAll("dialog[open]")) d.close();
+  for (const n of document.querySelectorAll("#views .grid, #programs")) n.replaceChildren();
 }
 
 function remember(value, id) {
   token = value;
-  if (value) sessionStorage.setItem(tokenKey, value);
-  else sessionStorage.removeItem(tokenKey);
-  if (id) sessionStorage.setItem(idKey, id);
-  else sessionStorage.removeItem(idKey);
+  value ? sessionStorage.setItem(tokenKey, value) : sessionStorage.removeItem(tokenKey);
+  id ? sessionStorage.setItem(idKey, id) : sessionStorage.removeItem(idKey);
   showPairing();
 }
 
@@ -76,10 +62,7 @@ function failure(error) {
     if (/pending/i.test(error.message)) {
       showPairing();
       message("Waiting for approval. Check again after the host approves this device.");
-    } else {
-      remember(null);
-      message(error.message, true);
-    }
+    } else { remember(null); message(error.message, true); }
     return;
   }
   message(error.status ? error.message : "No reply. Check the connection and refresh before retrying.", true);
@@ -89,9 +72,8 @@ function edit(account) {
   $("#policy .address").textContent = account.email || account.id;
   $("#reserve").value = account.reserve ?? 0;
   $("#end-date").value = account.end_date || "";
-  $("#edit").onsubmit = event => {
-    event.preventDefault();
-    $("#policy").close();
+  $("#edit").onsubmit = e => {
+    e.preventDefault(); $("#policy").close();
     write(accountPath(account), {reserve: Number($("#reserve").value), end_date: $("#end-date").value}, "PATCH");
   };
   $("#policy").showModal();
@@ -101,21 +83,15 @@ function confirmReset(account) {
   const reset = resetConfirmation(account);
   $("#confirm .address").textContent = account.email || account.id;
   $("#consequence").textContent = reset.message;
-  $("#proceed").onclick = () => {
-    $("#confirm").close();
-    write(accountPath(account) + "/use-reset", reset.data);
-  };
+  $("#proceed").onclick = () => { $("#confirm").close(); write(accountPath(account) + "/use-reset", reset.data); };
   $("#confirm").showModal();
 }
 
 function accountCard(account) {
-  const path = accountPath(account);
-  const card = el("article", null, account.active ? "card account active" : "card account");
-  const heading = el("div", null, "heading");
-  const name = identity(account);
+  const path = accountPath(account), card = el("article", null, account.active ? "card account active" : "card account");
+  const heading = el("div", null, "heading"), name = identity(account);
   name.append(el("small", (providers[account.provider] || account.provider) + " · " + (account.plan || "Plan unknown")));
-  const activate = button(account.active ? "Active" : "Activate", () => write(path + "/activate"),
-    account.active ? "selected" : "primary");
+  const activate = button(account.active ? "Active" : "Activate", () => write(path + "/activate"), account.active ? "selected" : "primary");
   activate.disabled = account.active || account.inactive;
   heading.append(name, activate);
   const actions = el("div", null, "actions");
@@ -136,37 +112,33 @@ function panel(title, rows) {
 }
 
 function renderUsage(data) {
-  const tokens = row => row.tokens?.toLocaleString();
-  const usd = row => row.cost?.toLocaleString(undefined, {style:"currency", currency:"USD"});
-  const totals = data.totals || {};
-  const cards = [panel("Last 30 days", [["Tokens", tokens(totals)], ["Cost", usd(totals)]])];
-  for (const [key, title] of [["provider","Provider"], ["daily","Daily"], ["model","Model"], ["computer","Computer"]]) {
+  const tokens = r => r.tokens?.toLocaleString();
+  const usd = r => r.cost?.toLocaleString(undefined, {style: "currency", currency: "USD"});
+  const totals = data.totals || {}, cards = [panel("Last 30 days", [["Tokens", tokens(totals)], ["Cost", usd(totals)]])];
+  for (const [key, title] of [["provider", "Provider"], ["daily", "Daily"], ["model", "Model"], ["computer", "Computer"]]) {
     const rows = data[key] || [];
-    if (rows.length) cards.push(panel(title, rows.map(row =>
-      [row[key] ?? row.date, (tokens(row) ?? "Unknown") + " tokens · " + (usd(row) ?? "Unpriced")])));
+    if (rows.length) cards.push(panel(title, rows.map(r => [r[key] ?? r.date, (tokens(r) ?? "Unknown") + " tokens · " + (usd(r) ?? "Unpriced")])));
   }
   $("#ledger").replaceChildren(...cards);
 }
 
 function renderLimits(data) {
-  const cards = data.forecast.map(pool => panel(pool.label, [
-    ["Remaining (points)", pool.remaining], ["Burn per hour", pool.burn_per_hour?.toLocaleString()],
-    ["Depletion", Number.isFinite(pool.value) ? localTime(pool.value) : pool.value],
-    ["Next reset", pool.next_reset == null ? null : localTime(pool.next_reset)]
+  const cards = data.forecast.map(p => panel(p.label, [
+    ["Remaining (points)", p.remaining], ["Burn per hour", p.burn_per_hour?.toLocaleString()],
+    ["Depletion", Number.isFinite(p.value) ? localTime(p.value) : p.value],
+    ["Next reset", p.next_reset == null ? null : localTime(p.next_reset)]
   ]));
-  if (!cards.length) cards.push(el("p", "No observed limits yet."));
-  $("#forecast").replaceChildren(...cards);
+  $("#forecast").replaceChildren(...(cards.length ? cards : [el("p", "No observed limits yet.")]));
 }
 
 function renderLoad(fleet, programs) {
-  const machines = [fleet.local, ...fleet.hosts].filter(Boolean).map(host => {
-    const card = el("article", null, "card machine");
-    card.append(el("h2", host.name), meter("CPU", host.cpu), meter("Memory", host.memory), meter("GPU", host.gpu));
-    return card;
+  const machines = [fleet.local, ...fleet.hosts].filter(Boolean).map(h => {
+    const c = el("article", null, "card machine");
+    c.append(el("h2", h.name), meter("CPU", h.cpu), meter("Memory", h.memory), meter("GPU", h.gpu));
+    return c;
   });
   $("#machines").replaceChildren(...machines);
-  if (programs) $("#programs").replaceChildren(table(programs.apps?.map(app =>
-    [app.name, app.cpu == null ? null : app.cpu + "% CPU"]), "No app readings yet"));
+  if (programs) $("#programs").replaceChildren(table(programs.apps?.map(a => [a.name, a.cpu == null ? null : a.cpu + "% CPU"]), "No app readings yet"));
 }
 
 async function refresh() {
@@ -175,20 +147,18 @@ async function refresh() {
   const seq = requestSeq;
   controller = new AbortController();
   const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]);
-  const get = path => request(path, "GET", undefined, signal);
   try {
     const paths = {
       accounts: ["state"], usage: ["tokens"], limits: ["insights/limits"],
       load: $("#apps").open ? ["system/fleet", "system/apps"] : ["system/fleet"]
     };
-    const data = await Promise.all(paths[tab].map(get));
+    const data = await Promise.all(paths[tab].map(p => request(p, "GET", undefined, signal)));
     if (seq !== requestSeq) return;
     const view = JSON.stringify([tab, data]);
     if (view !== lastView) {
       if (tab === "accounts") {
         const cards = data[0].accounts.map(accountCard);
-        if (!cards.length) cards.push(el("p", "No accounts yet."));
-        $("#cards").replaceChildren(...cards);
+        $("#cards").replaceChildren(...(cards.length ? cards : [el("p", "No accounts yet.")]));
       } else if (tab === "usage") renderUsage(data[0]);
       else if (tab === "limits") renderLimits(data[0]);
       else renderLoad(...data);
@@ -210,59 +180,36 @@ async function refresh() {
 
 async function write(path, data = {}, method = "POST") {
   if (busy) return;
-  invalidate();
-  busy = true;
-  document.body.setAttribute("aria-busy", "true");
-  message("Working…");
+  invalidate(); busy = true; document.body.setAttribute("aria-busy", "true"); message("Working…");
   try {
     const result = await request(path, method, data, AbortSignal.timeout(12000));
-    if (path === "/api/phone/access") {
-      remember(result.token, result.id);
-      message("Access requested");
-    } else {
-      message(path.endsWith("/use-reset") ? "Reset requested" : "Saved");
-    }
-  } catch (error) {
-    failure(error);
-  } finally {
-    busy = false;
-    document.body.removeAttribute("aria-busy");
+    if (path === "/api/phone/access") { remember(result.token, result.id); message("Access requested"); }
+    else message(path.endsWith("/use-reset") ? "Reset requested" : "Saved");
+  } catch (error) { failure(error); }
+  finally {
+    busy = false; document.body.removeAttribute("aria-busy");
     if ($("#pair").hidden) refresh();
   }
 }
 
 initAppearance();
-initTabs(selected => {
-  tab = selected;
-  message();
-  refresh();
-});
-$("#device").onsubmit = event => {
-  event.preventDefault();
+initTabs(s => { tab = s; message(); refresh(); });
+$("#device").onsubmit = e => {
+  e.preventDefault();
   if (busy) return;
-  const value = $("#device-token").value.trim();
-  $("#device-token").value = "";
-  if (!value) return;
-  remember(value);
-  refresh();
+  const v = $("#device-token").value.trim(); $("#device-token").value = "";
+  if (v) { remember(v); refresh(); }
 };
-$("#request-access").onclick = () => write("/api/phone/access", {request:true});
-$("#forget").onclick = () => {
-  if (busy) return;
-  remember(null);
-  message();
-};
+$("#request-access").onclick = () => write("/api/phone/access", {request: true});
+$("#forget").onclick = () => { if (!busy) { remember(null); message(); } };
 $("#check-access").onclick = $("#refresh").onclick = refresh;
 $("#refresh-tokens").onclick = () => write("tokens/refresh");
 $("#refresh-all").onclick = () => write("usage/refresh");
-$("#apps").ontoggle = () => {
-  if (!$("#apps").open) $("#programs").replaceChildren();
-  refresh();
-};
-for (const close of document.querySelectorAll("[data-close]")) close.onclick = () => close.closest("dialog").close();
+$("#apps").ontoggle = () => { if (!$("#apps").open) $("#programs").replaceChildren(); refresh(); };
+for (const c of document.querySelectorAll("[data-close]")) c.onclick = () => c.closest("dialog").close();
 document.addEventListener("visibilitychange", refresh);
 window.addEventListener("online", refresh);
 window.addEventListener("pagehide", invalidate);
-window.addEventListener("pageshow", event => { if (event.persisted) refresh(); });
+window.addEventListener("pageshow", e => { if (e.persisted) refresh(); });
 showPairing();
 if (!sessionStorage.getItem(idKey)) refresh();

@@ -3,24 +3,28 @@ use crate::{local_file, Error, Result};
 use serde_json::{json, Value};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::ops::Range;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use switcher_core::launch::EnvPatch;
 use switcher_core::{AccountId, Percent, PlanTier, Timestamp, UsageWindow, WindowKind};
 
 const MAX_FRAME: u64 = 1024 * 1024;
+const SELECT: &str = "model_provider = \"switcher\"\n";
 const HEADER: &str = "[model_providers.switcher]";
+const MARK: &str = "# switcher-codex-v1 ";
+const LEGACY_BACKUP: &str = ".switcher-legacy.json";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RateLimits {
     pub account_id: Option<String>,
     pub plan: PlanTier,
     pub windows: Vec<UsageWindow>,
-    pub available_credit: Option<String>,
+    pub available_credits: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -34,6 +38,7 @@ pub(crate) enum CodexError {
     IdentityMismatch,
     UnauthorizedReset,
     ReceiptUnknown,
+    ConfigConflict,
 }
 
 impl From<io::Error> for CodexError {
@@ -71,7 +76,7 @@ pub(crate) enum ResetOutcome {
 
 pub(crate) struct AppServer {
     child: Child,
-    requests: SyncSender<Value>,
+    stdin: ChildStdin,
     messages: Receiver<std::result::Result<Value, CodexError>>,
     timeout: Duration,
     next_id: u64,
@@ -102,25 +107,17 @@ impl AppServer {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let mut stdin = child.stdin.take().unwrap();
+        let stdin = child.stdin.take().unwrap();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let (requests, rx) = sync_channel::<Value>(2);
         let (tx, messages) = sync_channel(8);
         let mut server = Self {
             child,
-            requests,
+            stdin,
             messages,
             timeout,
             next_id: 1,
             native_account_id,
         };
-        thread::Builder::new().spawn(move || {
-            for message in rx {
-                if writeln!(stdin, "{message}").is_err() {
-                    break;
-                }
-            }
-        })?;
         thread::Builder::new().spawn(move || loop {
             let mut line = Vec::new();
             let frame = stdout.by_ref().take(MAX_FRAME).read_until(b'\n', &mut line);
@@ -143,10 +140,11 @@ impl AppServer {
         if !init.is_object() {
             return Err(CodexError::Protocol);
         }
-        server
-            .requests
-            .try_send(json!({"jsonrpc":"2.0","method":"initialized"}))
-            .map_err(|_| CodexError::Disconnected)?;
+        writeln!(
+            server.stdin,
+            r#"{{"jsonrpc":"2.0","method":"initialized"}}"#
+        )
+        .map_err(|_| CodexError::Disconnected)?;
         Ok(server)
     }
 
@@ -154,9 +152,12 @@ impl AppServer {
         let id = self.next_id;
         self.next_id += 1;
         let start = Instant::now();
-        self.requests
-            .try_send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
-            .map_err(|_| CodexError::Disconnected)?;
+        writeln!(
+            self.stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+        )
+        .map_err(|_| CodexError::Disconnected)?;
         let response = loop {
             let Some(left) = self.timeout.checked_sub(start.elapsed()) else {
                 break Err(CodexError::Timeout);
@@ -261,25 +262,26 @@ impl AppServer {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
         let summary = &lim["rateLimitResetCredits"];
-        let available_credit = if summary["availableCount"].as_u64() == Some(0) {
-            None
+        let available_credits = if summary["availableCount"].as_u64() == Some(0) {
+            Vec::new()
         } else {
             summary["credits"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .find(|row| {
+                .filter(|row| {
                     row["status"] == "available"
                         && row["resetType"] == "codexRateLimits"
                         && row["expiresAt"].as_i64().is_none_or(|t| t > now)
                 })
-                .and_then(|row| non_empty(&row["id"]))
+                .filter_map(|row| non_empty(&row["id"]))
+                .collect()
         };
         Ok(RateLimits {
             account_id,
             plan,
             windows,
-            available_credit,
+            available_credits,
         })
     }
 
@@ -300,7 +302,7 @@ impl AppServer {
         if limits.account_id.as_deref() != Some(native_account_id) {
             return Err(CodexError::IdentityMismatch);
         }
-        if limits.available_credit.as_deref() != Some(credit_id) {
+        if !limits.available_credits.iter().any(|id| id == credit_id) {
             return Err(CodexError::UnauthorizedReset);
         }
         let reply = self
@@ -373,21 +375,46 @@ fn parse_bucket(
     ))
 }
 
-fn is_regular(path: &Path) -> Result<bool> {
+fn is_regular(path: &Path) -> std::result::Result<bool, CodexError> {
     match path.symlink_metadata() {
         Ok(m) if m.is_file() && m.nlink() == 1 => Ok(true),
-        Ok(_) => Err(CodexError::UnsafePath.into()),
+        Ok(_) => Err(CodexError::UnsafePath),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
     }
 }
 
-fn read_regular(path: &Path) -> Result<Option<String>> {
+fn read_regular(path: &Path) -> std::result::Result<Option<String>, CodexError> {
     Ok(if is_regular(path)? {
         Some(fs::read_to_string(path)?)
     } else {
         None
     })
+}
+
+fn replace_file(
+    path: &Path,
+    old: Option<&str>,
+    new: Option<&str>,
+) -> std::result::Result<(), CodexError> {
+    if old == new {
+        return Ok(());
+    }
+    let dir = path.parent().ok_or(CodexError::UnsafePath)?;
+    if let Some(data) = new {
+        let staged = local_file::StagedFile::write(dir, data.as_bytes(), 0o600)?;
+        if read_regular(path)?.as_deref() != old {
+            return Err(CodexError::ConfigConflict);
+        }
+        staged.replace(path)?;
+    } else {
+        if read_regular(path)?.as_deref() != old {
+            return Err(CodexError::ConfigConflict);
+        }
+        fs::remove_file(path)?;
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -407,24 +434,6 @@ pub(crate) enum ConfigStatus {
     LegacySwitcherPresent,
 }
 
-fn parse_root_kv(text: &str, key: &str) -> Option<String> {
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            break;
-        }
-        let Some((k, v)) = trimmed.split_once('=') else {
-            continue;
-        };
-        if k.trim().trim_matches(['"', '\'']) == key {
-            let token = v.split('#').next()?.trim();
-            let q = token.chars().next().filter(|c| matches!(c, '"' | '\''))?;
-            return token[1..].strip_suffix(q).map(String::from);
-        }
-    }
-    None
-}
-
 pub(crate) fn hand_back(home: &Path, selected: Option<&AccountId>) -> Result<HandBack> {
     if !home.try_exists()? {
         return Ok(HandBack::NoInstallation);
@@ -433,7 +442,7 @@ pub(crate) fn hand_back(home: &Path, selected: Option<&AccountId>) -> Result<Han
         return Ok(HandBack::PreserveExisting);
     }
     let text = read_regular(&home.join("config.toml"))?.unwrap_or_default();
-    if parse_root_kv(&text, "cli_auth_credentials_store").is_some_and(|s| s != "file") {
+    if !Layout::parse(&text)?.file_store {
         return Ok(HandBack::Ineligible);
     }
     Ok(selected
@@ -443,25 +452,262 @@ pub(crate) fn hand_back(home: &Path, selected: Option<&AccountId>) -> Result<Han
 
 pub(crate) fn inspect_config(home: &Path) -> Result<ConfigStatus> {
     let text = read_regular(&home.join("config.toml"))?.unwrap_or_default();
-    if text.lines().any(|l| l.trim() == HEADER) {
+    let layout = Layout::parse(&text)?;
+    if layout.block.is_some() && layout.backup.is_none() {
         return Ok(ConfigStatus::LegacySwitcherPresent);
     }
-    Ok(match parse_root_kv(&text, "model_provider").as_deref() {
+    Ok(match layout.selected(&text) {
         Some("switcher") => ConfigStatus::SwitcherConfigured,
-        Some(other) => ConfigStatus::AlternateProviderSelected(other.to_owned()),
+        Some(p) => ConfigStatus::AlternateProviderSelected(p.to_owned()),
         None => ConfigStatus::Clean,
     })
 }
 
 pub(crate) fn restore_config(home: &Path) -> Result<()> {
-    remove_config(home, false)
+    remove_config(home, false).map_err(Into::into)
 }
 
 pub(crate) fn remove_legacy(home: &Path) -> Result<()> {
-    remove_config(home, true)
+    remove_config(home, true).map_err(Into::into)
 }
 
-fn remove_config(home: &Path, backup_legacy: bool) -> Result<()> {
+fn provider_block(port: u16) -> String {
+    format!("{HEADER}\nname = \"Switcher\"\nbase_url = \"http://127.0.0.1:{port}/codex/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = true\n")
+}
+
+struct ConfigBackup {
+    previous_selector: Option<String>,
+    created_file: bool,
+}
+
+impl ConfigBackup {
+    fn marker(&self) -> String {
+        format!(
+            "{MARK}{}\n",
+            json!([self.previous_selector, self.created_file])
+        )
+    }
+
+    fn parse(line: &str) -> std::result::Result<Self, CodexError> {
+        let v: Value =
+            serde_json::from_str(&line[MARK.len()..]).map_err(|_| CodexError::ConfigConflict)?;
+        let backup = Self {
+            previous_selector: v[0].as_str().map(String::from),
+            created_file: v[1].as_bool().ok_or(CodexError::ConfigConflict)?,
+        };
+        if backup.marker() != line {
+            return Err(CodexError::ConfigConflict);
+        }
+        if let Some(s) = &backup.previous_selector {
+            toml_literal(s)?;
+        }
+        Ok(backup)
+    }
+}
+
+struct Layout {
+    selector: Option<Range<usize>>,
+    file_store: bool,
+    block: Option<Range<usize>>,
+    backup: Option<ConfigBackup>,
+}
+
+fn toml_literal(s: &str) -> std::result::Result<&str, CodexError> {
+    let q = s
+        .chars()
+        .next()
+        .filter(|c| matches!(c, '"' | '\''))
+        .ok_or(CodexError::ConfigConflict)?;
+    s[1..]
+        .strip_suffix(q)
+        .filter(|v| !v.contains([q, '\\', '\n', '\r']))
+        .ok_or(CodexError::ConfigConflict)
+}
+
+fn toml_statements(text: &str) -> std::result::Result<Vec<&str>, CodexError> {
+    let (mut lines, mut start, mut brackets, mut quote, mut i) =
+        (Vec::new(), 0, Vec::new(), None::<(u8, bool)>, 0);
+    let bytes = text.as_bytes();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some((delim, multi)) = quote {
+            if delim == b'"' && b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'\n' && !multi {
+                return Err(CodexError::ConfigConflict);
+            }
+            if b == delim {
+                if !multi {
+                    quote = None;
+                } else if bytes[i..].starts_with(&[b; 3]) {
+                    i += 2;
+                    while bytes.get(i + 1) == Some(&b) {
+                        i += 1;
+                    }
+                    quote = None;
+                }
+            }
+        } else {
+            match b {
+                b'#' => {
+                    i += bytes[i..]
+                        .iter()
+                        .position(|&x| x == b'\n')
+                        .unwrap_or(bytes.len() - i);
+                    continue;
+                }
+                b'"' | b'\'' => {
+                    let triple = bytes[i..].starts_with(&[b; 3]);
+                    if triple {
+                        i += 2;
+                    }
+                    quote = Some((b, triple));
+                }
+                b'[' => brackets.push(b']'),
+                b'{' => brackets.push(b'}'),
+                b']' | b'}' if brackets.pop() != Some(b) => return Err(CodexError::ConfigConflict),
+                b'\n' if brackets.is_empty() => {
+                    lines.push(&text[start..=i]);
+                    start = i + 1;
+                }
+                _ => (),
+            }
+        }
+        i += 1;
+    }
+    if quote.is_some() || !brackets.is_empty() {
+        return Err(CodexError::ConfigConflict);
+    }
+    if start < text.len() {
+        lines.push(&text[start..]);
+    }
+    Ok(lines)
+}
+
+impl Layout {
+    fn selected<'a>(&self, text: &'a str) -> Option<&'a str> {
+        self.selector.clone().map(|r| &text[r.start + 1..r.end - 1])
+    }
+
+    fn parse(text: &str) -> std::result::Result<Self, CodexError> {
+        let conflict = || CodexError::ConfigConflict;
+        let mut layout = Self {
+            selector: None,
+            file_store: true,
+            block: None,
+            backup: None,
+        };
+        let (mut root, mut offset, mut marker, mut table, mut store_seen) =
+            (true, 0, None, None, false);
+        for line in toml_statements(text)? {
+            let start = offset;
+            offset += line.len();
+            let trimmed = line.trim();
+            if line.starts_with(MARK) {
+                if marker.replace(start).is_some() {
+                    return Err(conflict());
+                }
+                layout.backup = Some(ConfigBackup::parse(line)?);
+            }
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed.starts_with('[') {
+                root = false;
+                if let Some(at) = table.take() {
+                    layout.block = Some(at..start);
+                }
+                let header = trimmed.split('#').next().unwrap().trim();
+                if header == HEADER {
+                    if layout.block.is_some() {
+                        return Err(conflict());
+                    }
+                    table = Some(start);
+                } else if header.contains("model_providers")
+                    && (header.contains("switcher") || header.contains('\\'))
+                {
+                    return Err(conflict());
+                }
+                continue;
+            }
+            if !root {
+                continue;
+            }
+            let (key, value) = line.split_once('=').ok_or_else(conflict)?;
+            let key = key.trim();
+            if key.contains('\\') || key.starts_with("model_providers") {
+                return Err(conflict());
+            }
+            let key = key.trim_matches(['"', '\'']);
+            if !matches!(key, "model_provider" | "cli_auth_credentials_store") {
+                continue;
+            }
+            let token = value.split('#').next().unwrap().trim();
+            let name = toml_literal(token)?;
+            if key == "model_provider" {
+                let at = offset - value.trim_start().len();
+                if layout.selector.replace(at..at + token.len()).is_some() {
+                    return Err(conflict());
+                }
+            } else {
+                if store_seen {
+                    return Err(conflict());
+                }
+                store_seen = true;
+                layout.file_store = name == "file";
+            }
+        }
+        if let Some(at) = table {
+            layout.block = Some(at..offset);
+        }
+        if let Some(range) = &mut layout.block {
+            let block = &text[range.clone()];
+            let port = block
+                .split_once("http://127.0.0.1:")
+                .and_then(|(_, s)| s.split_once('/'))
+                .and_then(|(p, _)| p.parse::<u16>().ok())
+                .filter(|p| *p > 0)
+                .ok_or_else(conflict)?;
+            let mut expected = provider_block(port);
+            if block.starts_with(&format!("{HEADER}\r\n")) {
+                expected = expected.replace('\n', "\r\n");
+            }
+            let tail = block.strip_prefix(&expected).ok_or_else(conflict)?;
+            if tail
+                .lines()
+                .any(|s| !s.trim().is_empty() && !s.trim_start().starts_with('#'))
+            {
+                return Err(conflict());
+            }
+            range.end = range.start + expected.len();
+            if let Some(at) = marker {
+                if port != 8787
+                    || at == 0
+                    || at >= range.start
+                    || !text[..at].ends_with('\n')
+                    || text[at..range.start] != layout.backup.as_ref().unwrap().marker()
+                {
+                    return Err(conflict());
+                }
+                range.start = if !text[..at - 1].ends_with('\n')
+                    && range.end < text.len()
+                    && !text[range.end..].starts_with('\n')
+                {
+                    at
+                } else {
+                    at - 1
+                };
+            }
+        } else if marker.is_some() || layout.selected(text) == Some("switcher") {
+            return Err(conflict());
+        }
+        Ok(layout)
+    }
+}
+
+fn remove_config(home: &Path, legacy: bool) -> std::result::Result<(), CodexError> {
     if !home.try_exists()? {
         return Ok(());
     }
@@ -471,31 +717,78 @@ fn remove_config(home: &Path, backup_legacy: bool) -> Result<()> {
     let Some(old) = read_regular(&path)? else {
         return Ok(());
     };
-    let (mut out, mut in_switcher, mut in_root) = (String::new(), false, true);
-    for line in old.split_inclusive('\n') {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            in_root = false;
-            in_switcher = trimmed.split('#').next().unwrap_or("").trim() == HEADER;
-        }
-        if in_switcher
-            || trimmed.starts_with("# switcher-codex-v1 ")
-            || (in_root
-                && trimmed.starts_with("model_provider")
-                && parse_root_kv(trimmed, "model_provider").as_deref() == Some("switcher"))
-        {
-            continue;
-        }
-        out.push_str(line);
-    }
-    if out == old {
+    let layout = Layout::parse(&old)?;
+    let Some(range) = layout.block.clone() else {
+        return Ok(());
+    };
+    if legacy && layout.backup.is_some() {
         return Ok(());
     }
-    if backup_legacy {
-        let record = json!([old, out]).to_string();
-        local_file::StagedFile::write(home, record.as_bytes(), 0o600)?
-            .replace(&home.join(".switcher-legacy.json"))?;
+    if !legacy && layout.backup.is_none() {
+        return Err(CodexError::ConfigConflict);
     }
-    local_file::StagedFile::write(home, out.as_bytes(), 0o600)?.replace(&path)?;
-    Ok(())
+    let mut text = old.clone();
+    text.replace_range(range, "");
+    if layout.selected(&old) == Some("switcher") {
+        let selector = layout.selector.unwrap();
+        if let Some(prev) = layout
+            .backup
+            .as_ref()
+            .and_then(|b| b.previous_selector.as_ref())
+        {
+            text.replace_range(selector, prev);
+        } else {
+            let start = text[..selector.start].rfind('\n').map_or(0, |i| i + 1);
+            let sel = if text[start..].starts_with(SELECT) {
+                SELECT
+            } else if legacy && text[start..].starts_with("model_provider = \"switcher\"\r\n") {
+                "model_provider = \"switcher\"\r\n"
+            } else {
+                return Err(CodexError::ConfigConflict);
+            };
+            text.replace_range(start..start + sel.len(), "");
+        }
+    }
+    Layout::parse(&text)?;
+    if legacy {
+        let backup = home.join(LEGACY_BACKUP);
+        let saved = read_regular(&backup)?;
+        let record = json!([old, text]).to_string();
+        if saved.as_ref().is_some_and(|s| s != &record) {
+            return Err(CodexError::ConfigConflict);
+        }
+        replace_file(&backup, saved.as_deref(), Some(&record))?;
+    }
+    let delete = text.is_empty() && layout.backup.is_some_and(|b| b.created_file);
+    replace_file(&path, Some(&old), (!delete).then_some(text.as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multiline_toml_preserves_keyring_and_rejects_modified_provider() {
+        let dir = std::env::temp_dir().join(format!(
+            "switcher-codex-reg-{}",
+            local_file::random_hex::<8>().unwrap()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let cfg = "note = \"\"\"\n[model_providers.switcher]\n\"\"\"\ncli_auth_credentials_store = \"keyring\"\n";
+        fs::write(dir.join("config.toml"), cfg).unwrap();
+        assert_eq!(inspect_config(&dir).unwrap(), ConfigStatus::Clean);
+        assert_eq!(
+            hand_back(&dir, Some(&AccountId::new("a").unwrap())).unwrap(),
+            HandBack::Ineligible
+        );
+        // Modified provider block must error instead of deleting user config.
+        let modified = "[model_providers.switcher]\nname = \"Custom\"\n";
+        fs::write(dir.join("config.toml"), modified).unwrap();
+        assert!(restore_config(&dir).is_err());
+        assert_eq!(
+            fs::read_to_string(dir.join("config.toml")).unwrap(),
+            modified
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

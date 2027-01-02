@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use switcher_core::sqlite::{Connection, Row};
 
 const DAY: i64 = 86_400;
+const MAX_LINE: usize = 8 * 1024 * 1024;
 const APPLICATION_ID: u32 = 0x5357_5553;
 
 const SCHEMA: &str = "\
@@ -21,7 +22,9 @@ CREATE TABLE IF NOT EXISTS usage_records (\
 CREATE INDEX IF NOT EXISTS usage_by_time ON usage_records(second);\
 CREATE TABLE IF NOT EXISTS file_checkpoints (\
     computer TEXT NOT NULL, provider TEXT NOT NULL, device TEXT NOT NULL, inode TEXT NOT NULL,\
-    stamp TEXT NOT NULL, size TEXT NOT NULL, PRIMARY KEY (computer, provider, device, inode)) WITHOUT ROWID;\
+    stamp TEXT NOT NULL, size TEXT NOT NULL, offset TEXT NOT NULL, caught_up INTEGER NOT NULL,\
+    head TEXT NOT NULL, tail TEXT NOT NULL, parser TEXT NOT NULL,\
+    PRIMARY KEY (computer, provider, device, inode)) WITHOUT ROWID;\
 CREATE TABLE IF NOT EXISTS quota_samples (\
     provider TEXT NOT NULL, window TEXT NOT NULL, account TEXT NOT NULL, observed_at INTEGER NOT NULL,\
     used INTEGER, resets_at INTEGER, PRIMARY KEY (provider, window, account, observed_at)) WITHOUT ROWID;\
@@ -46,22 +49,24 @@ fn digest(parts: &[&[u8]]) -> String {
     format!("{:x}", hash.finalize())
 }
 
-#[derive(Clone, Copy, Default)]
-struct Tokens {
-    input: u64,
-    cache_read: u64,
-    cache_write: u64,
-    output: u64,
-    reasoning: u64,
+fn processed(t: [u64; 5]) -> u128 {
+    u128::from(t[0]) + u128::from(t[1]) + u128::from(t[2]) + u128::from(t[3])
 }
 
-impl Tokens {
-    fn processed(self) -> u128 {
-        u128::from(self.input)
-            + u128::from(self.cache_read)
-            + u128::from(self.cache_write)
-            + u128::from(self.output)
-    }
+fn net_tokens(u: &Value, k: [&str; 5]) -> [u64; 5] {
+    let (input, cached, cache_w, output) = (
+        u64_f(u, k[0]),
+        u64_f(u, k[1]),
+        u64_f(u, k[2]),
+        u64_f(u, k[3]),
+    );
+    [
+        input.saturating_sub(cached).saturating_sub(cache_w),
+        cached,
+        cache_w,
+        output,
+        u64_f(u, k[4]).min(output),
+    ]
 }
 
 #[derive(Clone, Default)]
@@ -73,10 +78,10 @@ struct Totals {
 }
 
 impl Totals {
-    fn add(&mut self, tokens: Tokens, reported: Option<i64>) -> Result<()> {
+    fn add(&mut self, tokens: [u64; 5], reported: Option<i64>) -> Result<()> {
         self.processed = self
             .processed
-            .checked_add(tokens.processed())
+            .checked_add(processed(tokens))
             .ok_or_else(|| err("usage token overflow"))?;
         self.records += 1;
         match reported {
@@ -280,42 +285,54 @@ impl Archive {
         self.0.transaction(true, |db| {
             if let Some(row) = db
                 .query(
-                    "SELECT stamp,size FROM file_checkpoints WHERE computer=? AND provider=? AND device=? AND inode=?",
+                    "SELECT stamp,size,caught_up FROM file_checkpoints WHERE computer=? AND provider=? AND device=? AND inode=?",
                     &key,
                 )?
                 .pop()
             {
-                if row.required(0)? == stamp && row.required(1)? == size {
+                if row.required(0)? == stamp && row.required(1)? == size && row.number::<u8>(2)? == 1 {
                     return Ok(());
                 }
             }
             let mut state = ScanState::default();
             let mut reader = BufReader::new(&file);
-            let mut line = String::new();
+            let mut line = Vec::new();
+            let mut offset = 0u64;
             loop {
-                line.clear();
-                let n = reader.read_line(&mut line).map_err(StateError::Io)?;
-                if n == 0 || !line.ends_with('\n') {
+                let (len, complete) = read_line(&mut reader, &mut line)?;
+                if !complete {
                     break;
                 }
-                for r in parse_log_line(line.as_bytes(), provider, &mut state) {
+                offset += len;
+                for r in parse_log_line(&line, provider, &mut state) {
                     let t = r.tokens;
                     added += db.execute(
                         "INSERT INTO usage_records VALUES(?,?,?,?,?,?,?,?,?,?,?,?) \
                          ON CONFLICT(computer,provider,record_key) DO NOTHING",
                         &[
                             val(computer), val(provider.as_str()), val(r.key), r.session, val(r.second),
-                            val(r.model), val(t.input), val(t.cache_read), val(t.cache_write),
-                            val(t.output), val(t.reasoning), r.reported.and_then(val),
+                            val(r.model), val(t[0]), val(t[1]), val(t[2]),
+                            val(t[3]), val(t[4]), r.reported.and_then(val),
                         ],
                     )?;
                 }
             }
             let mut params = key.to_vec();
-            params.extend([val(stamp), val(size)]);
+            params.extend([
+                val(stamp),
+                val(size),
+                val(offset),
+                val(u8::from(offset == meta.len())),
+                val(""),
+                val(""),
+                val("{}"),
+            ]);
             db.execute(
-                "INSERT INTO file_checkpoints VALUES(?,?,?,?,?,?) \
-                 ON CONFLICT(computer,provider,device,inode) DO UPDATE SET stamp=excluded.stamp,size=excluded.size",
+                "INSERT INTO file_checkpoints(computer,provider,device,inode,stamp,size,offset,caught_up,head,tail,parser) \
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?) \
+                 ON CONFLICT(computer,provider,device,inode) DO UPDATE SET \
+                 stamp=excluded.stamp,size=excluded.size,offset=excluded.offset,caught_up=excluded.caught_up,\
+                 head=excluded.head,tail=excluded.tail,parser=excluded.parser",
                 &params,
             )?;
             Ok(())
@@ -432,13 +449,13 @@ impl Archive {
             }
             let p = row.required(1)?.parse::<Provider>()?.as_str();
             let model = row.required(4)?;
-            let tokens = Tokens {
-                input: row.number(5)?,
-                cache_read: row.number(6)?,
-                cache_write: row.number(7)?,
-                output: row.number(8)?,
-                reasoning: row.number(9)?,
-            };
+            let tokens = [
+                row.number(5)?,
+                row.number(6)?,
+                row.number(7)?,
+                row.number(8)?,
+                row.number(9)?,
+            ];
             let reported = row.optional(10, Row::number::<i64>)?;
             let comp = row.required(0)?;
             if let Some(s) = row.text(2) {
@@ -771,11 +788,35 @@ fn row_event_json(row: Row) -> Result<Value> {
     )
 }
 
+fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> switcher_core::Result<(u64, bool)> {
+    let mut length = 0u64;
+    line.clear();
+    loop {
+        let buf = reader.fill_buf().map_err(StateError::Io)?;
+        if buf.is_empty() {
+            return Ok((length, false));
+        }
+        let nl = buf.iter().position(|&b| b == b'\n');
+        let consumed = nl.map_or(buf.len(), |i| i + 1);
+        length += consumed as u64;
+        if length <= MAX_LINE as u64 {
+            line.extend_from_slice(&buf[..consumed]);
+        } else {
+            line.clear();
+        }
+        reader.consume(consumed);
+        if nl.is_some() {
+            return Ok((length, true));
+        }
+    }
+}
+
 #[derive(Default)]
 struct ScanState {
     model: Option<String>,
     session: Option<String>,
     saw_meta: bool,
+    fork_anchor_ms: Option<i64>,
 }
 
 struct Record {
@@ -783,7 +824,7 @@ struct Record {
     session: Option<String>,
     second: i64,
     model: String,
-    tokens: Tokens,
+    tokens: [u64; 5],
     reported: Option<i64>,
 }
 
@@ -792,12 +833,12 @@ impl Record {
         model: &str,
         second: i64,
         nanos: u32,
-        tokens: Tokens,
+        tokens: [u64; 5],
         reported: Option<i64>,
         session: Option<&str>,
         identity: Option<&[&[u8]]>,
     ) -> Option<Self> {
-        if (tokens.processed() == 0 && reported.is_none())
+        if (processed(tokens) == 0 && reported.is_none())
             || model.is_empty()
             || model.len() > 128
             || !model
@@ -813,11 +854,11 @@ impl Record {
                     &second.to_be_bytes(),
                     &nanos.to_be_bytes(),
                     model.as_bytes(),
-                    &tokens.input.to_be_bytes(),
-                    &tokens.cache_read.to_be_bytes(),
-                    &tokens.cache_write.to_be_bytes(),
-                    &tokens.output.to_be_bytes(),
-                    &tokens.reasoning.to_be_bytes(),
+                    &tokens[0].to_be_bytes(),
+                    &tokens[1].to_be_bytes(),
+                    &tokens[2].to_be_bytes(),
+                    &tokens[3].to_be_bytes(),
+                    &tokens[4].to_be_bytes(),
                     &reported.unwrap_or(-1).to_be_bytes(),
                 ]);
                 digest(&[session.unwrap_or("").as_bytes(), base.as_bytes()])
@@ -905,8 +946,24 @@ fn parse_log_line(line: &[u8], provider: Provider, state: &mut ScanState) -> Vec
     }
 }
 
+const CODEX_KEYS: [&str; 5] = [
+    "input_tokens",
+    "cached_input_tokens",
+    "cache_write_input_tokens",
+    "output_tokens",
+    "reasoning_output_tokens",
+];
+const GROK_KEYS: [&str; 5] = [
+    "inputTokens",
+    "cachedReadTokens",
+    "cacheCreationTokens",
+    "outputTokens",
+    "reasoningTokens",
+];
+
 fn parse_codex(v: &Value, state: &mut ScanState) -> Option<Record> {
     let (sec, nanos) = iso_time(v["timestamp"].as_str()?)?;
+    let ms = sec * 1000 + i64::from(nanos / 1_000_000);
     let payload = &v["payload"];
     match v["type"].as_str()? {
         "session_meta" if !state.saw_meta => {
@@ -914,6 +971,12 @@ fn parse_codex(v: &Value, state: &mut ScanState) -> Option<Record> {
             state.session = non_empty(&payload["id"])
                 .or_else(|| non_empty(&payload["session_id"]))
                 .map(|s| digest(&[s.as_bytes()]));
+            if non_empty(&payload["forked_from_id"]).is_some()
+                || non_empty(&payload["source"]["subagent"]["thread_spawn"]["parent_thread_id"])
+                    .is_some()
+            {
+                state.fork_anchor_ms = Some(ms);
+            }
             None
         }
         "turn_context" => {
@@ -921,30 +984,42 @@ fn parse_codex(v: &Value, state: &mut ScanState) -> Option<Record> {
             None
         }
         "event_msg" if payload["type"] == "token_count" => {
-            let last = payload["info"]
-                .get("last_token_usage")
-                .filter(|x| x.is_object())?;
-            let (input, cached, cache_w, output) = (
-                u64_f(last, "input_tokens"),
-                u64_f(last, "cached_input_tokens"),
-                u64_f(last, "cache_write_input_tokens"),
-                u64_f(last, "output_tokens"),
-            );
-            let tokens = Tokens {
-                input: input.saturating_sub(cached).saturating_sub(cache_w),
-                cache_read: cached,
-                cache_write: cache_w,
-                output,
-                reasoning: u64_f(last, "reasoning_output_tokens").min(output),
-            };
+            let info = payload.get("info").filter(|x| x.is_object())?;
+            let session = state.session.as_deref()?;
+            let last = info.get("last_token_usage").filter(|x| x.is_object())?;
+            if let Some(anchor) = state.fork_anchor_ms {
+                if ms - anchor < 1000 {
+                    state.fork_anchor_ms = Some(ms);
+                    return None;
+                }
+                state.fork_anchor_ms = None;
+            }
+            let sig = info
+                .get("total_token_usage")
+                .filter(|t| {
+                    t.is_object()
+                        && (u64_f(t, "total_tokens") != 0
+                            || processed(net_tokens(t, CODEX_KEYS)) != 0)
+                })
+                .map(|t| {
+                    digest(&[
+                        &u64_f(t, CODEX_KEYS[0]).to_be_bytes(),
+                        &u64_f(t, CODEX_KEYS[1]).to_be_bytes(),
+                        &u64_f(t, CODEX_KEYS[2]).to_be_bytes(),
+                        &u64_f(t, CODEX_KEYS[3]).to_be_bytes(),
+                        &u64_f(t, CODEX_KEYS[4]).to_be_bytes(),
+                        &u64_f(t, "total_tokens").to_be_bytes(),
+                    ])
+                });
+            let id_parts = sig.as_ref().map(|s| [session.as_bytes(), s.as_bytes()]);
             Record::new(
                 state.model.as_deref()?,
                 sec,
                 nanos,
-                tokens,
+                net_tokens(last, CODEX_KEYS),
                 None,
-                state.session.as_deref(),
-                None,
+                Some(session),
+                id_parts.as_ref().map(|p| p.as_slice()),
             )
         }
         _ => None,
@@ -966,13 +1041,13 @@ fn parse_claude(v: &Value) -> Option<Record> {
             let m = (d * 1_000_000.0).round();
             (m >= 0.0 && m <= i64::MAX as f64).then_some(m as i64)
         });
-    let tokens = Tokens {
-        input: u64_f(usage, "input_tokens"),
-        cache_read: u64_f(usage, "cache_read_input_tokens"),
-        cache_write: u64_f(usage, "cache_creation_input_tokens"),
-        output: u64_f(usage, "output_tokens"),
-        reasoning: 0,
-    };
+    let tokens = [
+        u64_f(usage, "input_tokens"),
+        u64_f(usage, "cache_read_input_tokens"),
+        u64_f(usage, "cache_creation_input_tokens"),
+        u64_f(usage, "output_tokens"),
+        0,
+    ];
     let id_parts = non_empty(&msg["id"]).map(|m| {
         [
             m.as_bytes(),
@@ -1017,22 +1092,7 @@ fn parse_grok(v: &Value) -> Option<Vec<Record>> {
     let prompt_id = non_empty(&update["prompt_id"]);
     let usage = update.get("usage").filter(|x| x.is_object())?;
     let to_micros = |ticks: u64| ((u128::from(ticks) + 5000) / 10_000) as i64;
-    let tok = |u: &Value| {
-        let (input, cached, cache_w, output) = (
-            u64_f(u, "inputTokens"),
-            u64_f(u, "cachedReadTokens"),
-            u64_f(u, "cacheCreationTokens"),
-            u64_f(u, "outputTokens"),
-        );
-        Tokens {
-            input: input.saturating_sub(cached).saturating_sub(cache_w),
-            cache_read: cached,
-            cache_write: cache_w,
-            output,
-            reasoning: u64_f(u, "reasoningTokens").min(output),
-        }
-    };
-    let make = |model: &str, u: &Value| {
+    let make = |model: &str, u: &Value, cost: Option<i64>| {
         let id_parts = prompt_id
             .zip(session.as_deref())
             .map(|(p, s)| [s.as_bytes(), p.as_bytes(), model.as_bytes()]);
@@ -1040,15 +1100,131 @@ fn parse_grok(v: &Value) -> Option<Vec<Record>> {
             model,
             sec,
             nanos,
-            tok(u),
-            u["costUsdTicks"].as_u64().map(to_micros),
+            net_tokens(u, GROK_KEYS),
+            cost,
             session.as_deref(),
             id_parts.as_ref().map(|p| p.as_slice()),
         )
     };
-    if let Some(models) = usage["modelUsage"].as_object().filter(|m| !m.is_empty()) {
-        Some(models.iter().filter_map(|(m, u)| make(m, u)).collect())
-    } else {
-        Some(make("grok", usage).into_iter().collect())
+    let Some(models) = usage["modelUsage"].as_object().filter(|m| !m.is_empty()) else {
+        return Some(
+            make("grok", usage, usage["costUsdTicks"].as_u64().map(to_micros))
+                .into_iter()
+                .collect(),
+        );
+    };
+    let explicit: u64 = models.values().fold(0, |s, t| {
+        s.saturating_add(t["costUsdTicks"].as_u64().unwrap_or(0))
+    });
+    let missing_w: u128 = models
+        .values()
+        .filter(|t| t["costUsdTicks"].as_u64().is_none())
+        .map(|t| u128::from(u64_f(t, "inputTokens")) + u128::from(u64_f(t, "outputTokens")))
+        .sum();
+    let pool = usage["costUsdTicks"]
+        .as_u64()
+        .filter(|&ticks| ticks >= explicit)
+        .map(to_micros)
+        .map(|c| {
+            i128::from(c)
+                - models
+                    .values()
+                    .filter_map(|t| t["costUsdTicks"].as_u64())
+                    .map(|t| i128::from(to_micros(t)))
+                    .sum::<i128>()
+        })
+        .filter(|&rem| rem >= 0);
+    let (mut w, mut alloc) = (0u128, 0u128);
+    Some(
+        models
+            .iter()
+            .filter_map(|(model, t)| {
+                let cost = t["costUsdTicks"].as_u64().map(to_micros).or_else(|| {
+                    let pool = pool?;
+                    if missing_w == 0 {
+                        return None;
+                    }
+                    w += u128::from(u64_f(t, "inputTokens")) + u128::from(u64_f(t, "outputTokens"));
+                    let next = (pool as u128).checked_mul(w)? / missing_w;
+                    let share = (next - alloc) as i64;
+                    alloc = next;
+                    Some(share)
+                });
+                make(model, t, cost)
+            })
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_checkpoint_schema_codex_dedup_and_grok_cost() {
+        let dir = std::env::temp_dir().join(format!(
+            "switcher-usage-reg-{}",
+            local_file::random_hex::<8>().unwrap()
+        ));
+        fs::create_dir_all(dir.join(".codex/sessions")).unwrap();
+        fs::create_dir_all(dir.join(".grok/sessions/s1")).unwrap();
+        let db_path = dir.join("state.usage");
+        let mut archive = Archive::open(&db_path).unwrap();
+        // Verify 11-column baseline file_checkpoints compatibility.
+        assert_eq!(
+            archive
+                .0
+                .query("PRAGMA table_info(file_checkpoints)", &[])
+                .unwrap()
+                .len(),
+            11
+        );
+        // Codex duplicate total_token_usage + fork replay suppression.
+        let dup = concat!(
+            r#"{"timestamp":"2026-03-01T10:00:00.000Z","type":"session_meta","payload":{"id":"s1"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-03-01T10:00:01.000Z","type":"turn_context","payload":{"model":"gpt-5"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-03-01T10:00:02.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"output_tokens":30},"total_token_usage":{"input_tokens":100,"output_tokens":30,"total_tokens":130}}}}"#,
+            "\n",
+            r#"{"timestamp":"2026-03-01T10:00:03.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"output_tokens":30},"total_token_usage":{"input_tokens":100,"output_tokens":30,"total_tokens":130}}}}"#,
+            "\n",
+            r#"{"timestamp":"2026-03-01T10:00:04.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":40,"output_tokens":15},"total_token_usage":{"input_tokens":140,"output_tokens":45,"total_tokens":185}}}}"#,
+            "\n",
+        );
+        let fork = concat!(
+            r#"{"timestamp":"2026-03-01T10:00:05.000Z","type":"session_meta","payload":{"id":"s2","forked_from_id":"s1"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-03-01T10:00:05.100Z","type":"turn_context","payload":{"model":"gpt-5"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-03-01T10:00:05.200Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"output_tokens":30},"total_token_usage":{"input_tokens":100,"output_tokens":30,"total_tokens":130}}}}"#,
+            "\n",
+            r#"{"timestamp":"2026-03-01T10:00:07.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":150,"output_tokens":55},"total_token_usage":{"input_tokens":250,"output_tokens":85,"total_tokens":335}}}}"#,
+            "\n",
+        );
+        fs::write(dir.join(".codex/sessions/dup.jsonl"), dup).unwrap();
+        fs::write(dir.join(".codex/sessions/fork.jsonl"), fork).unwrap();
+        // Grok aggregate costUsdTicks attribution (100 microdollars = 1_000_000 ticks, 30 explicit + 70 unpriced).
+        let grok = concat!(
+            r#"{"timestamp":1772359210,"params":{"sessionId":"g1","update":{"sessionUpdate":"turn_completed","prompt_id":"p1","usage":{"costUsdTicks":1000000,"modelUsage":{"m1":{"inputTokens":10,"outputTokens":10,"costUsdTicks":300000},"m2":{"inputTokens":30,"outputTokens":10}}}}}}"#,
+            "\n",
+        );
+        fs::write(dir.join(".grok/sessions/s1/updates.jsonl"), grok).unwrap();
+        archive.import_home("box", &dir).unwrap();
+        let at = Timestamp(1_772_400_000);
+        let codex = archive
+            .insights_json(None, at, &["insights", "codex-days"])
+            .unwrap();
+        assert_eq!(codex["days"][0]["tokens"], 390);
+        let tokens = archive.insights_json(None, at, &["tokens"]).unwrap();
+        let grok_row = tokens["provider"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["provider"] == "grok")
+            .unwrap();
+        assert!((grok_row["cost"].as_f64().unwrap() - 0.0001).abs() < 1e-9);
+        assert_eq!(grok_row["unpriced"], 0);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

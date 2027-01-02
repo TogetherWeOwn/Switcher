@@ -32,26 +32,22 @@ fn valid(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.~".contains(&b))
 }
 
-fn invalid_input() -> Error {
+fn err_in() -> Error {
     Error::new(400, "Desktop: InvalidInput")
 }
-
-fn registry_unavailable() -> Error {
+fn err_reg() -> Error {
     Error::new(409, "Desktop: RegistryUnavailable")
 }
-
-fn parse_index(value: &Value) -> Result<BTreeMap<String, String>> {
-    serde_json::from_value(value.clone()).map_err(|_| registry_unavailable())
+fn parse_index(v: &Value) -> Result<BTreeMap<String, String>> {
+    serde_json::from_value(v.clone()).map_err(|_| err_reg())
 }
-
-fn parse_pins(value: &Value) -> Result<BTreeMap<String, AccountId>> {
-    value
-        .as_object()
-        .ok_or_else(invalid_input)?
+fn parse_pins(v: &Value) -> Result<BTreeMap<String, AccountId>> {
+    v.as_object()
+        .ok_or_else(err_in)?
         .iter()
         .map(|(k, v)| {
-            let id = v.as_str().filter(|_| valid(k)).ok_or_else(invalid_input)?;
-            Ok((k.clone(), AccountId::new(id).map_err(|_| invalid_input())?))
+            let id = v.as_str().filter(|_| valid(k)).ok_or_else(err_in)?;
+            Ok((k.clone(), AccountId::new(id).map_err(|_| err_in())?))
         })
         .collect()
 }
@@ -63,7 +59,7 @@ impl Desktop {
             .recursive(true)
             .mode(0o700)
             .create(&root)
-            .map_err(|_| registry_unavailable())?;
+            .map_err(|_| err_reg())?;
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -71,26 +67,25 @@ impl Desktop {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(root.join("sync.lock"))
-            .map_err(|_| registry_unavailable())?;
-        lock.try_lock().map_err(|_| registry_unavailable())?;
+            .map_err(|_| err_reg())?;
+        lock.try_lock().map_err(|_| err_reg())?;
         let mut desktop = Self {
             root,
             _lock: lock,
             scopes: BTreeMap::new(),
         };
-        let state = desktop.read()?;
-        if let Some(scopes) = state.get("scopes") {
-            for scope in scopes.as_array().ok_or_else(invalid_input)? {
+        if let Some(scopes) = desktop.read()?.get("scopes") {
+            for scope in scopes.as_array().ok_or_else(err_in)? {
                 let name = scope["scope"]
                     .as_str()
                     .filter(|s| valid(s))
-                    .ok_or_else(invalid_input)?;
+                    .ok_or_else(err_in)?;
                 let saved = Scope {
                     sessions: parse_pins(&scope["sessions"])?,
                     conversations: parse_pins(&scope["conversations"])?,
                 };
                 if desktop.scopes.insert(name.into(), saved).is_some() {
-                    return Err(invalid_input());
+                    return Err(err_in());
                 }
             }
         }
@@ -103,14 +98,14 @@ impl Desktop {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(self.root.join(INDEX))
         {
-            Ok(f) if f.metadata().map_err(|_| registry_unavailable())?.is_file() => f,
-            Ok(_) => return Err(registry_unavailable()),
+            Ok(f) if f.metadata().map_err(|_| err_reg())?.is_file() => f,
+            Ok(_) => return Err(err_reg()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok(json!({"index":{}, "backup":null}))
+                return Ok(json!({"index":{}, "backup":null}));
             }
-            Err(_) => return Err(registry_unavailable()),
+            Err(_) => return Err(err_reg()),
         };
-        let state: Value = serde_json::from_reader(file).map_err(|_| registry_unavailable())?;
+        let state: Value = serde_json::from_reader(file).map_err(|_| err_reg())?;
         parse_index(&state["index"])?;
         if !state["backup"].is_null() {
             parse_index(&state["backup"])?;
@@ -119,10 +114,10 @@ impl Desktop {
     }
 
     fn save(&self, state: &Value) -> Result<()> {
-        let bytes = serde_json::to_vec(state).map_err(|_| registry_unavailable())?;
+        let bytes = serde_json::to_vec(state).map_err(|_| err_reg())?;
         local_file::StagedFile::write(&self.root, &bytes, 0o600)
             .and_then(|s| s.replace(&self.root.join(INDEX)))
-            .map_err(|_| registry_unavailable())
+            .map_err(|_| err_reg())
     }
 
     fn scopes_json(&self) -> Value {
@@ -132,21 +127,17 @@ impl Desktop {
         json!(self
             .scopes
             .iter()
-            .map(|(name, s)| json!({
-                "scope": name,
-                "sessions": view(&s.sessions),
-                "conversations": view(&s.conversations),
-            }))
+            .map(|(n, s)| json!({"scope": n, "sessions": view(&s.sessions), "conversations": view(&s.conversations)}))
             .collect::<Vec<_>>())
     }
 
     pub(super) fn handle(&mut self, method: &str, path: &str, body: &Value) -> Result<Value> {
-        let Some(rest) = path.strip_prefix("/api/desktop-relay") else {
-            return Err(Error::new(404, "Desktop: UnknownRoute"));
-        };
-        let parts: Vec<_> = rest.split('/').collect();
-        let mut persist = false;
-        let previous = self.scopes.clone();
+        let parts: Vec<_> = path
+            .strip_prefix("/api/desktop-relay")
+            .ok_or_else(|| Error::new(404, "Desktop: UnknownRoute"))?
+            .split('/')
+            .collect();
+        let (mut persist, previous) = (false, self.scopes.clone());
         match (method, parts.as_slice()) {
             ("GET", [""]) | ("POST", ["", "stop"]) => (),
             ("POST", ["", "start"]) => {
@@ -164,7 +155,7 @@ impl Desktop {
                 let name = body["scope"]
                     .as_str()
                     .filter(|s| valid(s))
-                    .ok_or_else(invalid_input)?;
+                    .ok_or_else(err_in)?;
                 self.scopes.entry(name.into()).or_default();
                 persist = true;
             }
@@ -189,11 +180,8 @@ impl Desktop {
                 if method == "DELETE" {
                     pins.remove(*id);
                 } else {
-                    let account = body["account_id"].as_str().ok_or_else(invalid_input)?;
-                    pins.insert(
-                        (*id).into(),
-                        AccountId::new(account).map_err(|_| invalid_input())?,
-                    );
+                    let acct = body["account_id"].as_str().ok_or_else(err_in)?;
+                    pins.insert((*id).into(), AccountId::new(acct).map_err(|_| err_in())?);
                 }
                 persist = true;
             }
@@ -207,15 +195,12 @@ impl Desktop {
             });
             if saved.is_err() {
                 self.scopes = previous;
-                return Err(registry_unavailable());
+                return Err(err_reg());
             }
         }
         Ok(json!({
-            "running": false,
-            "configured": false,
-            "scopes": scopes,
-            "native_linux_session_index": false,
-            "credential_substitution": false,
+            "running": false, "configured": false, "scopes": scopes,
+            "native_linux_session_index": false, "credential_substitution": false,
         }))
     }
 
@@ -231,15 +216,14 @@ impl Desktop {
                 true
             }
         } else {
-            let discoveries: BTreeMap<String, String> = serde_json::from_value(
-                body.get("sessions").cloned().ok_or_else(|| {
-                    Error::new(
-                        409,
-                        "native Linux Desktop discovery unavailable, supply local session references",
-                    )
-                })?,
-            )
-            .map_err(|_| "invalid session index")?;
+            let raw = body.get("sessions").cloned().ok_or_else(|| {
+                Error::new(
+                    409,
+                    "native Linux Desktop discovery unavailable, supply local session references",
+                )
+            })?;
+            let discoveries: BTreeMap<String, String> =
+                serde_json::from_value(raw).map_err(|_| "invalid session index")?;
             let mut updated = parse_index(&state["index"])?;
             for (id, origin) in discoveries {
                 if id.trim().is_empty()
@@ -260,10 +244,9 @@ impl Desktop {
                 true
             }
         };
-        let count = parse_index(&state["index"])?.len();
         Ok(json!({
             "changed": changed,
-            "sessions": count,
+            "sessions": parse_index(&state["index"])?.len(),
             "native_linux_session_index": false,
         }))
     }

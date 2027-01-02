@@ -39,7 +39,7 @@ fn path_text(path: &Path) -> Result<&str> {
 fn fingerprint(path: &Path) -> Result<Value> {
     let meta = match path.symlink_metadata() {
         Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(json!({"kind":"absent"})),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Value::Null),
         Err(e) => return Err(e.into()),
     };
     if meta.file_type().is_symlink() {
@@ -47,19 +47,17 @@ fn fingerprint(path: &Path) -> Result<Value> {
             .to_str()
             .ok_or_else(|| Error::new(409, "invalid symlink target"))?
             .to_owned();
-        Ok(json!({"kind":"link","target":target}))
+        Ok(json!({"link": target, "sha256": sha256_hex(target.as_bytes())}))
     } else if meta.is_file() {
-        Ok(
-            json!({"kind":"file","sha256":sha256_hex(&fs::read(path)?),"mode":meta.permissions().mode() & 0o777}),
-        )
+        Ok(json!({"file": sha256_hex(&fs::read(path)?), "mode": meta.permissions().mode() & 0o777}))
     } else {
-        Ok(json!({"kind":"other"}))
+        Ok(json!({"other": true}))
     }
 }
 
 fn check_conflict(path: &Path, expected: Option<&Value>) -> Result<()> {
     let current = fingerprint(path)?;
-    if current["kind"] != "absent" && expected.is_none_or(|e| *e != current) {
+    if !current.is_null() && expected.is_none_or(|e| *e != current) {
         return Err(Error::new(
             409,
             format!("conflicting file exists at {}", path.display()),
@@ -216,7 +214,7 @@ impl InstallPlan {
         }
         let mut files = self.load_manifest()?.unwrap_or_default();
         let bytes = fs::read(artifact)?;
-        let bin_fp = json!({"kind":"file","sha256":sha256_hex(&bytes),"mode":0o755});
+        let bin_fp = json!({"file": sha256_hex(&bytes), "mode": 0o755});
         let binary = self.binary();
         if files.get(&binary).is_some_and(|e| e != &bin_fp) {
             return Err(Error::new(
@@ -224,26 +222,29 @@ impl InstallPlan {
                 "use a signed update to replace the installed binary",
             ));
         }
-        check_conflict(&binary, files.get(&binary))?;
-        atomic_write(&binary, &bytes, 0o755)?;
-        files.insert(binary.clone(), bin_fp);
-
+        let unit = self.units.join("switcher.service");
+        for path in std::iter::once(binary.clone())
+            .chain(SHIM_NAMES.into_iter().map(|n| self.shim_dir().join(n)))
+            .chain(std::iter::once(unit.clone()))
+        {
+            check_conflict(&path, files.get(&path))?;
+        }
         let target = path_text(&binary)?.to_owned();
-        let link_fp = json!({"kind":"link","target":target});
+        let unit_bytes = self.render_unit()?;
+        atomic_write(&binary, &bytes, 0o755)?;
+        files.insert(binary, bin_fp);
+
+        let link_fp = json!({"link": target, "sha256": sha256_hex(target.as_bytes())});
         for name in SHIM_NAMES {
             let p = self.shim_dir().join(name);
-            check_conflict(&p, files.get(&p))?;
             atomic_symlink(&p, &target)?;
             files.insert(p, link_fp.clone());
         }
 
-        let unit_bytes = self.render_unit()?;
-        let unit = self.units.join("switcher.service");
-        check_conflict(&unit, files.get(&unit))?;
         atomic_write(&unit, &unit_bytes, 0o644)?;
         files.insert(
             unit,
-            json!({"kind":"file","sha256":sha256_hex(&unit_bytes),"mode":0o644}),
+            json!({"file": sha256_hex(&unit_bytes), "mode": 0o644}),
         );
         self.save_manifest(&files)?;
         if use_systemd {
@@ -261,7 +262,7 @@ impl InstallPlan {
             let current = fingerprint(path)?;
             if &current == expected {
                 let _ = fs::remove_file(path);
-            } else if current["kind"] != "absent" {
+            } else if !current.is_null() {
                 preserved.push(path.clone());
             }
         }
@@ -286,7 +287,7 @@ impl InstallPlan {
         let current = fingerprint(&link)?;
         Ok(match files.get(&link) {
             Some(expected) if *expected == current => "Enabled",
-            None if current["kind"] == "absent" => "Disabled",
+            None if current.is_null() => "Disabled",
             _ => "Modified",
         })
     }
@@ -306,13 +307,17 @@ impl InstallPlan {
                     "autostart unit or link modified externally",
                 ));
             }
-            atomic_symlink(&link, "../switcher.service")?;
-            files.insert(link, json!({"kind":"link","target":"../switcher.service"}));
+            let target = "../switcher.service";
+            atomic_symlink(&link, target)?;
+            files.insert(
+                link,
+                json!({"link": target, "sha256": sha256_hex(target.as_bytes())}),
+            );
         } else if let Some(expected) = files.get(&link) {
             let current = fingerprint(&link)?;
             if &current == expected {
                 let _ = fs::remove_file(&link);
-            } else if current["kind"] != "absent" {
+            } else if !current.is_null() {
                 return Err(Error::new(409, "autostart link modified externally"));
             }
             files.remove(&link);
@@ -337,7 +342,7 @@ impl InstallPlan {
         let Some(mut files) = self.load_manifest()? else {
             return Err(Error::new(409, "Switcher is not installed"));
         };
-        let mut suspended = Vec::new();
+        let mut suspended = BTreeMap::new();
         for path in SHIM_NAMES
             .into_iter()
             .map(|n| self.shim_dir().join(n))
@@ -348,7 +353,7 @@ impl InstallPlan {
             if let Some(expected) = files.get(&path) {
                 if &fingerprint(&path)? == expected {
                     let _ = fs::remove_file(&path);
-                    suspended.push(json!({"path": path, "entry": expected}));
+                    suspended.insert(path.to_string_lossy().into_owned(), expected.clone());
                     files.remove(&path);
                 }
             }
@@ -404,15 +409,12 @@ impl InstallPlan {
         };
         let marker = self.state.join("hand-back.json");
         let record: Value = serde_json::from_slice(&fs::read(&marker)?)?;
-        for item in record["suspended"].as_array().into_iter().flatten() {
-            if let (Some(path), Some("link"), Some(target)) = (
-                item["path"].as_str().map(PathBuf::from),
-                item["entry"]["kind"].as_str(),
-                item["entry"]["target"].as_str(),
-            ) {
-                if fingerprint(&path)?["kind"] == "absent" {
+        for (path_s, entry) in record["suspended"].as_object().into_iter().flatten() {
+            let path = PathBuf::from(path_s);
+            if let Some(target) = entry["link"].as_str() {
+                if fingerprint(&path)?.is_null() {
                     atomic_symlink(&path, target)?;
-                    files.insert(path, item["entry"].clone());
+                    files.insert(path, entry.clone());
                 }
             }
         }
@@ -464,7 +466,7 @@ impl InstallPlan {
         if &current_fp != expected_fp {
             return Err(Error::new(409, "installed binary was modified externally"));
         }
-        let current_sha = expected_fp["sha256"]
+        let current_sha = expected_fp["file"]
             .as_str()
             .ok_or_else(|| Error::new(409, "invalid installed binary record"))?;
         let available = current_sha != digest;
@@ -481,7 +483,7 @@ impl InstallPlan {
             atomic_write(&backup, &fs::read(&binary)?, 0o755)?;
             atomic_write(&binary, &artifact, 0o755)?;
             files.insert(backup, current_fp);
-            files.insert(binary, json!({"kind":"file","sha256":digest,"mode":0o755}));
+            files.insert(binary, json!({"file": digest, "mode": 0o755}));
             self.save_manifest(&files)?;
             installed = true;
         }
@@ -616,5 +618,47 @@ impl Service {
             }
             _ => Err(missing()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_preflights_conflicts_and_uses_baseline_manifest_schema() {
+        let dir = std::env::temp_dir().join(format!(
+            "switcher-life-reg-{}",
+            local_file::random_hex::<8>().unwrap()
+        ));
+        let plan = InstallPlan {
+            home: dir.clone(),
+            prefix: dir.join(".local"),
+            units: dir.join(".config/systemd/user"),
+            state: dir.join(".local/state/switcher/lifecycle"),
+        };
+        let artifact = dir.join("artifact");
+        fs::create_dir_all(plan.shim_dir()).unwrap();
+        fs::write(&artifact, b"bin").unwrap();
+        // Conflicting shim must prevent writing binary.
+        fs::write(plan.shim_dir().join("codex"), b"user").unwrap();
+        assert!(plan.install(&artifact, false).is_err());
+        assert!(!plan.binary().exists());
+        fs::remove_file(plan.shim_dir().join("codex")).unwrap();
+        plan.install(&artifact, false).unwrap();
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(plan.state.join("install.json")).unwrap()).unwrap();
+        assert!(manifest["files"][plan.binary().to_str().unwrap()]["file"].is_string());
+        assert!(
+            manifest["files"][plan.shim_dir().join("codex").to_str().unwrap()]["link"].is_string()
+        );
+        plan.hand_back(&dir.join(".codex"), None).unwrap();
+        let hb: Value =
+            serde_json::from_slice(&fs::read(plan.state.join("hand-back.json")).unwrap()).unwrap();
+        assert!(hb["suspended"].is_object());
+        plan.reenable().unwrap();
+        assert!(plan.shim_dir().join("codex").is_symlink());
+        assert!(plan.uninstall(false).unwrap().is_empty());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -1,7 +1,7 @@
 use super::*;
 use local_file::random_hex;
 use sha2::{Digest, Sha256};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
 const MAX_CLOSED_LOGINS: usize = 64;
 
@@ -30,20 +30,17 @@ fn spawn_login_in(home: &std::path::Path, p: Provider) -> Result<harness::Proces
 }
 
 fn spawn_login(db: &std::path::Path, p: Provider, id: &AccountId) -> Result<harness::Process> {
-    use std::os::unix::fs::PermissionsExt;
     if matches!(id.as_str(), "." | "..") || id.as_str().contains('/') {
         return Err("invalid profile ID".into());
     }
     let parent = harness::private_root(db)?.join(p.as_str());
     let mut builder = std::fs::DirBuilder::new();
-    builder.mode(0o700);
-    builder.recursive(true).create(&parent)?;
-    let parent = harness::checked_profile(parent).ok_or("unsafe provider directory")?;
-    let home = parent.join(id.as_str());
+    builder.mode(0o700).recursive(true).create(&parent)?;
+    let home = harness::checked_profile(parent)
+        .ok_or("unsafe provider directory")?
+        .join(id.as_str());
     builder.recursive(false).create(&home)?;
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))?;
-    // Create the adapter's XDG subdirectories privately before any CLI
-    // can create them under its own umask.
     if matches!(
         p,
         Provider::Grok | Provider::OpenCode | Provider::Gemini | Provider::Copilot
@@ -55,14 +52,39 @@ fn spawn_login(db: &std::path::Path, p: Provider, id: &AccountId) -> Result<harn
     spawn_login_in(&home, p)
 }
 
-// Show short sign-in instructions and device prompts only. Do not retain
-// raw diagnostic dumps, escape sequences, or callback query strings.
+// Show short sign-in instructions and device prompts only.
 fn prompts(bytes: &[u8]) -> String {
+    const REDACT: [&str; 13] = [
+        "token",
+        "secret",
+        "password",
+        "bearer",
+        "api_key",
+        "api key",
+        "api-key",
+        "credential",
+        "authorization:",
+        "cookie",
+        "sk-",
+        "private key",
+        "eyj",
+    ];
+    const ALLOW: [&str; 10] = [
+        "device",
+        "code",
+        "sign in",
+        "sign-in",
+        "login",
+        "log in",
+        "https://",
+        "browser",
+        "visit",
+        "authenticate",
+    ];
     String::from_utf8_lossy(bytes)
         .lines()
         .filter_map(|line| {
             let line = line.trim();
-            let lower = line.to_ascii_lowercase();
             if line.len() == 9
                 && line.as_bytes()[4] == b'-'
                 && line
@@ -72,57 +94,19 @@ fn prompts(bytes: &[u8]) -> String {
             {
                 return Some(line.to_owned());
             }
+            let lower = line.to_ascii_lowercase();
             if line.len() > 1024
                 || line.contains(char::is_control)
-                || [
-                    "token",
-                    "secret",
-                    "password",
-                    "bearer",
-                    "api_key",
-                    "api key",
-                    "api-key",
-                    "credential",
-                    "authorization:",
-                    "cookie",
-                    "sk-",
-                    "private key",
-                    "eyj",
-                ]
-                .iter()
-                .any(|key| lower.contains(key))
-                || ![
-                    "device",
-                    "code",
-                    "sign in",
-                    "sign-in",
-                    "login",
-                    "log in",
-                    "https://",
-                    "browser",
-                    "visit",
-                    "authenticate",
-                ]
-                .iter()
-                .any(|key| lower.contains(key))
+                || REDACT.iter().any(|k| lower.contains(k))
+                || !ALLOW.iter().any(|k| lower.contains(k))
             {
                 return None;
             }
             let line = line.split(['?', '#']).next()?;
-            if line.contains(['{', '}', '@', '=']) {
-                return None;
-            }
-            Some(line.to_owned())
+            (!line.contains(['{', '}', '@', '='])).then(|| line.to_owned())
         })
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-enum Status {
-    Failed,
-    Pending,
-    Complete(AccountId),
-    Cancelled,
 }
 
 pub(super) struct Login {
@@ -130,7 +114,8 @@ pub(super) struct Login {
     email: Option<String>,
     existing: Option<(AccountId, Revision)>,
     idempotency_key: Option<String>,
-    status: Status,
+    status: &'static str,
+    completed_id: Option<AccountId>,
     managed: Option<AccountId>,
     native: Option<String>,
     process: Option<harness::Process>,
@@ -139,13 +124,10 @@ pub(super) struct Login {
 
 impl Login {
     fn view(&self, state: &str) -> Value {
-        let (status, id) = match &self.status {
-            Status::Failed => ("failed", None),
-            Status::Pending => ("pending", None),
-            Status::Complete(id) => ("completed", Some(id.as_str())),
-            Status::Cancelled => ("cancelled", None),
-        };
-        json!({"state":state,"provider":self.provider.as_str(),"status":status,"account_id":id,"output":self.output})
+        json!({
+            "state": state, "provider": self.provider.as_str(), "status": self.status,
+            "account_id": self.completed_id.as_ref().map(AccountId::as_str), "output": self.output,
+        })
     }
 }
 
@@ -201,16 +183,15 @@ impl Service {
         let p: Provider = string(&body["provider"])?.parse()?;
         let key = string(&body["key"]).map_err(|_| Error::from("expected a nonempty key"))?;
         let email = body.get("email").map(string).transpose()?;
-        if p == Provider::OpenCode {
+        let id = if p == Provider::OpenCode {
             let root = harness::private_root(self.store.path())?;
             let id = AccountId::new(random_hex::<16>()?)?;
             let binding = adapters::enroll_opencode_key(&root, &id, key)?;
-            self.save_account(p, id.clone(), email, &binding, None)?;
-            return self.account_view(p, &id);
-        }
-        // Other providers still use synthetic identities for offline enrollment.
-        let binding = format!("local:key:{:x}", Sha256::digest(key.trim().as_bytes()));
-        let id = self.enroll(p, email, &binding, None)?;
+            self.save_account(p, id, email, &binding, None)?
+        } else {
+            let binding = format!("local:key:{:x}", Sha256::digest(key.trim().as_bytes()));
+            self.enroll(p, email, &binding, None)?
+        };
         self.account_view(p, &id)
     }
 
@@ -219,7 +200,7 @@ impl Service {
             .logins
             .iter()
             .filter(|(_, l)| l.process.is_some())
-            .map(|(key, _)| key.clone())
+            .map(|(k, _)| k.clone())
             .collect();
         for state in pending {
             self.poll_login(&state);
@@ -240,7 +221,7 @@ impl Service {
         }
         login.process.take();
         if !matches!(exit, Ok(Some(true))) || self.finish(state).is_err() {
-            self.logins.get_mut(state).unwrap().status = Status::Failed;
+            self.logins.get_mut(state).unwrap().status = "failed";
         }
         self.remember_closed(state);
     }
@@ -253,14 +234,14 @@ impl Service {
         let p = login.provider;
         let binding = match &login.managed {
             Some(id) => {
-                if let Some(existing_binding) = login
+                if let Some(existing) = login
                     .existing
                     .as_ref()
                     .and_then(|(eid, _)| self.store.binding(eid).ok().flatten())
                     .filter(|b| b.starts_with("profile:"))
                 {
                     self.profile_home(p, id)?;
-                    existing_binding
+                    existing
                 } else {
                     let path = harness::profile_root(self.store.path())
                         .join(p.as_str())
@@ -271,12 +252,12 @@ impl Service {
             }
             None => format!("local:login:{state}"),
         };
-        let id = if let Some((id, revision)) = &login.existing {
+        let id = if let Some((id, rev)) = &login.existing {
             let mut s = self.store.load_provider_state(p)?;
             let a = s
                 .accounts
                 .iter_mut()
-                .find(|a| a.id == *id && a.account_revision == *revision)
+                .find(|a| a.id == *id && a.account_revision == *rev)
                 .ok_or(Error::new(409, "account changed during login"))?;
             a.has_binding = true;
             a.health.needs_relogin = false;
@@ -286,14 +267,15 @@ impl Service {
             self.store.upsert_account(p, a, Some(&binding))?;
             id.clone()
         } else if let Some(id) = login.managed.clone() {
-            let email = login.email.clone();
-            let native = login.native.clone();
+            let (email, native) = (login.email.clone(), login.native.clone());
             self.save_account(p, id, email.as_deref(), &binding, native.as_deref())?
         } else {
             let email = login.email.clone();
             self.enroll(p, email.as_deref(), &binding, None)?
         };
-        self.logins.get_mut(state).unwrap().status = Status::Complete(id);
+        let entry = self.logins.get_mut(state).unwrap();
+        entry.status = "completed";
+        entry.completed_id = Some(id);
         Ok(())
     }
 
@@ -321,7 +303,7 @@ impl Service {
             if let Some((state, login)) = self
                 .logins
                 .iter()
-                .find(|(_, login)| login.idempotency_key.as_deref() == Some(key))
+                .find(|(_, l)| l.idempotency_key.as_deref() == Some(key))
             {
                 if managed != login.managed.is_some()
                     || native != login.native.as_deref()
@@ -381,7 +363,8 @@ impl Service {
             existing,
             email: email.map(str::to_owned),
             idempotency_key: key.map(str::to_owned),
-            status: Status::Pending,
+            status: "pending",
+            completed_id: None,
         };
         let result = login.view(&state);
         self.logins.insert(state, login);
@@ -393,21 +376,18 @@ impl Service {
             ("POST", ["import"]) => {
                 let p: Provider = string(&body["provider"])?.parse()?;
                 let email = body.get("email").map(string).transpose()?;
+                let native = body.get("native_id").map(string).transpose()?;
                 let (binding, native) = if let Some(path) = body.get("profile") {
-                    let binding = format!("profile:{}", string(path)?);
-                    // Validate the existing directory without opening any login files.
-                    harness::checked_profile(PathBuf::from(string(path)?))
-                        .ok_or("expected an absolute, owned profile directory without links or shared write access")?;
-                    let native = body.get("native_id").map(string).transpose()?;
-                    (binding, native)
+                    let s = string(path)?;
+                    harness::checked_profile(PathBuf::from(s)).ok_or(
+                        "expected an absolute, owned profile directory without links or shared write access",
+                    )?;
+                    (format!("profile:{s}"), native)
                 } else if body["native"] == true {
                     let path = harness::checked_profile(self.home()?.join(native_dir(p)))
                         .ok_or_else(|| Error::new(409, "native profile missing or unsafe"))?;
-                    let path = path.to_str().ok_or("expected UTF-8 native profile path")?;
-                    (
-                        format!("profile:{path}"),
-                        body.get("native_id").map(string).transpose()?,
-                    )
+                    let s = path.to_str().ok_or("expected UTF-8 native profile path")?;
+                    (format!("profile:{s}"), native)
                 } else {
                     (format!("local:import:{}", email.unwrap_or("default")), None)
                 };
@@ -428,11 +408,11 @@ impl Service {
             .logins
             .get_mut(state)
             .ok_or(Error::new(404, "unknown login"))?;
-        match (action, &login.status) {
-            ("poll", _) | ("finish", Status::Complete(_)) | ("cancel", Status::Cancelled) => (),
-            ("cancel", Status::Pending) => {
+        match (action, login.status) {
+            ("poll", _) | ("finish", "completed") | ("cancel", "cancelled") => (),
+            ("cancel", "pending") => {
                 let process = login.process.take();
-                login.status = Status::Cancelled;
+                login.status = "cancelled";
                 let view = login.view(state);
                 self.remember_closed(state);
                 if let Some(child) = process {
@@ -442,7 +422,7 @@ impl Service {
                     });
                 }
             }
-            ("finish", Status::Pending) => {
+            ("finish", "pending") => {
                 if login.managed.is_some() {
                     return Err(Error::new(409, "wait for the official harness to finish"));
                 }

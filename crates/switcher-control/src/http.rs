@@ -310,6 +310,28 @@ impl Read for Incoming<'_> {
     }
 }
 
+fn parse_headers<'a>(
+    lines: impl Iterator<Item = &'a str>,
+) -> std::result::Result<HashMap<String, &'a str>, &'static str> {
+    let mut fields = HashMap::new();
+    for line in lines {
+        let (key, value) = line.split_once(':').ok_or("invalid header")?;
+        if key.is_empty()
+            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || value.contains(['\n', '\r', '\0'])
+            || fields
+                .insert(key.to_ascii_lowercase(), value.trim())
+                .is_some()
+        {
+            return Err("invalid or duplicate header");
+        }
+    }
+    if fields.contains_key("transfer-encoding") {
+        return Err("unsupported transfer encoding");
+    }
+    Ok(fields)
+}
+
 // One request per connection. Never interpret a second framing or pipeline a mutation.
 fn receive(socket: &TcpStream, server: &Server) -> Result<Response> {
     let addr = socket.local_addr()?;
@@ -345,19 +367,7 @@ fn receive(socket: &TcpStream, server: &Server) -> Result<Response> {
     {
         return Err("invalid request".into());
     }
-    let mut fields = HashMap::new();
-    for line in lines {
-        let (key, value) = line.split_once(':').ok_or("invalid header")?;
-        if key.is_empty()
-            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            || value.contains(['\n', '\r', '\0'])
-            || fields
-                .insert(key.to_ascii_lowercase(), value.trim())
-                .is_some()
-        {
-            return Err("invalid or duplicate header".into());
-        }
-    }
+    let fields = parse_headers(lines)?;
     let host = fields.get("host").copied().unwrap_or_default();
     if host != addr.to_string() && !host.eq_ignore_ascii_case(&format!("localhost:{}", addr.port()))
     {
@@ -377,9 +387,6 @@ fn receive(socket: &TcpStream, server: &Server) -> Result<Response> {
         || (method != "GET" && origin.is_none() && (!json || site.is_some()))
     {
         return Err(Error::new(403, "same origin or local JSON required"));
-    }
-    if fields.contains_key("transfer-encoding") {
-        return Err("unsupported transfer encoding".into());
     }
     let length: usize = fields
         .get("content-length")
@@ -696,25 +703,12 @@ pub(super) fn send_json(
         .and_then(|(s, _)| s.parse::<u16>().ok())
         .filter(|s| (100..600).contains(s))
         .ok_or_else(invalid)?;
-    let mut length = None;
-    for line in lines {
-        let (k, v) = line.split_once(':').ok_or_else(invalid)?;
-        if k.is_empty()
-            || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            || v.contains(['\r', '\n', '\0'])
-            || k.eq_ignore_ascii_case("transfer-encoding")
-        {
-            return Err(invalid());
-        }
-        if k.eq_ignore_ascii_case("content-length") {
-            let v = v.trim();
-            if length.is_some() || !v.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(invalid());
-            }
-            length = Some(v.parse::<usize>().map_err(|_| invalid())?);
-        }
-    }
-    let length = length.ok_or_else(invalid)?;
+    let fields = parse_headers(lines).map_err(|_| invalid())?;
+    let length = fields
+        .get("content-length")
+        .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|v| v.parse::<usize>().ok())
+        .ok_or_else(invalid)?;
     if body.len() < length {
         return Err(if peer { invalid() } else { unavailable() });
     }

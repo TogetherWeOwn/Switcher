@@ -10,47 +10,38 @@ const COMMANDS: &[(&str, &str)] = &[
     ("licenses", "List component licenses"),
     ("help", "Show usage and commands"),
     ("status", "Inspect local state and active accounts"),
-    (
-        "accounts [--provider P]",
-        "List accounts and their policies",
-    ),
+    ("accounts [--provider P]", "List accounts and policies"),
     ("use ACCOUNT", "Select an account manually"),
     (
         "add-key PROVIDER [--key K]",
-        "Store an OpenCode Go key (prefer stdin). Other providers are simulated",
+        "Store OpenCode Go key (prefer stdin)",
     ),
     (
         "login PROVIDER [--harness] [--wait]",
-        "Start local enrollment or run the official harness",
+        "Start login or official harness",
     ),
     (
         "login finish|cancel|status STATE",
-        "Complete, cancel or poll a local login",
+        "Finish, cancel or poll a login",
     ),
     (
-        "login import PROVIDER [--native|--profile DIR [--native-id ID]]",
-        "Bind an existing harness profile or import a simulated account",
+        "login import PROVIDER [--native|--profile DIR]",
+        "Bind or import profile",
     ),
     ("remove ACCOUNT --yes", "Remove a local account"),
     (
         "limit ACCOUNT [1..95|off]",
-        "Inspect or change the reserve percentage",
+        "Inspect or set reserve percent",
     ),
-    (
-        "ends ACCOUNT [YYYY-MM-DD|off]",
-        "Inspect or change the subscription end date",
-    ),
-    (
-        "inactive ACCOUNT [on|off]",
-        "Inspect or change account inactivity",
-    ),
+    ("ends ACCOUNT [YYYY-MM-DD|off]", "Inspect or set end date"),
+    ("inactive ACCOUNT [on|off]", "Inspect or toggle inactivity"),
     (
         "auto-reset ACCOUNT [on|off|global]",
-        "Set the weekly reset override",
+        "Set weekly reset override",
     ),
     (
         "fable-reset ACCOUNT [fable|weekly|both|off]",
-        "Choose automatic reset windows",
+        "Set automatic reset windows",
     ),
     (
         "settings [set KEY=BOOL ...]",
@@ -58,24 +49,21 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "providers [hide P|show P|order P...]",
-        "List, hide, show or reorder providers",
+        "Hide, show or reorder providers",
     ),
     (
         "skill [install|remove] [--dir DIR]",
-        "Inspect or manage the bundled agent skill",
+        "Manage the bundled agent skill",
     ),
     ("quit --yes", "Stop the local service"),
-    (
-        "install [--files-only]",
-        "Install Switcher and the shim links",
-    ),
+    ("install [--files-only]", "Install Switcher and shim links"),
     (
         "uninstall --yes [--files-only]",
         "Remove owned installation files",
     ),
     (
         "antigravity-statusline [--other-models]",
-        "Format official agy status input",
+        "Format official agy status",
     ),
     ("tray", "Open the compact panel"),
     ("refresh [ACCOUNT]", "Refresh account usage"),
@@ -107,24 +95,21 @@ const COMMANDS: &[(&str, &str)] = &[
         "Switch to local work while away",
     ),
     (
-        "phone [on|off|request|approve ID|deny ID|revoke ID --yes]",
+        "phone [on|off|request|approve|deny|revoke]",
         "Manage phone access",
     ),
     (
-        "desktop [connect|disconnect|restart --yes|sync --yes]",
+        "desktop [connect|disconnect|restart|sync]",
         "Configure Desktop routing",
     ),
     (
-        "setup [codex [--undo|--test|--reselect|--remove-legacy]]",
-        "Configure managed CLI launches",
+        "setup [codex [--undo|--test|--reselect]]",
+        "Configure managed launches",
     ),
+    ("hand-back [on --yes|off]", "Restore native CLI management"),
     (
-        "hand-back [on --yes|off]",
-        "Restore native CLI account management",
-    ),
-    (
-        "antigravity [local on|off|sync|dismiss|mode local|multi --yes]",
-        "Manage local and multi-account modes",
+        "antigravity [local on|off|sync|mode]",
+        "Manage local/multi modes",
     ),
     (
         "awake [on [DURATION]|off] [--battery N]",
@@ -256,7 +241,8 @@ pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value
         }
         ("add-key", [p] | [p, "--key", _]) => {
             let p = provider(p)?;
-            let input = key(args.get(2).copied())?;
+            let val = args.get(2).copied().map(plain).transpose()?;
+            let input = key(val)?;
             call("POST", "accounts", json!({"provider":p,"key":input}))
         }
         ("login", [p, "--harness"]) => {
@@ -269,10 +255,10 @@ pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value
         ("login", [p]) => call("POST", "login", json!({"provider":provider(p)?})),
         ("login", ["import", p]) => call("POST", "login/import", json!({"provider":provider(p)?})),
         ("login", ["import", p, "--profile", dir, tail @ ..]) => {
-            let mut data = json!({"provider":provider(p)?,"profile":std::path::absolute(dir).map_err(failure)?});
+            let mut data = json!({"provider":provider(p)?,"profile":std::path::absolute(plain(dir)?).map_err(failure)?});
             match tail {
                 [] => (),
-                ["--native-id", id] => data["native_id"] = json!(id),
+                ["--native-id", id] => data["native_id"] = json!(plain(id)?),
                 _ => return Err(usage("expected --native-id ID")),
             }
             post("login/import", data)
@@ -330,9 +316,11 @@ pub(super) fn invoke(addr: SocketAddr, cmd: &str, args: &[&str]) -> Result<Value
         }
         ("skill", _) => {
             let (action, dir) = match args {
-                [action, "--dir", dir] | ["--dir", dir, action] => (Some(*action), Some(*dir)),
-                ["--dir", dir] => (None, Some(*dir)),
-                [action] => (Some(*action), None),
+                [action, "--dir", dir] | ["--dir", dir, action] => {
+                    (Some(plain(action)?), Some(plain(dir)?))
+                }
+                ["--dir", dir] => (None, Some(plain(dir)?)),
+                [action] => (Some(plain(action)?), None),
                 [] => (None, None),
                 _ => return Err(usage("invalid skill arguments")),
             };
