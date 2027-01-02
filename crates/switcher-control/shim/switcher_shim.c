@@ -142,9 +142,11 @@ static _Noreturn void fallback(const struct ctx *ctx) {
 }
 
 static size_t append(const struct ctx *ctx, char *out, size_t n, const char *s) {
-    size_t len = length(s);
-    if (n + len >= PATH_MAX) fallback(ctx);
-    return n + copy(out + n, s, len);
+    for (; n < PATH_MAX; ++n, ++s) {
+        out[n] = *s;
+        if (!*s) return n;
+    }
+    fallback(ctx);
 }
 
 static size_t join(const struct ctx *ctx, char *out, size_t n, const char *s) {
@@ -420,6 +422,12 @@ static void read_exact(const struct ctx *ctx, int fd, byte *bytes, size_t size) 
     }
 }
 
+// Suppress sequential readahead for the short SQLite and WAL index headers.
+static void read_header(const struct ctx *ctx, int fd, byte *bytes, size_t size) {
+    call(SYS_fadvise64, fd, 0, 0, POSIX_FADV_RANDOM, 0);
+    read_exact(ctx, fd, bytes, size);
+}
+
 static size_t read_cache(const struct ctx *ctx, int dirfd, const char *path, uint32_t owner, byte *cache) {
     struct statx st;
     int fd = open_read(dirfd, path, O_NOFOLLOW | O_NONBLOCK);
@@ -429,9 +437,9 @@ static size_t read_cache(const struct ctx *ctx, int dirfd, const char *path, uin
     read_exact(ctx, fd, cache, size);
     uint32_t hash = 0x811c9dc5;
     for (size_t i = 16; i < size; ++i) hash = (hash ^ cache[i]) * 0x01000193u;
+    // The flags word contains three boolean bytes and a reserved zero byte.
     if (!same_bytes(cache, "SWLNCH01", 8) || le32(cache + 8) != size
-        || le32(cache + 12) != hash || cache[FLAGS] > 1 || cache[177] > 1
-        || cache[178] > 1 || cache[179]) fallback(ctx);
+        || le32(cache + 12) != hash || (le32(cache + FLAGS) & ~0x00010101u)) fallback(ctx);
     return size;
 }
 
@@ -442,18 +450,17 @@ static __attribute__((noinline)) size_t check_stamp(const struct ctx *ctx, int d
     byte hdr[100];
     check_file(ctx, fd, &st, sizeof(hdr));
     size_t size = read_cache(ctx, dirfd, base, st.stx_uid, cache);
-    // Only the SQLite header is needed. Suppress sequential readahead on cold launches.
-    call(SYS_fadvise64, fd, 0, 0, POSIX_FADV_RANDOM, 0);
-    read_exact(ctx, fd, hdr, sizeof(hdr));
+    read_header(ctx, fd, hdr, sizeof(hdr));
+    // SQLite stores user_version at offset 60 in big-endian byte order.
     if (device(&st) != le64(cache + 16)
         || st.stx_ino != le64(cache + 24) || st.stx_size != le64(cache + 32)
         || (uint64_t)st.stx_mtime.tv_sec != le64(cache + 40)
         || st.stx_mtime.tv_nsec != le64(cache + 48)
         || (uint64_t)st.stx_ctime.tv_sec != le64(cache + 56)
         || st.stx_ctime.tv_nsec != le64(cache + 64)
-        || !same_bytes(hdr, "SQLite format 3", 16) || !same_bytes(hdr + 60, "\0\0\0\1", 4)
-        || !same_bytes(cache + 72, hdr + 24, 8) || !same_bytes(cache + 80, hdr + 40, 4)
-        || !same_bytes(cache + 84, hdr + 60, 4) || !same_bytes(cache + 88, hdr + 92, 4)
+        || !same_bytes(hdr, "SQLite format 3", 16) || __builtin_bswap32(le32(hdr + 60)) != 1
+        || le64(cache + 72) != le64(hdr + 24) || le32(cache + 80) != le32(hdr + 40)
+        || le32(cache + 84) != le32(hdr + 60) || le32(cache + 88) != le32(hdr + 92)
         || le64(cache + 92)) fallback(ctx);
 
     uint32_t mode = le32(cache + 100);
@@ -478,7 +485,7 @@ static __attribute__((noinline)) size_t check_stamp(const struct ctx *ctx, int d
     if (rc || !S_ISREG(st.stx_mode) || st.stx_size != le64(cache + 112)) fallback(ctx);
     if (mode == 1) {
         if (st.stx_ino != le64(cache + 104)) fallback(ctx);
-        read_exact(ctx, fd, shm, sizeof(shm));
+        read_header(ctx, fd, shm, sizeof(shm));
         if (!same_bytes(shm, shm + 48, 48) || !same_bytes(shm, cache + 128, 48)) fallback(ctx);
     }
     return size;
@@ -508,8 +515,7 @@ static void check_value(const struct ctx *ctx, const byte *p, size_t len, bool m
         fallback(ctx);
 }
 
-static bool profile(const struct ctx *ctx, enum provider provider, char *home) {
-    char db[PATH_MAX];
+static bool profile(const struct ctx *ctx, enum provider provider, char *home, char *db) {
     const char *path = ctx->env.value[ENV_DB];
     size_t len;
     if (path) {
@@ -572,23 +578,24 @@ static uint32_t scan_auxv(char **env_end, const char **execfn) {
     return uid == UINT32_MAX ? call(SYS_geteuid, 0, 0, 0, 0, 0) : uid;
 }
 
-static void check_home(const struct ctx *ctx, const char *home, uint32_t uid) {
+static void check_home(const struct ctx *ctx, const char *home, uint32_t uid, char *canon) {
     int fd = open_read(AT_FDCWD, home, O_PATH | O_DIRECTORY | O_NOFOLLOW);
     struct statx st;
     if (fd < 0 || metadata(fd, "", AT_EMPTY_PATH, STATX_TYPE | STATX_MODE | STATX_UID, &st)
         || !S_ISDIR(st.stx_mode)
         || (st.stx_mode & 0522) != 0500 || st.stx_uid != uid) fallback(ctx);
 
-    char proc[32], canon[PATH_MAX];
-    size_t n = copy(proc, "/proc/self/fd/", sizeof("/proc/self/fd/") - 1);
-    unsigned divisor = 1;
-    while ((unsigned)fd / divisor >= 10) divisor *= 10;
+    static const char prefix[] = "/proc/self/fd/";
+    char proc[sizeof(prefix) + 10]; // Up to ten decimal digits for a nonnegative int.
+    char *path = proc + sizeof(proc);
+    *--path = 0;
     do {
-        proc[n++] = '0' + (unsigned)fd / divisor % 10;
-        divisor /= 10;
-    } while (divisor);
-    proc[n] = 0;
-    if (read_link(proc, canon) < 0 || !equal(canon, home)) fallback(ctx);
+        *--path = '0' + fd % 10;
+        fd /= 10;
+    } while (fd);
+    path -= sizeof(prefix) - 1;
+    __builtin_memcpy(path, prefix, sizeof(prefix) - 1);
+    if (read_link(path, canon) < 0 || !equal(canon, home)) fallback(ctx);
 }
 
 struct setting { const char *key, *child; };
@@ -675,7 +682,8 @@ _Noreturn void shim_start(uintptr_t *stack) {
     const char *execfn = NULL;
     uint32_t uid = scan_auxv(orig_envp + envc, &execfn);
     const char *target = resolve_target(&ctx, name, alias, configured, execfn, file);
-    bool managed = profile(&ctx, p, home);
+    char scratch[PATH_MAX]; // Reuse the database path buffer for the canonical home.
+    bool managed = profile(&ctx, p, home, scratch);
     if (!managed && !configured) {
         execute(target, argv, orig_envp);
         fallback(&ctx);
@@ -684,12 +692,12 @@ _Noreturn void shim_start(uintptr_t *stack) {
     struct setting set[5];
     size_t count = 0;
     if (managed) {
-        check_home(&ctx, home, uid);
+        check_home(&ctx, home, uid, scratch);
         count = settings(&ctx, p, home, set);
     }
     char *new_envp[envc + count + 1];
-    // Pack the assignments together so short profile paths touch one page.
-    char additions[5 * PATH_MAX];
+    // Reserve only the selected settings. Stack probes touch every reserved page.
+    char additions[count ? count * PATH_MAX : 1];
     char *next = additions;
     size_t n = 0;
     for (size_t i = 0; i < envc; ++i)
