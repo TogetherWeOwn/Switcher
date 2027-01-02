@@ -29,7 +29,7 @@ fn provider_entry<'a>(state: &'a Value, id: &str) -> &'a Value {
         .unwrap()
         .iter()
         .find(|p| p["id"] == id)
-        .unwrap_or_else(|| panic!("missing provider {id} in {state}"))
+        .unwrap_or_else(|| panic!("missing provider {id}"))
 }
 
 struct Fixture(PathBuf);
@@ -734,10 +734,16 @@ fn early_errors_allow_large_json_writes_to_finish() {
         socket.write_all(body.as_bytes()).unwrap();
         let mut data = String::new();
         socket.read_to_string(&mut data).unwrap();
-        assert!(data.starts_with(&format!("HTTP/1.1 {status} ")), "{data}");
+        assert!(
+            data.starts_with(&format!("HTTP/1.1 {status} ")),
+            "expected HTTP/1.1 {status}"
+        );
         let (_, json_body) = data.split_once("\r\n\r\n").unwrap();
         let err: Value = serde_json::from_str(json_body).unwrap();
-        assert!(err["error"].is_string(), "{err}");
+        assert!(
+            err["error"].is_string(),
+            "expected error string for HTTP {status}"
+        );
     }
     request(addr, &f.db(), "POST", "/api/quit", &json!({})).unwrap();
     server.join().unwrap();

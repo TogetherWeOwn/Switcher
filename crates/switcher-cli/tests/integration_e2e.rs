@@ -208,7 +208,7 @@ fn unified_service_browser_phone_hub_and_stopped_shim() {
         &["setup", "codex", "--test"],
     ] {
         let err = s.cli(cmd, "", 1);
-        assert!(err["error"].is_string(), "{cmd:?}: {err}");
+        assert!(err["error"].is_string(), "{cmd:?}: expected error string");
     }
 
     s.ok(&["phone", "on"]);
@@ -818,7 +818,7 @@ for line in sys.stdin:
             assert!(!worker.is_finished());
             fs::write(&release, "").unwrap();
             let error = worker.join().unwrap();
-            assert!(error["error"].is_string(), "{error}");
+            assert!(error["error"].is_string(), "expected error string");
             if !quit {
                 let after = s.api("GET", "/api/state", Value::Null, 200);
                 assert_eq!(after["accounts"][0]["reserve"], 20);

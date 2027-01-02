@@ -530,7 +530,7 @@ fn s4_autostart_crash_between_symlink_and_manifest_wedges_modified() {
         .unwrap();
     assert!(
         retry_enable.is_ok() && after_enable["status"] == "Enabled",
-        "autostart remained permanently wedged in Modified after crash: {after_enable}"
+        "autostart remained permanently wedged in Modified after crash"
     );
 }
 

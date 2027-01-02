@@ -433,7 +433,7 @@ proptest! {
         prop_assert!(read_res.is_ok(), "client read hit reset: {read_res:?}");
         prop_assert!(
             resp.starts_with(&format!("HTTP/1.1 {expected_status} ")),
-            "unexpected response: {resp}"
+            "expected HTTP/1.1 {expected_status}"
         );
         let (_, json_body) = resp.split_once("\r\n\r\n").unwrap();
         let parsed: Value = serde_json::from_str(json_body).unwrap();
