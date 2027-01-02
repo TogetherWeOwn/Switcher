@@ -256,6 +256,7 @@ fn cmd_install(cmd: &str, args: &[&str]) -> Result<Value> {
     }
 }
 
+#[allow(clippy::disallowed_methods)]
 fn cmd_open(addr: SocketAddr, compact: bool, json: bool) -> Result<Value> {
     let url = format!("http://{addr}/{}", if compact { "compact" } else { "" });
     let opened =

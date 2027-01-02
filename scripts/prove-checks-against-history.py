@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Empirically prove every new architectural check fails on a real historical mistake
+and passes on the current working tree.
+
+Extracts real historical commits via `git archive <sha>` into a temporary directory
+and runs `scripts/check-arch.py --rule <rule> --root <snapshot>` against each broken
+commit and against the current tree. For rules that enforce invariants with no prior
+committed violation (e.g. R01 HTTP crates, R06 allow-scope, R13 exception format),
+applies the minimal realistic regression mutation to a disposable copy of HEAD and
+proves the rule fails before exiting.
+"""
+
+from __future__ import annotations
+
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+CHECKER = REPO / "scripts/check-arch.py"
+
+# (rule_id, broken_sha, description)
+REAL_HISTORY_REPLAYS = [
+    (
+        "R02-no-raw-sockets-outside-transport",
+        "719f5e5",
+        "PR #10: standalone web server opened TcpListener outside transport owner (crates/switcher-web/src/server.rs)",
+    ),
+    (
+        "R03-no-raw-flock",
+        "c441434",
+        "PR #21: StateStore and SessionSync used raw File::try_lock without explicit Drop unlock (fixed in 2857cf6)",
+    ),
+    (
+        "R03-no-raw-flock",
+        "8832758",
+        "main before refactor: adapters/codex/skill/lifecycle still called raw File::lock() without explicit Drop unlock",
+    ),
+    (
+        "R05-unsafe-boundary",
+        "8832758",
+        "main before refactor: blanket `unsafe impl Send for Service` and missing `#![forbid(unsafe_code)]` on cli/web",
+    ),
+    (
+        "R07-bounded-subprocess",
+        "acb4fca",
+        "PR #16: Claude and Antigravity probes called unbounded Command::output() (fixed in dd55ca5)",
+    ),
+    (
+        "R07-bounded-subprocess",
+        "8832758",
+        "main before refactor: lifecycle.rs called unbounded Command::new(\"systemctl\").status()",
+    ),
+    (
+        "R08-approved-kdf",
+        "8e16d3c",
+        "PR #19: handwritten PBKDF2-SHA256 triggered CodeQL alerts (fixed with Argon2id in 0f20442)",
+    ),
+    (
+        "R09-web-assets",
+        "99116b1",
+        "PR #27 pass 3: minified themes.css/app.css/app.js/index.html to chase LOC target (restored in c78ab13)",
+    ),
+    (
+        "R10-ci-locked",
+        "71b3431",
+        "PR #3: CI ran unlocked `cargo clippy` before `cargo test --locked` (fixed in f486d4e)",
+    ),
+    (
+        "R11-no-ambient-test-home",
+        "0ce7d03",
+        "PR #27 pass 1: usage unit test called import_home(), reading ambient $CODEX_HOME (fixed in 354a310)",
+    ),
+    (
+        "R12-lifecycle-read-safety",
+        "c78ab13",
+        "PR #27 pass 4: `if let Some(layout)` accepted lifecycle records missing layout (fixed in 195b505)",
+    ),
+    (
+        "R12-lifecycle-read-safety",
+        "195b505",
+        "PR #27 pass 5: `if let Ok(bytes) = fs::read(&hb_path)` swallowed unreadable hand-back errors (fixed in 6839b28)",
+    ),
+]
+
+
+def extract_commit(sha: str, dest: pathlib.Path) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    archive = subprocess.run(
+        ["git", "-C", str(REPO), "archive", sha],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["tar", "-x", "-C", str(dest)],
+        input=archive.stdout,
+        check=True,
+    )
+
+
+def run_rule(rule: str, root: pathlib.Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(CHECKER), "--rule", rule, "--root", str(root)],
+        text=True,
+        capture_output=True,
+    )
+
+
+def prove_mutation(tmp: pathlib.Path, rule: str, desc: str, mutate) -> bool:
+    case_dir = tmp / f"mut-{rule}"
+    shutil.copytree(REPO / "crates", case_dir / "crates")
+    shutil.copy2(REPO / "Cargo.toml", case_dir / "Cargo.toml")
+    shutil.copy2(REPO / "Cargo.lock", case_dir / "Cargo.lock")
+    mutate(case_dir)
+    broken = run_rule(rule, case_dir)
+    fixed = run_rule(rule, REPO)
+    ok = broken.returncode != 0 and fixed.returncode == 0
+    diag = (broken.stderr.strip().splitlines() or [""])[0]
+    status = "PROVED" if ok else "FAILED"
+    print(f"[{status}] {rule} (mutation: {desc})")
+    print(f"         broken exit={broken.returncode}: {diag}")
+    print(f"         HEAD   exit={fixed.returncode}")
+    return ok
+
+
+def main() -> int:
+    all_ok = True
+    with tempfile.TemporaryDirectory(prefix="switcher-prove-history-") as td:
+        tmp = pathlib.Path(td)
+        print("=== Replaying checks against real historical broken commits ===")
+        for idx, (rule, sha, desc) in enumerate(REAL_HISTORY_REPLAYS, start=1):
+            snap = tmp / f"hist-{idx}-{sha}"
+            extract_commit(sha, snap)
+            broken = run_rule(rule, snap)
+            fixed = run_rule(rule, REPO)
+            ok = broken.returncode != 0 and fixed.returncode == 0
+            all_ok &= ok
+            diag = (broken.stderr.strip().splitlines() or [""])[0]
+            status = "PROVED" if ok else "FAILED"
+            print(f"[{status}] {rule} @ {sha} ({desc})")
+            print(f"         broken exit={broken.returncode}: {diag}")
+            print(f"         HEAD   exit={fixed.returncode}")
+
+        print("\n=== Proving guardrail rules with minimal negative fixtures ===")
+        all_ok &= prove_mutation(
+            tmp,
+            "R01-no-http-client-crates",
+            "adding reqwest to switcher-control/Cargo.toml",
+            lambda d: (d / "crates/switcher-control/Cargo.toml").write_text(
+                (d / "crates/switcher-control/Cargo.toml").read_text()
+                + '\nreqwest = "0.12"\n'
+            ),
+        )
+        all_ok &= prove_mutation(
+            tmp,
+            "R04-no-raw-fs-write",
+            "adding raw fs::write in production adapters.rs",
+            lambda d: (d / "crates/switcher-control/src/adapters.rs").write_text(
+                'fn bad() { let _ = std::fs::write("/tmp/x", b"y"); }\n'
+                + (d / "crates/switcher-control/src/adapters.rs").read_text()
+            ),
+        )
+        all_ok &= prove_mutation(
+            tmp,
+            "R06-disallowed-allow-scope",
+            "adding unscoped #[allow(clippy::disallowed_methods)] in adapters.rs",
+            lambda d: (d / "crates/switcher-control/src/adapters.rs").write_text(
+                "#[allow(clippy::disallowed_methods)]\nfn bypass() {}\n"
+                + (d / "crates/switcher-control/src/adapters.rs").read_text()
+            ),
+        )
+        all_ok &= prove_mutation(
+            tmp,
+            "R13-exception-format",
+            "adding expired arch-allow exception in adapters.rs",
+            lambda d: (d / "crates/switcher-control/src/adapters.rs").write_text(
+                "// arch-allow: reason=temp expires=2020-01-01 approved-by=ops\n"
+                + (d / "crates/switcher-control/src/adapters.rs").read_text()
+            ),
+        )
+
+        print("\n=== Proving clippy.toml disallowed-methods fails on pre-refactor main (8832758) ===")
+        clippy_snap = tmp / "hist-clippy-8832758"
+        extract_commit("8832758", clippy_snap)
+        shutil.copy2(REPO / "clippy.toml", clippy_snap / "clippy.toml")
+        broken_clippy = subprocess.run(
+            ["cargo", "clippy", "--workspace", "--lib", "--bins", "--locked", "--", "-D", "warnings"],
+            cwd=clippy_snap,
+            text=True,
+            capture_output=True,
+        )
+        fixed_clippy = subprocess.run(
+            ["cargo", "clippy", "--workspace", "--lib", "--bins", "--locked", "--", "-D", "warnings"],
+            cwd=REPO,
+            text=True,
+            capture_output=True,
+        )
+        clippy_ok = (
+            broken_clippy.returncode != 0
+            and "clippy::disallowed-methods" in broken_clippy.stderr
+            and fixed_clippy.returncode == 0
+        )
+        all_ok &= clippy_ok
+        first_err = next(
+            (l for l in broken_clippy.stderr.splitlines() if "disallowed method" in l),
+            broken_clippy.stderr.splitlines()[0] if broken_clippy.stderr.splitlines() else "",
+        )
+        status = "PROVED" if clippy_ok else "FAILED"
+        print(f"[{status}] clippy.toml disallowed-methods @ 8832758 (pre-refactor main)")
+        print(f"         broken exit={broken_clippy.returncode}: {first_err}")
+        print(f"         HEAD   exit={fixed_clippy.returncode}")
+
+    if not all_ok:
+        print("\nONE OR MORE CHECK PROOFS FAILED", file=sys.stderr)
+        return 1
+    print("\nALL 13 ARCH RULES + CLIPPY DISALLOWED-METHODS PROVED: every check failed on its broken fixture and passed on HEAD.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

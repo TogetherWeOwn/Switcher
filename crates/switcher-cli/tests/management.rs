@@ -349,3 +349,25 @@ fn disconnect_after_connect_exits_with_service_unavailable() {
     fixture.cli(&["status"], "", 3);
     server.join().unwrap();
 }
+
+#[test]
+fn cli_rejects_unknown_flags_as_option_values_and_matches_help() {
+    // Replays PR #27 (9b67802 -> 0ce7d03 -> 354a310): flags must never be swallowed as values.
+    let fixture = Instance::new("strict-flags");
+    for bad in [
+        &["add-key", "codex", "--key", "--unexpected"][..],
+        &["login", "import", "codex", "--profile", "--unexpected"][..],
+        &["skill", "install", "--dir", "--unexpected"][..],
+        &["insights", "--range", "--unexpected"][..],
+        &["forecast", "--days", "--unexpected"][..],
+        &["antigravity", "mode", "--unexpected"][..],
+        &["awake", "--battery", "--unexpected"][..],
+    ] {
+        fixture.cli(bad, "", 2);
+    }
+    let help = fixture.ok(&["help"]);
+    let text = help.as_str().unwrap();
+    for expected in ["--native-id", "--kind", "--lid", "--display-sleep", "--yes"] {
+        assert!(text.contains(expected), "help missing {expected}:\n{text}");
+    }
+}
