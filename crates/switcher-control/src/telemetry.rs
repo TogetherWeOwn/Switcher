@@ -1,19 +1,14 @@
 use super::*;
 use crate::linux::*;
-use switcher_usage::{
-    Archive, BurnWindow, Calendar, Depletion, ForecastDays, LogSource, PricingTable, QuotaEvent,
-    QuotaEventKind, QuotaKey, Range, UsageTotals,
-};
+use crate::usage::{Archive, Depletion, QuotaEvent, QuotaEventKind, QuotaKey, Range, UsageTotals};
 
-impl From<switcher_usage::Error> for Error {
-    fn from(_: switcher_usage::Error) -> Self {
-        Self::new(500, "usage archive operation failed")
-    }
+fn usage_err(_: String) -> Error {
+    Error::new(500, "usage archive operation failed")
 }
 
 fn totals(t: &UsageTotals) -> Value {
     json!({"records":t.records,"tokens":t.tokens.processed(),"cost":t.total_cost().map(|n|n.0 as f64/1e6),
-        "unpriced":t.unpriced_records,"cache_savings":t.cache_savings().map(|n|n.0 as f64/1e6)})
+        "unpriced":t.unpriced_records,"cache_savings":Value::Null})
 }
 
 fn rows<'a>(name: &str, items: impl Iterator<Item = (String, &'a UsageTotals)>) -> Vec<Value> {
@@ -38,9 +33,10 @@ fn event(e: &QuotaEvent) -> Value {
 impl Service {
     pub(super) fn archive(&mut self) -> Result<&mut Archive> {
         if self.archive.is_none() {
-            self.archive = Some(Archive::open(
-                self.store.path().with_added_extension("usage"),
-            )?)
+            self.archive = Some(
+                Archive::open(self.store.path().with_added_extension("usage"))
+                    .map_err(usage_err)?,
+            )
         }
         Ok(self.archive.as_mut().unwrap())
     }
@@ -73,33 +69,30 @@ impl Service {
         match (method, path) {
             ("PUT", ["tokens", "device"]) => return self.device("tokens.device", body),
             ("POST", ["tokens", "refresh"]) => {
-                let sources = LogSource::from_home(&self.home()?);
+                let home = self.home()?;
                 let device = self
                     .store
                     .get_settings()?
                     .remove("tokens.device")
                     .unwrap_or_else(|| "local".into());
-                let mut records = 0;
-                for source in sources {
-                    records += self
-                        .archive()?
-                        .import_source(&device, &source)?
-                        .added_records;
-                }
+                let records = self
+                    .archive()?
+                    .import_home(&device, &home)
+                    .map_err(usage_err)?;
                 return Ok(json!({"added_records":records,"device":device}));
             }
             ("GET", ["insights", "limits"]) => {
                 let days = match option("forecast", "7") {
-                    "1" => ForecastDays::One,
-                    "7" => ForecastDays::Seven,
-                    "30" => ForecastDays::Thirty,
+                    "1" => 1,
+                    "7" => 7,
+                    "30" => 30,
                     _ => return Err("invalid forecast horizon".into()),
                 };
                 let burn = match option("burn", "6") {
-                    "1" => BurnWindow::Hours1,
-                    "3" => BurnWindow::Hours3,
-                    "6" => BurnWindow::Hours6,
-                    "24" => BurnWindow::Hours24,
+                    "1" => 1,
+                    "3" => 3,
+                    "6" => 6,
+                    "24" => 24,
                     _ => return Err("invalid burn window".into()),
                 };
                 let mut keys = vec![];
@@ -118,7 +111,9 @@ impl Service {
                                     account: account.id.clone(),
                                     window: w.kind.clone(),
                                 };
-                                self.archive()?.record_quota(&key, time, Some(w))?;
+                                self.archive()?
+                                    .record_quota(&key, time, Some(w))
+                                    .map_err(usage_err)?;
                                 if !keys.contains(&key) {
                                     keys.push(key)
                                 }
@@ -126,7 +121,10 @@ impl Service {
                         }
                     }
                 }
-                let f = self.archive()?.forecast(at, days, burn, &keys)?;
+                let f = self
+                    .archive()?
+                    .forecast(at, days, burn, &keys)
+                    .map_err(usage_err)?;
                 let pools=f.pools.iter().map(|p|{
                     let depletion=match p.depletion {
                         Depletion::Unknown=>Value::Null,
@@ -163,9 +161,7 @@ impl Service {
             "all" => Range::All,
             _ => return Err("invalid range".into()),
         };
-        let report =
-            self.archive()?
-                .insights(range, at, Calendar::SystemLocal, &PricingTable::default())?;
+        let report = self.archive()?.insights(range, at).map_err(usage_err)?;
         let r = &report;
         let daily = rows("date", r.by_day.iter().map(|(d, t)| (d.to_string(), t)));
         let computers = rows(
@@ -180,19 +176,20 @@ impl Service {
             ["tokens"] => Ok(
                 json!({"daily":daily,"totals":totals(&r.totals),"computer":computers,
                 "model":rows("model",r.by_model.iter().map(|((p,m),t)|(format!("{p}/{m}"),t))),
-                "provider":rows("provider",r.by_provider.iter().map(|(p,t)|(p.to_string(),t))),"pricing_source":r.pricing_source}),
+                "provider":rows("provider",r.by_provider.iter().map(|(p,t)|(p.to_string(),t))),"pricing_source":Value::Null}),
             ),
             _ => {
                 let events = self
                     .archive()?
-                    .events(Timestamp(0), at)?
+                    .events(Timestamp(0), at)
+                    .map_err(usage_err)?
                     .iter()
                     .map(event)
                     .collect::<Vec<_>>();
                 Ok(
                     json!({"totals":totals(&r.totals),"daily":daily,"computers":computers,
                     "activity":{"days":r.active_days,"sessions":r.sessions,"busiest_day":r.busiest_day.map(|d|d.to_string()),"busiest_hour":r.busiest_hour.map(|t|t.0)},
-                    "streaks":{"current":r.streaks.current_days,"longest":r.streaks.longest_days},
+                    "streaks":{"current":r.current_streak,"longest":r.longest_streak},
                     "heatmap":r.by_day.iter().map(|(d,t)|json!({"date":d.to_string(),"count":t.records})).collect::<Vec<_>>(),
                     "hours":r.by_hour_of_day.iter().enumerate().map(|(h,t)|json!({"label":h,"value":t.tokens.processed()})).collect::<Vec<_>>(),
                     "models":r.by_model.iter().map(|((p,m),t)|json!({"label":format!("{p}/{m}"),"value":t.tokens.processed()})).collect::<Vec<_>>(),

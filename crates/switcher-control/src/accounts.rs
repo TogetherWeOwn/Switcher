@@ -247,12 +247,14 @@ impl Service {
                 self.store
                     .commit_selection(p, s.revision, &id, true, hold)?;
                 if let Some(from) = s.active.filter(|from| from != &id) {
-                    self.archive()?.record_event(&switcher_usage::QuotaEvent {
-                        provider: p,
-                        account: from,
-                        at: time,
-                        kind: switcher_usage::QuotaEventKind::Switch { to: id.clone() },
-                    })?;
+                    self.archive()?
+                        .record_event(&crate::usage::QuotaEvent {
+                            provider: p,
+                            account: from,
+                            at: time,
+                            kind: crate::usage::QuotaEventKind::Switch { to: id.clone() },
+                        })
+                        .map_err(|_| Error::new(500, "usage archive operation failed"))?;
                 }
             }
             ("PATCH", []) => {

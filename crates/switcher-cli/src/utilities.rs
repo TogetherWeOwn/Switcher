@@ -1,14 +1,13 @@
 use super::*;
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, Stdio};
-use switcher_lifecycle::{FilesystemOnly, InstallPlan, LocalService, SystemdUser};
+use switcher_control::InstallPlan;
 
 pub(super) fn install(cmd: &str, args: &[&str]) -> Result<Value> {
     let exe = env::current_exe().map_err(failure)?;
     if cmd == "install-cli" {
         let dir = match args {
-            [] => InstallPlan::from_env()
-                .map_err(failure)?
+            [] => InstallPlan::from_env()?
                 .binary()
                 .parent()
                 .unwrap()
@@ -36,18 +35,13 @@ pub(super) fn install(cmd: &str, args: &[&str]) -> Result<Value> {
             "expected install [--files-only] or uninstall --yes [--files-only]",
         ));
     }
-    let plan = InstallPlan::from_env().map_err(failure)?;
-    let service: &dyn LocalService =
-        if args.contains(&"--files-only") || env::var_os("XDG_RUNTIME_DIR").is_none() {
-            &FilesystemOnly
-        } else {
-            &SystemdUser
-        };
+    let plan = InstallPlan::from_env()?;
+    let use_systemd = !args.contains(&"--files-only") && env::var_os("XDG_RUNTIME_DIR").is_some();
     if remove {
-        let report = plan.uninstall(service).map_err(failure)?;
-        Ok(json!({"preserved":report.preserved,"installed":false}))
+        let preserved = plan.uninstall(use_systemd)?;
+        Ok(json!({"preserved":preserved,"installed":false}))
     } else {
-        plan.install(&exe, service).map_err(failure)?;
+        plan.install(&exe, use_systemd)?;
         Ok(json!({"installed":true,"binary":plan.binary(),"shims":plan.shim_dir()}))
     }
 }
