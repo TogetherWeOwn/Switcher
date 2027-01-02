@@ -352,7 +352,7 @@ proptest! {
             let _guard = DoneGuard(&done);
             barrier.wait();
             for i in 0..flips {
-                let pair = if i % 2 == 0 {
+                let pair = if i.is_multiple_of(2) {
                     [
                         ("handed_back", "true".into()),
                         ("codex.managed", "false".into()),
@@ -375,7 +375,7 @@ proptest! {
             while !(saw_state_a.load(Ordering::Acquire) && saw_state_b.load(Ordering::Acquire))
                 && extra < 200
             {
-                let pair = if extra % 2 == 0 {
+                let pair = if extra.is_multiple_of(2) {
                     [
                         ("handed_back", "true".into()),
                         ("codex.managed", "false".into()),

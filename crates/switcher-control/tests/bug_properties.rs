@@ -852,7 +852,7 @@ proptest! {
                 .handle("POST", "/api/login", &json!({"provider": provider.as_str()}))
                 .unwrap();
             let st = s["state"].as_str().unwrap().to_owned();
-            let action = if i % 2 == 0 { "finish" } else { "cancel" };
+            let action = if i.is_multiple_of(2) { "finish" } else { "cancel" };
             service
                 .handle("POST", &format!("/api/login/{st}/{action}"), &Value::Null)
                 .unwrap();
