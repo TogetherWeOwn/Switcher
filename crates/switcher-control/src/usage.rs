@@ -1167,6 +1167,28 @@ fn parse_grok(v: &Value) -> Option<Vec<Record>> {
 mod tests {
     use super::*;
 
+    const LEGACY_V1_SCHEMA: &str = "\
+        CREATE TABLE usage_records (\
+            computer TEXT NOT NULL, provider TEXT NOT NULL, record_key TEXT NOT NULL, session_key TEXT,\
+            second INTEGER NOT NULL, model TEXT NOT NULL, input TEXT NOT NULL, cache_read TEXT NOT NULL,\
+            cache_write TEXT NOT NULL, output TEXT NOT NULL, reasoning TEXT NOT NULL, reported_micros INTEGER,\
+            PRIMARY KEY (computer, provider, record_key)) WITHOUT ROWID;\
+        CREATE INDEX usage_by_time ON usage_records(second);\
+        CREATE TABLE file_checkpoints (\
+            computer TEXT NOT NULL, provider TEXT NOT NULL, device TEXT NOT NULL, inode TEXT NOT NULL,\
+            stamp TEXT NOT NULL, size TEXT NOT NULL, offset TEXT NOT NULL, caught_up INTEGER NOT NULL,\
+            head TEXT NOT NULL, tail TEXT NOT NULL, parser TEXT NOT NULL,\
+            PRIMARY KEY (computer, provider, device, inode)) WITHOUT ROWID;\
+        CREATE TABLE quota_samples (\
+            provider TEXT NOT NULL, window TEXT NOT NULL, account TEXT NOT NULL, observed_at INTEGER NOT NULL,\
+            used INTEGER, resets_at INTEGER, PRIMARY KEY (provider, window, account, observed_at)) WITHOUT ROWID;\
+        CREATE TABLE quota_events (\
+            event_key TEXT PRIMARY KEY NOT NULL, occurred_at INTEGER NOT NULL, provider TEXT NOT NULL,\
+            account TEXT NOT NULL, kind TEXT NOT NULL, target TEXT, window TEXT) WITHOUT ROWID;\
+        CREATE INDEX event_by_time ON quota_events(occurred_at);\
+        PRAGMA application_id=1398232403;\
+        PRAGMA user_version=1;";
+
     #[test]
     fn legacy_checkpoint_schema_codex_dedup_and_grok_cost() {
         let dir = std::env::temp_dir().join(format!(
@@ -1176,15 +1198,13 @@ mod tests {
         fs::create_dir_all(dir.join(".codex/sessions")).unwrap();
         fs::create_dir_all(dir.join(".grok/sessions/s1")).unwrap();
         let db_path = dir.join("state.usage");
-        // Pre-populate a baseline 11-column archive BEFORE Archive::open.
+        // Pre-populate an independently defined legacy 11-column archive BEFORE Archive::open.
         {
             fs::File::create(&db_path).unwrap();
             let conn = Connection::open(&db_path, false).unwrap();
-            for sql in SCHEMA.split(';').filter(|s| !s.trim().is_empty()) {
+            for sql in LEGACY_V1_SCHEMA.split(';').filter(|s| !s.trim().is_empty()) {
                 conn.query(sql, &[]).unwrap();
             }
-            conn.query(&format!("PRAGMA application_id={APPLICATION_ID}"), &[])
-                .unwrap();
             conn.execute(
                 "INSERT INTO file_checkpoints VALUES('old','codex','1','2','3','4','5',1,'h','t','{}')",
                 &[],
@@ -1195,10 +1215,14 @@ mod tests {
         assert_eq!(
             archive
                 .0
-                .query("PRAGMA table_info(file_checkpoints)", &[])
+                .one(
+                    "SELECT count(*) FROM file_checkpoints WHERE computer='old' AND caught_up=1",
+                    &[]
+                )
                 .unwrap()
-                .len(),
-            11
+                .number::<i64>(0)
+                .unwrap(),
+            1
         );
         // Codex duplicate total_token_usage + fork replay + zero-token event at 900ms.
         let dup = concat!(
@@ -1244,16 +1268,333 @@ mod tests {
         let codex = archive
             .insights_json(None, at, &["insights", "codex-days"])
             .unwrap();
+        assert_eq!(codex["days"].as_array().unwrap().len(), 1);
         assert_eq!(codex["days"][0]["tokens"], 390);
         let tokens = archive.insights_json(None, at, &["tokens"]).unwrap();
+        assert_eq!(tokens["totals"]["records"], 5);
         let grok_row = tokens["provider"]
             .as_array()
             .unwrap()
             .iter()
             .find(|r| r["provider"] == "grok")
             .unwrap();
+        assert_eq!(grok_row["tokens"], 60);
         assert!((grok_row["cost"].as_f64().unwrap() - 0.0001).abs() < 1e-9);
         assert_eq!(grok_row["unpriced"], 0);
+        let models = tokens["model"].as_array().unwrap();
+        let m1 = models.iter().find(|r| r["model"] == "grok/m1").unwrap();
+        let m2 = models.iter().find(|r| r["model"] == "grok/m2").unwrap();
+        assert_eq!(m1["tokens"], 20);
+        assert!((m1["cost"].as_f64().unwrap() - 0.00003).abs() < 1e-9);
+        assert_eq!(m2["tokens"], 40);
+        assert!((m2["cost"].as_f64().unwrap() - 0.00007).abs() < 1e-9);
+
+        // Reopen and re-import must be idempotent (0 new records).
+        drop(archive);
+        let mut reopened = Archive::open(&db_path).unwrap();
+        reopened
+            .import_file("box", Provider::Codex, &dup_p)
+            .unwrap();
+        reopened
+            .import_file("box", Provider::Codex, &fork_p)
+            .unwrap();
+        reopened
+            .import_file("box", Provider::Grok, &grok_p)
+            .unwrap();
+        let after = reopened.insights_json(None, at, &["tokens"]).unwrap();
+        assert_eq!(after["totals"]["records"], 5);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    // BUG-30: Codex zero-token events must not slide fork_anchor_ms, blank model names must be
+    // skipped, duplicate total_token_usage counted once, Grok aggregate costUsdTicks allocated
+    // proportionally to unpriced models, and >8 MiB lines rejected without OOM.
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 20,
+            failure_persistence: None,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+
+        #[test]
+        fn prop_bug30_codex_fork_zero_token_blank_model_and_grok_cost(
+            in1 in 10u64..500,
+            out1 in 10u64..500,
+            in2 in 10u64..500,
+            out2 in 10u64..500,
+            zero_events in 1usize..=4,
+            m1_in in 1u64..200,
+            m2_in in 1u64..200,
+            m3_in in 1u64..200,
+            m1_ticks in 10_000i64..200_000i64,
+            rem_ticks in 10_000i64..800_000i64,
+        ) {
+            let dir = std::env::temp_dir().join(format!(
+                "switcher-bug30-{}",
+                switcher_core::fs_util::random_hex::<8>().unwrap()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let mut archive = Archive::open(dir.join("usage.db")).unwrap();
+
+            // (a) Codex fork session: anchor at t=5.000s, fork replay at t=5.200s (suppressed),
+            // 1..=4 zero-token events at 5.350s..5.950s (must NOT slide anchor), then a real turn
+            // at t=6.200s (>= 1000ms after 5.000s anchor, < 1000ms after last zero-token event!).
+            let tot1 = in1 + out1;
+            let tot2 = tot1 + in2 + out2;
+            let mut codex_lines = String::new();
+            codex_lines.push_str(r#"{"timestamp":"2026-03-01T10:00:05.000Z","type":"session_meta","payload":{"id":"s2","forked_from_id":"s1"}}"#);
+            codex_lines.push('\n');
+            // Blank/whitespace model token event must be skipped before real model turns.
+            codex_lines.push_str(r#"{"timestamp":"2026-03-01T10:00:05.050Z","type":"turn_context","payload":{"model":"   "}}"#);
+            codex_lines.push('\n');
+            codex_lines.push_str(r#"{"timestamp":"2026-03-01T10:00:05.075Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":777,"output_tokens":111},"total_token_usage":{"input_tokens":777,"output_tokens":111,"total_tokens":888}}}}"#);
+            codex_lines.push('\n');
+            codex_lines.push_str(r#"{"timestamp":"2026-03-01T10:00:05.100Z","type":"turn_context","payload":{"model":"gpt-5"}}"#);
+            codex_lines.push('\n');
+            // Fork replay within 1000ms of anchor -> suppressed.
+            codex_lines.push_str(&format!(
+                r#"{{"timestamp":"2026-03-01T10:00:05.200Z","type":"event_msg","payload":{{"type":"token_count","info":{{"last_token_usage":{{"input_tokens":{in1},"output_tokens":{out1}}},"total_token_usage":{{"input_tokens":{in1},"output_tokens":{out1},"total_tokens":{tot1}}}}}}}}}"#
+            ));
+            codex_lines.push('\n');
+            for z in 0..zero_events {
+                let ms = 350 + z * 150;
+                codex_lines.push_str(&format!(
+                    r#"{{"timestamp":"2026-03-01T10:00:05.{ms:03}Z","type":"event_msg","payload":{{"type":"token_count","info":{{"last_token_usage":{{"input_tokens":0,"output_tokens":0}},"total_token_usage":{{"input_tokens":{in1},"output_tokens":{out1},"total_tokens":{tot1}}}}}}}}}"#
+                ));
+                codex_lines.push('\n');
+            }
+            // Real turn at 6.200s (>= 1000ms after 5.000s anchor, but < 1000ms after zero-token events!).
+            let real_turn = format!(
+                r#"{{"timestamp":"2026-03-01T10:00:06.200Z","type":"event_msg","payload":{{"type":"token_count","info":{{"last_token_usage":{{"input_tokens":{in2},"output_tokens":{out2}}},"total_token_usage":{{"input_tokens":{},"output_tokens":{},"total_tokens":{tot2}}}}}}}}}"#,
+                in1 + in2,
+                out1 + out2
+            );
+            codex_lines.push_str(&real_turn);
+            codex_lines.push('\n');
+            // Duplicate total_token_usage snapshot must be deduplicated.
+            codex_lines.push_str(&real_turn.replace("06.200Z", "06.500Z"));
+            codex_lines.push('\n');
+
+            let codex_p = dir.join("fork.jsonl");
+            fs::write(&codex_p, &codex_lines).unwrap();
+            archive.import_file("box", Provider::Codex, &codex_p).unwrap();
+
+            // (b) Grok aggregate costUsdTicks proportional allocation across priced + unpriced models.
+            let total_ticks = m1_ticks + rem_ticks;
+            let grok_line = format!(
+                r#"{{"timestamp":1772359210,"params":{{"sessionId":"g1","update":{{"sessionUpdate":"turn_completed","prompt_id":"p1","usage":{{"costUsdTicks":{total_ticks},"modelUsage":{{"m1":{{"inputTokens":{m1_in},"outputTokens":0,"costUsdTicks":{m1_ticks}}},"m2":{{"inputTokens":{m2_in},"outputTokens":0}},"m3":{{"inputTokens":{m3_in},"outputTokens":0}}}}}}}}}}}}"#
+            );
+            let grok_p = dir.join("grok.jsonl");
+            fs::write(&grok_p, format!("{grok_line}\n")).unwrap();
+            archive.import_file("box", Provider::Grok, &grok_p).unwrap();
+
+            let at = Timestamp(1_772_400_000);
+            let codex_days = archive
+                .insights_json(None, at, &["insights", "codex-days"])
+                .unwrap();
+            let tokens = archive.insights_json(None, at, &["tokens"]).unwrap();
+            let _ = fs::remove_dir_all(&dir);
+
+            // Real turn (in2 + out2) survives zero-token events; blank model and duplicates skipped.
+            proptest::prop_assert_eq!(codex_days["days"][0]["tokens"].as_u64(), Some(in2 + out2));
+            let grok_row = tokens["provider"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["provider"] == "grok")
+                .unwrap();
+            proptest::prop_assert_eq!(grok_row["unpriced"].as_u64(), Some(0));
+            let expected_usd = total_ticks as f64 / 1e10;
+            let got_usd = grok_row["cost"].as_f64().unwrap();
+            proptest::prop_assert!(
+                (got_usd - expected_usd).abs() < 2e-6,
+                "got_usd={} expected_usd={}",
+                got_usd,
+                expected_usd
+            );
+            // Verify per-model proportional allocation across priced m1 and unpriced m2/m3.
+            let models = tokens["model"].as_array().unwrap();
+            let model_cost = |name: &str| -> f64 {
+                models
+                    .iter()
+                    .find(|r| r["model"] == name)
+                    .unwrap()["cost"]
+                    .as_f64()
+                    .unwrap()
+            };
+            let c1 = model_cost("grok/m1");
+            let c2 = model_cost("grok/m2");
+            let c3 = model_cost("grok/m3");
+            let w_sum = (m2_in + m3_in) as f64;
+            proptest::prop_assert!((c1 - m1_ticks as f64 / 1e10).abs() < 2e-6);
+            proptest::prop_assert!((c2 - (rem_ticks as f64 * (m2_in as f64 / w_sum)) / 1e10).abs() < 2e-6);
+            proptest::prop_assert!((c3 - (rem_ticks as f64 * (m3_in as f64 / w_sum)) / 1e10).abs() < 2e-6);
+        }
+    }
+
+    // BUG-30b: Usage ingestion drops lines above the 8 MiB cap without losing surrounding events.
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config {
+            cases: 4,
+            failure_persistence: None,
+            .. proptest::test_runner::Config::default()
+        })]
+
+        #[test]
+        fn prop_bug30b_usage_line_cap_rejects_oversized_lines(
+            before_in in 10u64..1000,
+            oversized_in in 500u64..5000,
+            after_in in 10u64..1000,
+            extra_pad in 64usize..4096,
+        ) {
+            let dir = std::env::temp_dir().join(format!(
+                "switcher-usage-bug30b-{}",
+                switcher_core::fs_util::random_hex::<8>().unwrap()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let mut archive = Archive::open(dir.join("usage.db")).unwrap();
+            let log_p = dir.join("codex.jsonl");
+            let pad = "a".repeat(8 * 1024 * 1024 + extra_pad);
+            let content = format!(
+                "{{\"timestamp\":\"2026-03-01T10:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"s1\"}}}}\n\
+                 {{\"timestamp\":\"2026-03-01T10:00:01.000Z\",\"type\":\"turn_context\",\"payload\":{{\"model\":\"gpt-5\"}}}}\n\
+                 {{\"timestamp\":\"2026-03-01T10:00:02.000Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"last_token_usage\":{{\"input_tokens\":{before_in},\"output_tokens\":0}},\"total_token_usage\":{{\"input_tokens\":{before_in},\"output_tokens\":0,\"total_tokens\":{before_in}}}}}}}}}\n\
+                 {{\"timestamp\":\"2026-03-01T10:00:04.000Z\",\"type\":\"event_msg\",\"pad\":\"{pad}\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"last_token_usage\":{{\"input_tokens\":{oversized_in},\"output_tokens\":0}},\"total_token_usage\":{{\"input_tokens\":{mid_tot},\"output_tokens\":0,\"total_tokens\":{mid_tot}}}}}}}}}\n\
+                 {{\"timestamp\":\"2026-03-01T10:00:06.000Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"last_token_usage\":{{\"input_tokens\":{after_in},\"output_tokens\":0}},\"total_token_usage\":{{\"input_tokens\":{end_tot},\"output_tokens\":0,\"total_tokens\":{end_tot}}}}}}}}}\n",
+                mid_tot = before_in + oversized_in,
+                end_tot = before_in + oversized_in + after_in,
+            );
+            fs::write(&log_p, content).unwrap();
+            let imported = archive.import_file("dev", Provider::Codex, &log_p).unwrap();
+            let at = Timestamp(1_772_400_000);
+            let days = archive
+                .insights_json(None, at, &["insights", "codex-days"])
+                .unwrap();
+            let _ = fs::remove_dir_all(&dir);
+
+            proptest::prop_assert_eq!(imported, 2);
+            proptest::prop_assert_eq!(days["days"][0]["tokens"].as_u64(), Some(before_in + after_in));
+        }
+    }
+
+    #[test]
+    fn expect_usage_tokens_report_breakdown() {
+        let dir = std::env::temp_dir().join(format!(
+            "switcher-usage-expect-{}",
+            switcher_core::fs_util::random_hex::<8>().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut archive = Archive::open(dir.join("usage.db")).unwrap();
+
+        let codex_p = dir.join("codex.jsonl");
+        fs::write(
+            &codex_p,
+            concat!(
+                r#"{"timestamp":"2026-03-01T10:00:00.000Z","type":"session_meta","payload":{"id":"s1"}}"#,
+                "\n",
+                r#"{"timestamp":"2026-03-01T10:00:01.000Z","type":"turn_context","payload":{"model":"gpt-5"}}"#,
+                "\n",
+                r#"{"timestamp":"2026-03-01T10:00:02.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":120,"output_tokens":30},"total_token_usage":{"input_tokens":120,"output_tokens":30,"total_tokens":150}}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let grok_p = dir.join("grok.jsonl");
+        fs::write(
+            &grok_p,
+            concat!(
+                r#"{"timestamp":1772359210,"params":{"sessionId":"g1","update":{"sessionUpdate":"turn_completed","prompt_id":"p1","usage":{"costUsdTicks":1000000,"modelUsage":{"m1":{"inputTokens":10,"outputTokens":10,"costUsdTicks":300000},"m2":{"inputTokens":30,"outputTokens":10}}}}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        archive
+            .import_file("box", Provider::Codex, &codex_p)
+            .unwrap();
+        archive.import_file("box", Provider::Grok, &grok_p).unwrap();
+        let report = archive
+            .insights_json(None, Timestamp(1_772_400_000), &["tokens"])
+            .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        let pretty = format!("{}\n", serde_json::to_string_pretty(&report).unwrap());
+        expect_test::expect![[r#"
+            {
+              "computer": [
+                {
+                  "cache_savings": null,
+                  "computer": "box",
+                  "cost": null,
+                  "records": 3,
+                  "tokens": 210,
+                  "unpriced": 1
+                }
+              ],
+              "daily": [
+                {
+                  "cache_savings": null,
+                  "cost": null,
+                  "date": "2026-03-01",
+                  "records": 3,
+                  "tokens": 210,
+                  "unpriced": 1
+                }
+              ],
+              "model": [
+                {
+                  "cache_savings": null,
+                  "cost": null,
+                  "model": "codex/gpt-5",
+                  "records": 1,
+                  "tokens": 150,
+                  "unpriced": 1
+                },
+                {
+                  "cache_savings": null,
+                  "cost": 0.00003,
+                  "model": "grok/m1",
+                  "records": 1,
+                  "tokens": 20,
+                  "unpriced": 0
+                },
+                {
+                  "cache_savings": null,
+                  "cost": 0.00007,
+                  "model": "grok/m2",
+                  "records": 1,
+                  "tokens": 40,
+                  "unpriced": 0
+                }
+              ],
+              "pricing_source": null,
+              "provider": [
+                {
+                  "cache_savings": null,
+                  "cost": null,
+                  "provider": "codex",
+                  "records": 1,
+                  "tokens": 150,
+                  "unpriced": 1
+                },
+                {
+                  "cache_savings": null,
+                  "cost": 0.0001,
+                  "provider": "grok",
+                  "records": 2,
+                  "tokens": 60,
+                  "unpriced": 0
+                }
+              ],
+              "totals": {
+                "cache_savings": null,
+                "cost": null,
+                "records": 3,
+                "tokens": 210,
+                "unpriced": 1
+              }
+            }
+        "#]]
+        .assert_eq(&pretty);
     }
 }
