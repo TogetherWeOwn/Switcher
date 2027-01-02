@@ -1,6 +1,7 @@
 import {
-  accountPath, button, el, identity, initAppearance, initTabs, meter,
-  providers, resetConfirmation, table, toggleField, usage
+  accountPath, button, el, formatBytes, formatCompact, formatRelativeAge, formatUsd,
+  identity, initAppearance, initTabs, localTime, meter, providerLogo,
+  providers, refreshRelativeTimes, resetConfirmation, svgEl, table, toggleField, usage
 } from "./ui.js";
 
 const $ = selector => document.querySelector(selector);
@@ -84,6 +85,8 @@ async function refresh() {
       if (JSON.stringify(state) !== JSON.stringify(snapshot)) {
         snapshot = state;
         renderState();
+      } else {
+        refreshRelativeTimes();
       }
     }
     const render = await fetchViewRenderer(signal);
@@ -171,16 +174,29 @@ export function inactive(account) {
     mutate(() => write(accountPath(account) + "/inactive", { inactive: !account.inactive })));
 }
 
-function accountCard(account) {
+function accountCard(account, merged = false) {
   const reset = resetConfirmation(account);
-  const card = el("article", null, "card account");
-  const head = el("div", null, "heading");
+  const cls = ["card", "account", account.inactive ? "is-inactive" : ""].filter(Boolean).join(" ");
+  const card = el("article", null, cls);
+  card.setAttribute("data-provider", account.provider);
+  const head = el("div", null, "heading account-head");
   const name = identity(account);
-  name.append(el("small", `${providers[account.provider]} · ${account.plan || "Plan unknown"}`));
+  if (merged) name.querySelector(".identity-line")?.prepend(providerLogo(account.provider));
+  const prefix = [merged ? (providers[account.provider] || account.provider) : null, account.plan || "Plan unknown"]
+    .filter(Boolean).join(" · ");
+  const age = formatRelativeAge(account.usage?.observed_at);
+  const sub = el("small", [prefix, age].filter(Boolean).join(" · "), "account-sub");
+  if (Number.isFinite(account.usage?.observed_at)) {
+    sub.dataset.observedAt = String(account.usage.observed_at);
+    sub.dataset.subPrefix = prefix;
+  }
+  name.append(sub);
   head.append(name, activate(account));
+
+  const foot = el("div", null, "account-foot");
   const controls = el("div", null, "actions");
   controls.append(button("Reserve & end date", () => editPolicy(account)), inactive(account));
-  const more = el("details");
+  const more = el("details", null, "more-menu");
   more.append(el("summary", "More actions"));
   const actions = el("div", null, "actions");
   const path = accountPath(account);
@@ -188,7 +204,7 @@ function accountCard(account) {
     button("Reauthenticate", () => startLogin({
       provider: account.provider,
       account_id: account.id,
-      ...(account.profile_ready ? {harness: true} : {})
+      ...(account.profile_ready ? { harness: true } : {})
     })),
     button("Use banked reset", () => confirmAction("Use a banked reset?",
       reset.message, "Use reset", () =>
@@ -206,12 +222,13 @@ function accountCard(account) {
       "Remove", () => mutate(() => write(path, {}, "DELETE"), "Account removed")), "danger")
   );
   more.append(actions);
-  card.append(head, usage(account), controls, more);
+  foot.append(controls, more);
+  card.append(head, usage(account), foot);
   return card;
 }
 
 function renderState() {
-  const {accounts, settings} = snapshot;
+  const { accounts, settings } = snapshot;
   const ordered = snapshot.providers.toSorted((a, b) => a.sort_order - b.sort_order);
   const visible = ordered.filter(p => !p.hidden);
   const groups = $("#groups");
@@ -227,21 +244,24 @@ function renderState() {
     ].join(" · ");
   }
   groups.classList.toggle("dense", settings.compact_accounts);
+  document.body.classList.toggle("is-compact-cards", !!settings.compact_accounts && !compactCard);
   const content = document.createDocumentFragment();
-  for (const p of merged && items.length ? [{id: "all"}] : visible) {
+  for (const p of merged && items.length ? [{ id: "all" }] : visible) {
     const list = p.id === "all" ? items : items.filter(a => a.provider === p.id);
     if (compactCard && !list.length) continue;
     const group = el("section", null, list.length ? "group populated" : "group");
-    const header = el("div", null, "heading");
-    const title = el("h2", providers[p.id] || "All providers");
-    title.prepend(el("span", title.textContent.slice(0, 1), "mark " + p.id));
+    group.setAttribute("data-provider", p.id);
+    const header = el("div", null, "heading group-head");
+    const title = el("h2");
+    title.append(providerLogo(p.id), el("span", providers[p.id] || "All providers"));
+    if (list.length) title.append(el("span", String(list.length), "count-pill"));
     header.append(title);
-    if (!compactCard) header.append(button("+ Add", () => openEnrollment(p.id)));
+    if (!compactCard) header.append(button("+ Add", () => openEnrollment(p.id), "add-provider"));
     group.append(header);
     if (!list.length && !items.length) group.append(el("p", "No accounts yet"));
-    const grid = el("div", null, "grid");
+    const grid = el("div", null, settings.compact_accounts && !compactCard ? "grid" : "account-frame");
     for (const account of list) {
-      const card = compactCard ? compactCard(account, settings) : accountCard(account);
+      const card = compactCard ? compactCard(account, settings) : accountCard(account, merged);
       card.classList.toggle("active", account.active);
       card.dataset.account = account.id;
       grid.append(card);
@@ -272,7 +292,7 @@ function renderProviders(ordered) {
       event.preventDefault();
       move(ids.indexOf(event.dataTransfer.getData("text/plain")), index);
     };
-    row.append(el("span", providers[p.id]));
+    row.append(providerLogo(p.id), el("span", providers[p.id]));
     for (const [step, arrow, direction] of [[-1, "↑", "up"], [1, "↓", "down"]]) {
       const control = button(arrow, () => move(index, index + step));
       control.setAttribute("aria-label", `Move ${providers[p.id]} ${direction}`);
@@ -381,7 +401,7 @@ function initEnrollment() {
     toggleField(key, method.value === "key");
     toggleField($("#profile"), method.value === "import");
     toggleField($("#native-id"), method.value === "import");
-    $("#begin").textContent = {login: "Start login", import: "Import account", key: "Add key"}[method.value];
+    $("#begin").textContent = { login: "Start login", import: "Import account", key: "Add key" }[method.value];
   };
   form.onsubmit = event => {
     event.preventDefault();
@@ -390,7 +410,7 @@ function initEnrollment() {
     if (method.value === "login") return startLogin(data);
     mutate(async () => {
       if (method.value === "key") {
-        const request = write("accounts", {...data, key: key.value});
+        const request = write("accounts", { ...data, key: key.value });
         key.value = "";
         await request;
       } else {
@@ -423,7 +443,7 @@ function initEnrollment() {
       mutate(async () => {
         const value = $("#password").value;
         const request = write("auth/login", $("#unlock-method").value === "token"
-          ? {token: value.trim()} : {password: value});
+          ? { token: value.trim() } : { password: value });
         $("#password").value = "";
         sessionStorage.setItem("switcher.session", (await request).session);
         location.assign(location.search === "?compact" ? "/compact" : "/");
@@ -437,6 +457,10 @@ function renderSettings() {
     input.disabled = !snapshot;
     input.checked = !!snapshot?.settings[input.name];
   }
+  const ladderReset = $(".ladder .is-dashed");
+  if (ladderReset && snapshot) {
+    ladderReset.classList.toggle("is-on", !!snapshot.settings.auto_use_reset);
+  }
 }
 
 let powerEdited = false;
@@ -447,7 +471,7 @@ function initPower() {
   $("#power").onsubmit = event => {
     event.preventDefault();
     const duration = $("#awake-duration").value;
-    const seconds = {"30m":1800, "1h":3600, "2h":7200, "4h":14400}[duration];
+    const seconds = { "30m": 1800, "1h": 3600, "2h": 7200, "4h": 14400 }[duration];
     const battery = $("#awake-battery").value;
     const data = {
       enabled: $("#awake").checked, battery: battery === "" ? null : Number(battery),
@@ -461,7 +485,7 @@ function initPower() {
     }, "Power settings applied");
   };
   $("#autostart").onchange = event =>
-    mutate(() => write("autostart", {enabled: event.target.checked}), "Startup preference saved");
+    mutate(() => write("autostart", { enabled: event.target.checked }), "Startup preference saved");
   $("#settings").addEventListener("close", () => { powerEdited = false; });
 }
 
@@ -487,28 +511,29 @@ function renderPower(awake, autostart) {
 
 async function readPins(get) {
   const status = await get("desktop-relay");
-  const pins = (status?.scopes || []).flatMap(({scope, conversations}) =>
-    Object.entries(conversations).map(([conversation_id, account_id]) => ({scope, conversation_id, account_id})));
-  return {status, pins};
+  const pins = (status?.scopes || []).flatMap(({ scope, conversations }) =>
+    Object.entries(conversations).map(([conversation_id, account_id]) => ({ scope, conversation_id, account_id })));
+  return { status, pins };
 }
 
 async function changePin(scope, conversation_id, account_id) {
   if (![scope, conversation_id].every(id => /^[\w.~-]+$/.test(id) && id !== "." && id !== "..")) {
     throw new ApiError(400, "Use letters, numbers, dots, underscores, hyphens or tildes for scope and conversation.");
   }
-  if (account_id) await write("desktop-relay/scopes", {scope});
+  if (account_id) await write("desktop-relay/scopes", { scope });
   return write(`desktop-relay/scopes/${scope}/conversations/${conversation_id}/account`,
-    {account_id}, account_id ? "POST" : "DELETE");
+    { account_id }, account_id ? "POST" : "DELETE");
 }
 
-function renderPins({status, pins}) {
+function renderPins({ status, pins }) {
   $("#relay-status").textContent = status
     ? "Relay " + (status.running ? "running" : "stopped") + (status.configured ? " · Configured" : "")
     : "Relay status unavailable";
+  $(".relay-hero")?.classList.toggle("is-running", !!status?.running);
   $("#pin-accounts").replaceChildren(...snapshot.accounts.map(a =>
     new Option((providers[a.provider] || a.provider) + " · " + a.id, a.id)));
-  $("#pins").replaceChildren(...pins.map(({scope, conversation_id, account_id}) => {
-    const row = el("div", null, "actions");
+  $("#pins").replaceChildren(...pins.map(({ scope, conversation_id, account_id }) => {
+    const row = el("div", null, "actions pin-row");
     row.append(el("small", `${scope} / ${conversation_id} → ${account_id}`),
       button("Unpin", () => mutate(() => changePin(scope, conversation_id), "Conversation unpinned")));
     return row;
@@ -529,8 +554,8 @@ function initPins() {
     if (!!id !== !!reference) return banner("Provide both a session ID and its local reference.", true);
     confirmAction("Sync Claude sessions?", "Merge session references into the local index.", "Sync",
       () => mutate(async () => {
-        const data = {confirmed: true};
-        if (id) data.sessions = {[id]: reference};
+        const data = { confirmed: true };
+        if (id) data.sessions = { [id]: reference };
         const result = await write("claude/sync", data);
         $("#sync-status").textContent = result.sessions == null ? "Sync complete" : "Indexed sessions · " + result.sessions;
       }, "Sync complete"));
@@ -541,13 +566,13 @@ function renderDevices(list, devices, phone) {
   list.replaceChildren();
   if (!devices.length) list.append(el("p", phone ? "No phone sessions" : "No paired devices"));
   for (const device of devices) {
-    const row = el("div", null, "actions");
+    const row = el("div", null, "actions device-row");
     const state = device.state || (device.revoked ? "revoked" : "paired");
     row.append(el("small", (device.name ? device.name + " · " : "") + device.id + " · " + state));
     if (phone && state === "pending") {
       const decisions = $("#phone-decision").content.cloneNode(true);
       for (const choice of decisions.querySelectorAll("button")) {
-        choice.onclick = () => mutate(() => write("phone/" + choice.dataset.action, {id:device.id}));
+        choice.onclick = () => mutate(() => write("phone/" + choice.dataset.action, { id: device.id }));
       }
       row.append(decisions);
     } else if (phone ? state === "approved" : !device.revoked) {
@@ -582,12 +607,12 @@ function renderAccess(remote, phone) {
 }
 
 function initAccess() {
-  for (const [id,path] of [["host-access","remote/host"], ["phone-access","phone/access"], ["tailnet","remote/host/tailnet"]]) {
-    $("#" + id).onchange = event => mutate(() => write(path, {enabled:event.target.checked}));
+  for (const [id, path] of [["host-access", "remote/host"], ["phone-access", "phone/access"], ["tailnet", "remote/host/tailnet"]]) {
+    $("#" + id).onchange = event => mutate(() => write(path, { enabled: event.target.checked }));
   }
   $("#pairing").onclick = () => mutate(async () => {
     clearPairing();
-    const {code, expires_in} = await write("remote/host/pairing");
+    const { code, expires_in } = await write("remote/host/pairing");
     if (!$("#settings").open) return;
     const output = $("#pairing-code");
     const expiry = new Date(Date.now() + expires_in * 1000);
@@ -598,8 +623,10 @@ function initAccess() {
   $("#connect").onsubmit = event => {
     event.preventDefault();
     const connect = () => mutate(async () => {
-      const data = {address: $("#host-address").value.trim(), code: $("#host-code").value.trim(),
-        name: $("#host-name").value.trim(), confirmed: !!hostMode};
+      const data = {
+        address: $("#host-address").value.trim(), code: $("#host-code").value.trim(),
+        name: $("#host-name").value.trim(), confirmed: !!hostMode
+      };
       $("#host-code").value = "";
       await write("remote/connect", data);
       clearPairing();
@@ -607,9 +634,9 @@ function initAccess() {
     if (hostMode) confirmAction("Replace host?", "Disconnect the current host and pair again.", "Connect", connect);
     else connect();
   };
-  $("#disconnect").onclick = () => mutate(() => write("remote/disconnect", {confirmed:true}), "Disconnected");
+  $("#disconnect").onclick = () => mutate(() => write("remote/disconnect", { confirmed: true }), "Disconnected");
   $("#use-host").onclick = () => mutate(() =>
-    write("remote/use-host", {enabled:hostMode?.toLowerCase() === "local"}));
+    write("remote/use-host", { enabled: hostMode?.toLowerCase() === "local" }));
   $("#health-check").onclick = () => mutate(async () => {
     const output = $("#health-status");
     output.textContent = "";
@@ -620,7 +647,7 @@ function initAccess() {
 
   const passwordData = change => {
     const current = $("#current-password").value;
-    const data = current ? {current_password: current} : {};
+    const data = current ? { current_password: current } : {};
     if (change) data.password = $("#new-password").value;
     else data.confirmed = true;
     $("#set-password").reset();
@@ -635,7 +662,7 @@ function initAccess() {
     () => mutate(() => write("auth/disable", passwordData(false)), "Password disabled"));
   $("#rotate-device-token").onclick = () => confirmAction("Rotate management token?",
     "The old token will stop working. Use the new private token file for future unlocks.", "Rotate",
-    () => mutate(() => write("auth/rotate-device-token", {confirmed:true}), "Management token rotated"));
+    () => mutate(() => write("auth/rotate-device-token", { confirmed: true }), "Management token rotated"));
   $("#settings").addEventListener("close", () => {
     clearPairing();
     $("#host-code").value = "";
@@ -656,30 +683,30 @@ function initSettings() {
   }, "Signature verified");
   $("#install-update").onclick = () => confirmAction("Install signed update?",
     "Replace the installed binary with the verified local bundle. Restart to use the new version.",
-    "Install", () => mutate(() => write("update", {confirmed:true}), "Installation checked"));
+    "Install", () => mutate(() => write("update", { confirmed: true }), "Installation checked"));
   $("#test-codex").onclick = () => mutate(() => write("cli-setup/codex/test"), "Codex identity and rate limits verified");
   $("#enable-codex").onclick = () => mutate(() => write("cli-setup/codex/install"));
   $("#restore-codex").onclick = () => confirmAction("Restore Codex?", "Undo managed config edits and stop overriding CODEX_HOME on new launches.", "Restore",
     () => mutate(() => write("cli-setup/codex/restore")));
-  $("#agy-local").onclick = () => mutate(() => write("antigravity/local/mode", {mode:"local"}));
+  $("#agy-local").onclick = () => mutate(() => write("antigravity/local/mode", { mode: "local" }));
   $("#agy-multi").onclick = () => confirmAction("Use multiple profiles?", "Allow the selected profile to control new Antigravity launches.",
-    "Enable", () => mutate(() => write("antigravity/local/mode", {mode:"multi", confirmed:true})));
+    "Enable", () => mutate(() => write("antigravity/local/mode", { mode: "multi", confirmed: true })));
   $("#agy-sync").onclick = () => mutate(() => write("antigravity/local/sync"));
   $("#agy-off").onclick = () => mutate(() => write("antigravity/local/disable"));
   initPower();
   initPins();
   initAccess();
-  const lock = all => mutate(async () => {
-    await write(all ? "auth/sessions" : "auth/logout", {}, all ? "DELETE" : "POST");
+  const lock = allSessions => mutate(async () => {
+    await write(allSessions ? "auth/sessions" : "auth/logout", {}, allSessions ? "DELETE" : "POST");
     sessionStorage.removeItem("switcher.session");
     location.replace("/login");
   }, "Locked");
   $("#logout").onclick = () => lock(false);
   $("#revoke-all").onclick = () => lock(true);
   $("#preferences").onchange = event => {
-    const {name, checked} = event.target;
+    const { name, checked } = event.target;
     if (busy) return renderSettings();
-    mutate(() => write("settings", {[name]: checked}, "PATCH"));
+    mutate(() => write("settings", { [name]: checked }, "PATCH"));
   };
   $("#skill").onsubmit = event => {
     event.preventDefault();
@@ -688,83 +715,549 @@ function initSettings() {
     mutate(async () => {
       const result = action === "inspect"
         ? await api("agent-skill" + (dir ? "?dir=" + encodeURIComponent(dir) : ""), "GET", undefined, AbortSignal.timeout(10000))
-        : await write("agent-skill", dir ? {action, dir} : {action});
+        : await write("agent-skill", dir ? { action, dir } : { action });
       const status = result.modified ? "User edited" : result.installed ? "Installed" : "Not installed";
       $("#skill-status").textContent = status + " · " + result.dir;
     }, "Skill status updated");
   };
 }
 
+let chartSeq = 0;
+
+function smoothPath(points, minY, maxY) {
+  if (!points.length) return "";
+  if (points.length === 1) return `M${points[0][0].toFixed(1)} ${points[0][1].toFixed(1)}`;
+  let d = `M${points[0][0].toFixed(1)} ${points[0][1].toFixed(1)}`;
+  for (let i = 0; i < points.length - 1; i++) {
+    const p0 = points[Math.max(0, i - 1)];
+    const p1 = points[i];
+    const p2 = points[i + 1];
+    const p3 = points[Math.min(points.length - 1, i + 2)];
+    const cp1x = p1[0] + (p2[0] - p0[0]) / 6;
+    const cp1y = Math.min(maxY, Math.max(minY, p1[1] + (p2[1] - p0[1]) / 6));
+    const cp2x = p2[0] - (p3[0] - p1[0]) / 6;
+    const cp2y = Math.min(maxY, Math.max(minY, p2[1] - (p3[1] - p1[1]) / 6));
+    d += ` C${cp1x.toFixed(1)} ${cp1y.toFixed(1)} ${cp2x.toFixed(1)} ${cp2y.toFixed(1)} ${p2[0].toFixed(1)} ${p2[1].toFixed(1)}`;
+  }
+  return d;
+}
+
+function finiteNumber(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function buildUsageChart(daily, measure) {
+  const wrap = el("div", null, "usage-chart-box");
+  if (!daily?.length) {
+    wrap.append(el("p", "No daily readings for this range yet.", "empty-note"));
+    return wrap;
+  }
+  const vals = daily.map(d => finiteNumber(d[measure]));
+  const knownVals = vals.filter(v => v != null);
+  if (!knownVals.length) {
+    wrap.append(el("p", measure === "cost" ? "Pricing unavailable for this range." : "No daily readings for this range yet.", "empty-note"));
+    return wrap;
+  }
+  const maxVal = Math.max(1, ...knownVals);
+  const padL = 62, padR = 14, padT = 14, padB = 26;
+  const W = 560, H = 240;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const gradId = `ug-${++chartSeq}`;
+  const kids = [
+    svgEl("defs", {}, [
+      svgEl("linearGradient", { id: gradId, x1: 0, y1: 0, x2: 0, y2: 1 }, [
+        svgEl("stop", { offset: "0", class: "chart-stop-top" }),
+        svgEl("stop", { offset: "1", class: "chart-stop-bot" })
+      ])
+    ])
+  ];
+  for (let t = 0; t <= 4; t++) {
+    const frac = t / 4;
+    const y = padT + plotH * (1 - frac);
+    const v = maxVal * frac;
+    const lbl = measure === "cost" ? (v === 0 ? "$0" : formatUsd(v, v >= 1000)) : formatCompact(v);
+    kids.push(svgEl("line", { x1: padL, y1: y.toFixed(1), x2: W - padR, y2: y.toFixed(1), class: "chart-grid" }));
+    const txt = svgEl("text", { x: padL - 8, y: (y + 4).toFixed(1), "text-anchor": "end", class: "chart-axis-text" });
+    txt.textContent = lbl;
+    kids.push(txt);
+  }
+  const runs = [];
+  let run = [];
+  daily.forEach((d, i) => {
+    const v = vals[i];
+    if (v == null) {
+      if (run.length) { runs.push(run); run = []; }
+      return;
+    }
+    const x = padL + (daily.length === 1 ? plotW / 2 : (i / (daily.length - 1)) * plotW);
+    const y = padT + plotH * (1 - (v / maxVal));
+    run.push([x, y]);
+  });
+  if (run.length) runs.push(run);
+  for (const pts of runs) {
+    if (pts.length === 1) {
+      kids.push(svgEl("circle", { cx: pts[0][0].toFixed(1), cy: pts[0][1].toFixed(1), r: 3.5, class: "chart-stroke" }));
+      continue;
+    }
+    const lineD = smoothPath(pts, padT, padT + plotH);
+    const areaD = `${lineD} L${pts[pts.length - 1][0].toFixed(1)} ${(padT + plotH).toFixed(1)} L${pts[0][0].toFixed(1)} ${(padT + plotH).toFixed(1)} Z`;
+    kids.push(svgEl("path", { d: areaD, fill: `url(#${gradId})`, class: "chart-area" }));
+    kids.push(svgEl("path", { d: lineD, fill: "none", class: "chart-stroke", "stroke-width": "2.2" }));
+  }
+
+  const ticks = daily.length <= 3 ? daily.map((_, i) => i) : [0, Math.floor(daily.length / 2), daily.length - 1];
+  for (const idx of ticks) {
+    const label = String(daily[idx].date || "").slice(5);
+    const x = padL + (daily.length === 1 ? plotW / 2 : (idx / (daily.length - 1)) * plotW);
+    const anchor = idx === 0 ? "start" : idx === daily.length - 1 ? "end" : "middle";
+    const txt = svgEl("text", { x: x.toFixed(1), y: H - 6, "text-anchor": anchor, class: "chart-axis-text" });
+    txt.textContent = label;
+    kids.push(txt);
+  }
+  wrap.append(svgEl("svg", { viewBox: `0 0 ${W} ${H}`, class: "usage-svg", role: "img", "aria-label": "Daily usage chart" }, kids));
+  return wrap;
+}
+
 function renderUsage(data) {
   const measure = $("#measure").value;
   const by = $("#breakdown").value;
-  const rows = data?.[by]?.map(item => {
-    let value = item[measure];
-    if (Number.isFinite(value)) {
-      value = value.toLocaleString(undefined, measure === "cost" ? {style: "currency", currency: "USD"} : {});
+  const ledger = $("#ledger");
+  const rows = data?.[by] || [];
+  const totals = data?.totals || {};
+  const hasAny = rows.length || (finiteNumber(totals.tokens) > 0) || (finiteNumber(totals.cost) > 0);
+  if (!hasAny) {
+    const card = el("div", null, "card");
+    const title = $("#breakdown").selectedOptions[0].text + " · " + $("#measure").selectedOptions[0].text;
+    card.append(el("h2", title), el("p", "No usage collected for this range yet.", "empty-note"));
+    ledger.replaceChildren(card);
+    return;
+  }
+
+  const fmtVal = v => finiteNumber(v) == null ? (measure === "cost" ? "Unpriced" : "Unknown")
+    : measure === "cost" ? formatUsd(v) : formatCompact(v);
+
+  const heroCard = el("div", null, "card usage-hero-card");
+  const grid = el("div", null, "usage-grid");
+
+  const left = el("div", null, "usage-summary");
+  const heroVal = measure === "cost" ? totals.cost : totals.tokens;
+  left.append(el("p", fmtVal(heroVal), "usage-headline"));
+  const provRows = data?.provider || [];
+  const compRows = data?.computer || [];
+  const dailyRows = data?.daily || [];
+  left.append(el("p", `${provRows.length} provider${provRows.length === 1 ? "" : "s"} · ${compRows.length || 1} computer${compRows.length === 1 ? "" : "s"}`, "usage-sub"));
+
+  const shareText = (items, item) => {
+    const allKnown = items.every(r => finiteNumber(r[measure]) != null);
+    const total = allKnown ? items.reduce((acc, r) => acc + r[measure], 0) : 0;
+    const pct = allKnown && total > 0 ? `${((item[measure] / total) * 100).toFixed(1)}% of ${measure} · ` : "";
+    return `${pct}${formatCompact(item.tokens)} tokens`;
+  };
+
+  if (provRows.length) {
+    const pList = el("div", null, "usage-list");
+    for (const item of provRows) {
+      const row = el("div", null, "usage-item");
+      const main = el("div", null, "usage-item-main");
+      main.append(el("span", null, "prov-dot " + item.provider), providerLogo(item.provider),
+        el("strong", providers[item.provider] || item.provider));
+      row.append(main, el("strong", fmtVal(item[measure]), "usage-item-val"));
+      row.append(el("small", shareText(provRows, item), "usage-item-meta"));
+      pList.append(row);
     }
-    return [item[by] ?? item.date ?? item.name, value];
-  });
+    left.append(pList);
+  }
+
+  if (compRows.length) {
+    const cWrap = el("div", null, "usage-devices");
+    cWrap.append(el("p", "BY COMPUTER", "usage-kicker"));
+    for (const item of compRows) {
+      const row = el("div", null, "usage-item");
+      row.append(el("strong", item.computer), el("strong", fmtVal(item[measure]), "usage-item-val"));
+      row.append(el("small", shareText(compRows, item), "usage-item-meta"));
+      cWrap.append(row);
+    }
+    left.append(cWrap);
+  }
+
+  const right = el("div", null, "usage-chart-col");
+  right.append(el("h2", measure === "cost" ? "Daily cost" : "Daily tokens", "chart-heading"),
+    buildUsageChart(dailyRows, measure));
+
+  grid.append(left, right);
+  heroCard.append(grid);
+
+  const knownDays = dailyRows.filter(r => finiteNumber(r[measure]) != null);
+  const avgDaily = knownDays.length === dailyRows.length && knownDays.length > 0
+    ? knownDays.reduce((a, r) => a + r[measure], 0) / knownDays.length : null;
+  const peakRow = knownDays.reduce((best, r) => (!best || r[measure] > best[measure] ? r : best), null);
+  const strip = el("div", null, "usage-totals");
+  for (const [label, value, sub] of [
+    ["Processed tokens", formatCompact(totals.tokens), ""],
+    ["Total cost", finiteNumber(totals.cost) != null ? formatUsd(totals.cost) : "Unpriced", ""],
+    ["Daily average", avgDaily != null ? fmtVal(avgDaily) : (measure === "cost" ? "Unpriced" : "Unknown"), ""],
+    ["Peak day", peakRow ? fmtVal(peakRow[measure]) : (measure === "cost" ? "Unpriced" : "—"), peakRow ? peakRow.date.slice(5) : ""],
+    ["Active days", String(dailyRows.length), ""]
+  ]) {
+    const cell = el("div", null, "usage-kpi");
+    cell.append(el("small", label), el("strong", value));
+    if (sub) cell.append(el("small", sub));
+    strip.append(cell);
+  }
+  heroCard.append(strip);
+
+  const detailCard = el("div", null, "card usage-breakdown-card");
   const title = $("#breakdown").selectedOptions[0].text + " · " + $("#measure").selectedOptions[0].text;
-  $("#ledger").replaceChildren(el("h2", title), table(rows, "No usage collected for this range yet."));
+  const tableRows = rows.map(item => [
+    item[by] ?? item.date ?? item.name,
+    measure === "cost"
+      ? (finiteNumber(item.cost) != null ? formatUsd(item.cost) : "Unpriced")
+      : (finiteNumber(item.tokens) != null ? item.tokens.toLocaleString() : "Unknown")
+  ]);
+  detailCard.append(el("h2", title), table(tableRows, "No usage collected for this range yet."));
+  ledger.replaceChildren(heroCard, detailCard);
 }
+
+function buildHeatmap(cells) {
+  const wrap = el("div", null, "ins-heat-wrap");
+  if (!cells?.length) {
+    wrap.append(el("p", "No activity recorded yet.", "empty-note"));
+    return wrap;
+  }
+  const byDate = new Map();
+  let minMs = Infinity;
+  let maxMs = -Infinity;
+  for (const c of cells) {
+    const dt = new Date(c.date + "T00:00:00Z");
+    if (Number.isNaN(dt.getTime())) continue;
+    const ms = dt.getTime();
+    byDate.set(c.date, Number(c.count) || 0);
+    if (ms < minMs) minMs = ms;
+    if (ms > maxMs) maxMs = ms;
+  }
+  if (!Number.isFinite(minMs)) {
+    wrap.append(el("p", "No activity recorded yet.", "empty-note"));
+    return wrap;
+  }
+  const dayMs = 86400000;
+  const startDow = (new Date(minMs).getUTCDay() + 6) % 7;
+  const endDow = (new Date(maxMs).getUTCDay() + 6) % 7;
+  const gridStart = minMs - startDow * dayMs;
+  const gridEnd = maxMs + (6 - endDow) * dayMs;
+  const max = Math.max(1, ...byDate.values());
+
+  const body = el("div", null, "ins-heat");
+  body.setAttribute("role", "img");
+  body.setAttribute("aria-label", `Activity heatmap covering ${byDate.size} recorded days, peak ${max} records`);
+  const dayLabels = el("div", null, "ins-heat-days");
+  for (const d of ["Mon", "", "Wed", "", "Fri", "", "Sun"]) dayLabels.append(el("span", d));
+  const cols = el("div", null, "ins-heat-cols");
+  for (let wStart = gridStart; wStart <= gridEnd; wStart += 7 * dayMs) {
+    const col = el("div", null, "ins-heat-col");
+    for (let d = 0; d < 7; d++) {
+      const cur = new Date(wStart + d * dayMs);
+      const iso = cur.toISOString().slice(0, 10);
+      const n = byDate.get(iso) || 0;
+      const lvl = n <= 0 ? 0 : n <= max * 0.25 ? 1 : n <= max * 0.5 ? 2 : n <= max * 0.75 ? 3 : 4;
+      const sq = el("span", null, `heat-sq l${lvl}`);
+      sq.title = `${iso}: ${n} record${n === 1 ? "" : "s"}`;
+      col.append(sq);
+    }
+    cols.append(col);
+  }
+  body.append(dayLabels, cols);
+  const legend = el("div", null, "ins-heat-legend");
+  legend.append(el("span", "Less"));
+  for (let i = 0; i <= 4; i++) legend.append(el("span", null, `heat-sq l${i}`));
+  legend.append(el("span", "More"));
+  wrap.append(body, legend);
+  return wrap;
+}
+
+function buildBarChart(items, labelFn, ariaLabel) {
+  const vals = items.map(it => Number(it.value) || 0);
+  const max = Math.max(1, ...vals);
+  const peakIdx = vals.indexOf(Math.max(...vals));
+  const W = 420, H = 148, padB = 22, padT = 8;
+  const plotH = H - padB - padT;
+  const step = W / Math.max(1, items.length);
+  const barW = Math.max(4, step * 0.72);
+  const kids = [];
+  items.forEach((it, i) => {
+    const v = vals[i];
+    const h = v > 0 ? Math.max(4, (v / max) * plotH) : 2;
+    const x = i * step + (step - barW) / 2;
+    const y = padT + plotH - h;
+    const bar = svgEl("rect", {
+      x: x.toFixed(1), y: y.toFixed(1), width: barW.toFixed(1), height: h.toFixed(1),
+      rx: 3, class: i === peakIdx && v > 0 ? "bar-col is-hi" : "bar-col"
+    });
+    const tip = svgEl("title");
+    tip.textContent = `${it.label}: ${formatCompact(v)} tokens`;
+    bar.append(tip);
+    kids.push(bar);
+    const lbl = labelFn(it, i);
+    if (lbl) {
+      const txt = svgEl("text", { x: (x + barW / 2).toFixed(1), y: H - 5, "text-anchor": "middle", class: "chart-axis-text" });
+      txt.textContent = lbl;
+      kids.push(txt);
+    }
+  });
+  return svgEl("svg", { viewBox: `0 0 ${W} ${H}`, class: "ins-bar-svg", role: "img", "aria-label": ariaLabel }, kids);
+}
+
+function chartDataDetails(key, summary, rows, openKeys) {
+  const det = el("details", null, "chart-data");
+  det.dataset.chartKey = key;
+  det.open = openKeys.has(key);
+  det.append(el("summary", summary), table(rows, "No data collected"));
+  return det;
+}
+
+let lastInsightsKey = null;
 
 function renderInsights(data, limits) {
-  const panels = [
-    ["Archive totals", data?.totals], ["Activity", data?.activity], ["Streaks", data?.streaks],
-    ["Heatmap", data?.heatmap], ["Busiest hours", data?.hours], ["Model use", data?.models],
-    ["Burn rate", limits?.burn_rate], ["Forecast", limits?.forecast], ["Drain", limits?.drain],
-    ["Reset history", data?.resets], ["Switch history", data?.switches]
-  ];
-  $("#history").replaceChildren(...panels.map(([title, value]) => {
-    const card = el("article", null, "card");
-    card.append(el("h2", title));
-    if (title === "Heatmap" && value?.length) {
-      const map = el("div", null, "heatmap");
-      for (const day of value) {
-        const cell = el("span", day.count ?? "–");
-        cell.title = day.date;
-        cell.classList.toggle("filled", day.count > 0);
-        map.append(cell);
-      }
-      card.append(map);
-    } else if (Array.isArray(value)) {
-      card.append(table(value.map(item => [item.date ?? item.label, item.value]), "No activity recorded"));
-    } else if (value && typeof value === "object") {
-      card.append(table(Object.entries(value), "No data collected"));
-    } else {
-      card.append(el("p", value ?? "Unknown · no data collected"));
+  const host = $("#history");
+  const rangeVal = $("#insight-range")?.value || "30d";
+  const nextKey = JSON.stringify([rangeVal, data, limits]);
+  if (nextKey === lastInsightsKey && host.childElementCount) return;
+  const openKeys = new Set(
+    [...host.querySelectorAll("details.chart-data[open]")].map(node => node.dataset.chartKey)
+  );
+  lastInsightsKey = nextKey;
+  const totals = data?.totals || {};
+  const act = data?.activity || {};
+  const streaks = data?.streaks || {};
+  const tokenLabel = rangeVal === "all" ? "Lifetime tokens" : `Tokens (${rangeVal})`;
+
+  const shortIso = iso => {
+    if (!iso) return "—";
+    const dt = new Date(iso + "T12:00:00Z");
+    return Number.isNaN(dt.getTime()) ? iso
+      : dt.toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
+  };
+  const peakHourParts = act.busiest_hour != null
+    ? [
+      new Date(act.busiest_hour * 1000).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }),
+      new Date(act.busiest_hour * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" })
+    ]
+    : ["—", "Highest throughput"];
+
+  const statsCard = el("article", null, "card ins-stats-card");
+  statsCard.append(el("h2", "Archive totals", "sr-title"));
+  const stats = el("div", null, "ins-stats");
+  for (const [val, label, sub] of [
+    [formatCompact(totals.tokens), tokenLabel, finiteNumber(totals.cost) != null ? formatUsd(totals.cost, true) + " at API prices" : "Unpriced"],
+    [shortIso(act.busiest_day), "Peak day", act.busiest_day || "Most active day"],
+    [String(act.days ?? 0), "Active days", `${act.sessions ?? 0} sessions`],
+    [`${streaks.current ?? 0} days`, "Current streak", "Consecutive active days"],
+    [`${streaks.longest ?? 0} days`, "Longest streak", "Best run"],
+    [peakHourParts[0], "Peak hour", peakHourParts[1]]
+  ]) {
+    const stat = el("div", null, "ins-stat");
+    stat.append(el("strong", val), el("span", label, "ins-stat-label"));
+    if (sub) stat.append(el("small", sub, "ins-stat-sub"));
+    stats.append(stat);
+  }
+  statsCard.append(stats);
+
+  const heatCard = el("article", null, "card ins-full");
+  heatCard.append(el("h2", "Activity"), buildHeatmap(data?.heatmap));
+
+  const dowTotals = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map(label => ({ label, value: 0 }));
+  for (const d of data?.daily || []) {
+    const dt = new Date(d.date + "T12:00:00Z");
+    if (!Number.isNaN(dt.getTime())) {
+      const idx = (dt.getUTCDay() + 6) % 7;
+      dowTotals[idx].value += Number(d.tokens) || 0;
     }
-    return card;
-  }));
+  }
+  const dowPeak = dowTotals.reduce((a, b) => (b.value > a.value ? b : a), dowTotals[0]);
+  const dowSummary = dowPeak.value > 0
+    ? `Busiest on ${dowPeak.label} (${formatCompact(dowPeak.value)} tokens)` : "No weekday pattern yet.";
+  const dowCard = el("article", null, "card");
+  dowCard.append(
+    el("h2", "By day of the week"),
+    el("p", dowSummary, "ins-note"),
+    buildBarChart(dowTotals, d => d.label, `Usage by day of the week. ${dowSummary}`),
+    chartDataDetails("weekday", "Weekday values", dowTotals.map(d => [d.label, formatCompact(d.value)]), openKeys)
+  );
+
+  const hours = data?.hours?.length ? data.hours : Array.from({ length: 24 }, (_, h) => ({ label: h, value: 0 }));
+  const hourPeak = hours.reduce((a, b) => ((Number(b.value) || 0) > (Number(a.value) || 0) ? b : a), hours[0]);
+  const hourSummary = (Number(hourPeak?.value) || 0) > 0
+    ? `Most active at ${String(hourPeak.label).padStart(2, "0")}:00 (${formatCompact(hourPeak.value)} tokens)`
+    : "No hourly pattern yet.";
+  const hourCard = el("article", null, "card");
+  hourCard.append(
+    el("h2", "By hour of the day"),
+    el("p", hourSummary, "ins-note"),
+    buildBarChart(hours, (d, i) => (i % 3 === 0 ? String(d.label).padStart(2, "0") : ""), `Usage by hour of the day. ${hourSummary}`),
+    chartDataDetails("hourly", "Hourly values", hours.map(h => [`${String(h.label).padStart(2, "0")}:00`, formatCompact(h.value)]), openKeys)
+  );
+
+  const two = el("div", null, "ins-two");
+  two.append(dowCard, hourCard);
+
+  const bottom = el("div", null, "grid ins-bottom");
+  const modelsCard = el("article", null, "card");
+  modelsCard.append(el("h2", "Model use"),
+    table((data?.models || []).map(m => [m.label, formatCompact(m.value)]), "No model usage recorded"));
+
+  const forecastCard = el("article", null, "card");
+  forecastCard.append(el("h2", "Forecast"), table((limits?.forecast || []).map(p => [
+    p.label,
+    finiteNumber(p.value) != null ? localTime(p.value) : (p.value ?? "Unknown")
+  ]), "No forecast available"));
+
+  const burnCard = el("article", null, "card");
+  burnCard.append(el("h2", "Burn rate & drain"), table((limits?.forecast || []).map(p => [
+    p.label,
+    `${finiteNumber(p.burn_per_hour) != null ? p.burn_per_hour.toFixed(1) + "/hr" : "Unknown"} · ${finiteNumber(p.remaining) != null ? p.remaining + " pts left" : "Unknown"}`
+  ]), "No burn readings"));
+
+  const eventsCard = el("article", null, "card");
+  const events = [...(data?.resets || []), ...(data?.switches || [])];
+  eventsCard.append(el("h2", "Reset & switch history"),
+    table(events.map(e => [e.label || e.date, e.value || e.kind]), "No events recorded"));
+
+  bottom.append(modelsCard, forecastCard, burnCard, eventsCard);
+  host.replaceChildren(statsCard, heatCard, two, bottom);
 }
 
-function machine(title, readings) {
-  const card = el("article", null, "card machine");
-  card.append(el("h2", title));
-  const metrics = [["CPU", readings?.cpu], ["Memory", readings?.memory], ["GPU", readings?.gpu]];
-  if ($("#layout").value === "peak") metrics.sort((a, b) => (b[1] ?? -1) - (a[1] ?? -1));
-  for (const [label, value] of metrics) {
-    const row = meter(label, value);
-    if (Number.isFinite(value)) row.dataset.percent = value;
-    card.append(row);
+const loadHistory = new Map();
+
+function recordLoadSample(key, readings) {
+  let hist = loadHistory.get(key);
+  if (!hist) {
+    hist = { cpu: [], memory: [], gpu: [] };
+    loadHistory.set(key, hist);
   }
+  for (const metric of ["cpu", "memory", "gpu"]) {
+    const val = finiteNumber(readings?.[metric]);
+    hist[metric].push(val);
+    if (hist[metric].length > 60) hist[metric].shift();
+  }
+  return hist;
+}
+
+function ringSvg(percent) {
+  const known = finiteNumber(percent) != null;
+  const clamped = known ? Math.max(0, Math.min(100, Math.round(percent))) : 0;
+  const tone = !known ? "is-unknown" : clamped >= 85 ? "is-strained" : clamped >= 65 ? "is-busy" : "is-calm";
+  return svgEl("svg", { viewBox: "0 0 48 48", class: `ring-svg ${tone}`, "aria-hidden": "true" }, [
+    svgEl("circle", { cx: 24, cy: 24, r: 19, pathLength: 100, class: "ring-track" }),
+    svgEl("circle", {
+      cx: 24, cy: 24, r: 19, pathLength: 100,
+      "stroke-dasharray": `${clamped} 100`, class: "ring-arc"
+    })
+  ]);
+}
+
+function sparkSvg(points, current) {
+  const known = finiteNumber(current) != null;
+  const tone = !known ? "is-unknown" : current >= 85 ? "is-strained" : current >= 65 ? "is-busy" : "is-calm";
+  const runs = [];
+  let run = [];
+  const totalSlots = Math.max(2, points.length);
+  points.forEach((p, i) => {
+    if (p != null) {
+      const x = (120 * i) / (totalSlots - 1);
+      const y = 37 - (Math.max(0, Math.min(100, p)) / 100) * 31;
+      run.push([x, y]);
+    } else if (run.length) {
+      runs.push(run);
+      run = [];
+    }
+  });
+  if (run.length) runs.push(run);
+  const paths = [svgEl("path", { d: "M0 39.5H120", class: "spark-base" })];
+  for (const seg of runs) {
+    if (seg.length < 2) continue;
+    const line = seg.map(([x, y], i) => `${i ? "L" : "M"}${x.toFixed(1)} ${y.toFixed(1)}`).join(" ");
+    const area = `${line} L${seg[seg.length - 1][0].toFixed(1)} 40 L${seg[0][0].toFixed(1)} 40 Z`;
+    paths.push(svgEl("path", { d: area, class: "spark-area" }));
+    paths.push(svgEl("path", { d: line, class: "spark-line" }));
+  }
+  return svgEl("svg", {
+    viewBox: "0 0 120 40", preserveAspectRatio: "none",
+    class: `spark-svg ${tone}`, "aria-hidden": "true"
+  }, paths);
+}
+
+function machine(title, readings, history) {
+  const card = el("article", null, "card machine");
+  const head = el("div", null, "machine-head");
+  head.append(el("h2", title));
+  if (readings?.cores) head.append(el("span", `${readings.cores} cores`, "machine-sub"));
+  card.append(head);
+  const metrics = [
+    ["cpu", "CPU", readings?.cpu, readings?.cores ? `${readings.cores} cores` : "Processor"],
+    ["memory", "Memory", readings?.memory, "System RAM"],
+    ["gpu", "GPU", readings?.gpu, finiteNumber(readings?.gpu) != null ? "Graphics engine" : "No reading"]
+  ];
+  if ($("#layout").value === "peak") metrics.sort((a, b) => (finiteNumber(b[2]) ?? -1) - (finiteNumber(a[2]) ?? -1));
+  const tiles = el("div", null, "metric-tiles");
+  for (const [id, label, value, sub] of metrics) {
+    const known = finiteNumber(value) != null;
+    const tile = el("div", null, "meter metric-tile");
+    if (known) tile.dataset.percent = Math.round(value);
+    const top = el("div", null, "metric-top");
+    const pair = el("div", null, "metric-pair");
+    pair.append(el("span", label, "metric-name"), el("strong", known ? Math.round(value) + "%" : "Unknown", "metric-val"));
+    top.append(pair, ringSvg(value));
+    tile.append(top, el("small", sub, "metric-detail"), sparkSvg(history?.[id] || [], value));
+    tiles.append(tile);
+  }
+  card.append(tiles);
   return card;
+}
+
+function renderAppList(container, apps) {
+  if (!apps?.length) {
+    container.replaceChildren(el("p", "Per-app readings unavailable", "empty-note"));
+    return;
+  }
+  const sorted = apps.toSorted((a, b) => (finiteNumber(b.cpu) ?? -1) - (finiteNumber(a.cpu) ?? -1));
+  const top = Math.max(1, ...sorted.map(a => finiteNumber(a.cpu) ?? 0));
+  const list = el("ol", null, "app-list");
+  for (const app of sorted) {
+    const li = el("li", null, "app-row");
+    const letter = (String(app.name || "?").replace(/^[^a-zA-Z0-9]+/, "")[0] || "?").toUpperCase();
+    const metaParts = [];
+    if (app.processes) metaParts.push(`${app.processes} process${app.processes === 1 ? "" : "es"}`);
+    if (app.resident_bytes) metaParts.push(formatBytes(app.resident_bytes));
+    const main = el("span", null, "app-main");
+    main.append(el("strong", app.name), el("small", metaParts.join(" · ") || "Active process"));
+    const cpu = finiteNumber(app.cpu);
+    const barPct = cpu != null ? Math.max(cpu > 0 ? 4 : 0, (cpu / top) * 100) : 0;
+    const bar = svgEl("svg", { viewBox: "0 0 100 6", preserveAspectRatio: "none", class: "app-bar-svg", "aria-hidden": "true" }, [
+      svgEl("rect", { x: 0, y: 0, width: 100, height: 6, rx: 3, class: "app-bar-track" }),
+      ...(barPct > 0 ? [svgEl("rect", { x: 0, y: 0, width: barPct.toFixed(1), height: 6, rx: 3, class: "app-bar-fill" })] : [])
+    ]);
+    const val = cpu != null ? (cpu < 10 ? cpu.toFixed(1) : Math.round(cpu)) + "% CPU" : "Unknown";
+    li.append(el("span", letter, "app-mark"), main, bar, el("strong", val, "app-val"));
+    list.append(li);
+  }
+  container.replaceChildren(list);
 }
 
 function renderLoad(host, fleet, apps, peers) {
   const machines = $("#machines");
-  const cards = (fleet?.hosts || []).map(peer => machine(peer.name, peer));
+  const localHist = recordLoadSample("self", host);
+  const cards = (fleet?.hosts || []).map(peer => {
+    const peerHist = recordLoadSample(peer.id || peer.name, peer);
+    return machine(peer.name, peer, peerHist);
+  });
   const layout = $("#layout").value;
   const automatic = machines.clientWidth >= 640 && cards.length < 3 ? "rings" : "rows";
   machines.dataset.layout = layout === "auto" ? automatic : layout;
-  machines.replaceChildren(machine("This computer", host), ...cards);
-  if (!cards.length) machines.append(machine("Fleet · awaiting reports", null));
+  machines.replaceChildren(machine("This computer", host, localHist), ...cards);
+  if (!cards.length) machines.append(machine("Fleet · awaiting reports", null, null));
   if ($("#apps").open) {
-    const rows = [...(apps?.apps || []), ...(peers?.apps || [])].map(app => [
-      app.name, Number.isFinite(app.cpu) ? app.cpu + "% CPU" : "Unknown"
-    ]);
-    $("#programs").replaceChildren(table(rows, "Per-app readings unavailable"));
+    const rows = [...(apps?.apps || []), ...(peers?.apps || [])];
+    renderAppList($("#programs"), rows);
   }
 }
 
@@ -805,7 +1298,7 @@ async function fetchViewRenderer(signal) {
       $("#handback").textContent = handback.handed_back ? "Re-enable management" : "Hand back";
       $("#handback").onclick = () => confirmAction($("#handback").textContent + "?",
         handback.handed_back ? "Restore managed launchers." : "Suspend launchers and restore native configuration. An eligible selected file login may be transferred if the native login is missing.",
-        "Continue", () => mutate(() => write("handback", {enabled: !handback.handed_back, confirmed:true})));
+        "Continue", () => mutate(() => write("handback", { enabled: !handback.handed_back, confirmed: true })));
       $("#agy-status").textContent = "Antigravity · " + agy.mode + (agy.usage ? " · " + agy.usage.status_line : "");
       $("#update").textContent = update?.status || "Update status unavailable";
     };

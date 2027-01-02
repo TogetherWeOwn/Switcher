@@ -3,35 +3,41 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>Login · Switcher</title>
   <link rel="stylesheet" href="/assets/themes.css">
   <link rel="stylesheet" href="/assets/app.css">
   <script type="module" src="/assets/app.js"></script>
 </head>
 <body class="login">
-<header>
-  <a class="brand" href="/">Switcher</a>
-  <span id="connection" role="status">Connecting</span>
-</header>
-<main>
-  <div id="notifications"><p id="banner" role="status" hidden></p></div>
-  <section class="card">
-    <h1>Local access</h1>
-    <p id="access">Checking access…</p>
-    <form id="unlock" method="post" hidden>
-      <label>Unlock with<select id="unlock-method">
-        <option value="token">Management token</option>
-        <option value="password">Local password</option>
-      </select></label>
-      <label><span id="unlock-label">Management token</span><input type="password" autocomplete="off" id="password" required></label>
-      <button class="primary">Unlock</button>
-    </form>
-  </section>
-  <section class="card" id="add" hidden>
-    <h2>Add account</h2>
-    <!-- enrollment -->
-  </section>
-  <a href="/">← Full dashboard</a>
-</main>
+<div class="login-shell">
+  <header class="login-header">
+    <a class="brand" href="/">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span class="brand-name">Switcher</span>
+    </a>
+    <span id="connection" role="status">Connecting</span>
+  </header>
+  <main>
+    <div id="notifications"><p id="banner" role="status" hidden></p></div>
+    <section class="card login-card">
+      <h1>Local access</h1>
+      <p id="access">Checking access…</p>
+      <form id="unlock" method="post" hidden>
+        <label>Unlock with<select id="unlock-method">
+          <option value="token">Management token</option>
+          <option value="password">Local password</option>
+        </select></label>
+        <label><span id="unlock-label">Management token</span><input type="password" autocomplete="off" id="password" required></label>
+        <button class="primary">Unlock</button>
+      </form>
+    </section>
+    <section class="card login-card" id="add" hidden>
+      <h2>Add account</h2>
+      <!-- enrollment -->
+    </section>
+    <a class="back-link" href="/">← Full dashboard</a>
+  </main>
+</div>
 </body>
 </html>

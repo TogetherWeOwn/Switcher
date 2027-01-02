@@ -3,27 +3,31 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>Compact panel · Switcher</title>
   <link rel="stylesheet" href="/assets/themes.css">
   <link rel="stylesheet" href="/assets/app.css">
   <script type="module" src="/assets/compact.js"></script>
 </head>
 <body class="compact">
-<header>
-  <a class="brand" href="/">Switcher</a>
+<header class="compact-top">
+  <a class="brand" href="/">
+    <span class="brand-mark" aria-hidden="true"></span>
+    <span class="brand-name">Switcher</span>
+  </a>
   <span id="connection" role="status">Connecting</span>
-  <button id="refresh">↻ Refresh</button>
+  <button id="refresh" type="button">↻ Refresh</button>
 </header>
 <main>
   <div id="notifications"><p id="banner" role="status" hidden></p></div>
   <h1>Quick switch</h1>
   <div id="groups"></div>
 </main>
-<footer><a href="/">Full dashboard ↗</a><button class="danger" id="quit">Quit Switcher</button></footer>
+<footer><a href="/">Full dashboard ↗</a><button type="button" class="danger" id="quit">Quit Switcher</button></footer>
 <dialog id="confirm" aria-labelledby="question">
   <h2 id="question"></h2>
   <p id="consequence"></p>
-  <div class="actions"><button data-close autofocus>Cancel</button><button id="proceed" class="danger">Confirm</button></div>
+  <div class="actions"><button type="button" data-close autofocus>Cancel</button><button type="button" id="proceed" class="danger">Confirm</button></div>
 </dialog>
 </body>
 </html>

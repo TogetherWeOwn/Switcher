@@ -1,31 +1,111 @@
 :root {
   color-scheme: light dark;
-  --accent: #7765e5;
-  --base: light-dark(#f5f6fa, #111218);
-  --surface: light-dark(#fff, #1c1e26);
-  --ink: light-dark(#171924, #f3f4fa);
-  --muted: light-dark(#596173, #afb6c9);
-  --line: light-dark(#dce0e9, #353844);
-  --danger: light-dark(#a32c43, #ff97a8);
-  --good: light-dark(#117651, #65d9ad);
+  scrollbar-gutter: stable;
+  --accent: light-dark(#267653, #7bd1a6);
+  --on-accent: light-dark(#ffffff, #0b1610);
+  --base: light-dark(#f5f6f8, #101318);
+  --surface: light-dark(#ffffff, #1a1f26);
+  --surface-2: light-dark(#f0f2f5, #222831);
+  --ink: light-dark(#1b2028, #f3f5f7);
+  --muted: light-dark(#5b6370, #9aa3b2);
+  --faint: light-dark(#767e8b, #6f7887);
+  --line: light-dark(#e1e4e9, #2c333f);
+  --line-strong: light-dark(#c6ccd6, #3e4756);
+  --warn: light-dark(#b45309, #d9a44f);
+  --danger: light-dark(#c62828, #e06a54);
+  --good: light-dark(#267653, #7bd1a6);
   --tint: color-mix(in srgb, var(--accent) 12%, var(--surface));
-  --strong: color-mix(in srgb, var(--accent) 55%, var(--ink));
-  --fill: color-mix(in srgb, var(--accent) 57%, #201c38);
-  --shadow: 0 3px 8px #11182706, 0 1px 2px #11182706;
+  --accent-soft: color-mix(in srgb, var(--accent) 13%, transparent);
+  --strong: color-mix(in srgb, var(--accent) 82%, var(--ink));
+  --fill: light-dark(color-mix(in srgb, var(--accent) 92%, #000), var(--accent));
+  --selection-border: color-mix(in srgb, var(--accent) 44%, var(--line));
+  --shadow: light-dark(0 1px 3px rgb(16 20 26 / .06), 0 2px 10px rgb(0 0 0 / .32));
+  --card-radius: 14px;
+  --button-radius: 8px;
+  --bar-claude: light-dark(#b76b4c, #df9e80);
+  --bar-codex: light-dark(#3f6f9e, #8fb4dc);
+  --bar-antigravity: light-dark(#6a64c4, #a7a2f2);
+  --bar-grok: light-dark(#626c7c, #a8b3c6);
+  --bar-opencode: light-dark(#478887, #74bcb9);
+  --bar-gemini: light-dark(#5279b8, #89b0ed);
+  --bar-copilot: light-dark(#6c7999, #a2b3dc);
+  --bar-track: light-dark(#eceef2, #232933);
+  --bar-hatch: light-dark(rgb(27 32 40 / .09), rgb(255 255 255 / .09));
+  --track-thin: light-dark(rgb(122 129 140 / .24), rgb(163 163 163 / .22));
+  --mark-knob: light-dark(#14231b, #f4fff8);
+  --scroll-thumb: light-dark(#b5bcc7, #3e4756);
+  --scroll-track: transparent;
+  scrollbar-color: var(--scroll-thumb) var(--scroll-track);
+  accent-color: var(--accent);
 }
-:root[data-mode="dark"] { color-scheme: dark }
-:root[data-mode="light"] { color-scheme: light }
+:root:has(> head > meta[name="color-scheme"][content="dark"]),
+:root[data-mode="dark"] {
+  color-scheme: dark;
+}
+:root:has(> head > meta[name="color-scheme"][content="light"]),
+:root[data-mode="light"] {
+  color-scheme: light;
+}
 :root[data-theme="tide"] {
-  --accent: #169eaa;
-  --base: light-dark(#eef6f7, #0d191f);
-  --surface: light-dark(#fcffff, #15272e);
-  --line: light-dark(#d1e4e6, #29444f);
+  --accent: light-dark(#285d9c, #83b9ef);
+  --on-accent: light-dark(#ffffff, #0a1420);
+  --base: light-dark(#f0f5fb, #0c1623);
+  --surface: light-dark(#ffffff, #142336);
+  --surface-2: light-dark(#e8eff7, #1c2f46);
+  --line: light-dark(#d4e0ee, #263b54);
+  --line-strong: light-dark(#b9cbe0, #385272);
+  --card-radius: 18px;
+  --button-radius: 11px;
+  --bar-claude: light-dark(#b2795d, #e0b093);
+  --bar-codex: light-dark(#8a6fb8, #b9a4ec);
+  --bar-antigravity: light-dark(#43896f, #80c8ac);
+  --bar-grok: light-dark(#677e9d, #a4b9d5);
+  --bar-opencode: light-dark(#358a98, #6fc2d1);
+  --bar-gemini: light-dark(#607fc3, #a3b3f0);
+  --bar-copilot: light-dark(#587baf, #83b1ce);
+  --bar-track: light-dark(#e5edf7, #1b2c42);
 }
 :root[data-theme="ember"] {
-  --accent: #de7843;
-  --base: light-dark(#fcf5ee, #1c1615);
-  --surface: light-dark(#fffdf9, #2b2220);
-  --line: light-dark(#e7ddd5, #493633);
+  --accent: light-dark(#9c512d, #e8ad7d);
+  --on-accent: light-dark(#ffffff, #1b120d);
+  --base: light-dark(#f7f3ee, #181411);
+  --surface: light-dark(#fffdf9, #251e19);
+  --surface-2: light-dark(#f0e9e0, #302721);
+  --line: light-dark(#e5dcd2, #3c312a);
+  --line-strong: light-dark(#cfc1b3, #52433a);
+  --card-radius: 8px;
+  --button-radius: 5px;
+  --bar-claude: light-dark(#b3663f, #e4a078);
+  --bar-codex: light-dark(#5b7290, #a9bcd6);
+  --bar-antigravity: light-dark(#778855, #bdc092);
+  --bar-grok: light-dark(#887262, #bdab97);
+  --bar-opencode: light-dark(#6d8674, #a4b8a0);
+  --bar-gemini: light-dark(#687d9e, #a6b6d0);
+  --bar-copilot: light-dark(#94736e, #c2a09a);
+  --bar-track: light-dark(#eee6dc, #2d241f);
 }
-.private .address { filter: blur(5px); user-select: none }
-
+.private .address {
+  filter: blur(5px);
+  user-select: none;
+}
+@media (forced-colors: active) {
+  :root {
+    --base: Canvas;
+    --surface: Canvas;
+    --surface-2: Canvas;
+    --ink: CanvasText;
+    --muted: GrayText;
+    --line: ButtonBorder;
+    --line-strong: CanvasText;
+    --accent: Highlight;
+    --on-accent: HighlightText;
+    --warn: Mark;
+    --danger: Mark;
+    --good: Highlight;
+  }
+  .account.active,
+  [role="tab"][aria-selected="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}
