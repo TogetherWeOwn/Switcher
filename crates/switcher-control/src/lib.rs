@@ -1,9 +1,11 @@
 //! Single-writer local management. No provider transports or credentials.
 mod accounts;
+mod desktop;
 mod enrollment;
 mod harness;
 mod http;
 mod lifecycle;
+mod linux;
 mod local_file;
 mod remote;
 mod skill;
@@ -11,8 +13,6 @@ mod telemetry;
 use accounts::now;
 pub use harness::launch_env;
 use std::path::PathBuf;
-use switcher_desktop::{Desktop, LinuxDesktop};
-use switcher_linux::{AwakeController, LinuxFs, MetricsReader, SystemClock, SystemdInhibit};
 
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -94,11 +94,11 @@ pub struct Service {
     logins: HashMap<String, enrollment::Login>,
     closed_logins: VecDeque<String>,
     quitting: bool,
-    awake: AwakeController<SystemdInhibit, LinuxFs, SystemClock>,
-    awake_options: switcher_linux::AwakeOptions,
-    metrics: MetricsReader<LinuxFs, SystemClock>,
+    awake: linux::AwakeController,
+    awake_options: linux::AwakeOptions,
+    metrics: linux::MetricsReader,
     remote: remote::Remote,
-    desktop: Option<Desktop>,
+    desktop: Option<desktop::Desktop>,
     archive: Option<switcher_usage::Archive>,
 }
 
@@ -142,9 +142,9 @@ impl Service {
             logins: HashMap::new(),
             closed_logins: VecDeque::new(),
             quitting: false,
-            awake: AwakeController::new(SystemdInhibit::default(), LinuxFs, SystemClock),
+            awake: linux::AwakeController::default(),
             awake_options: Default::default(),
-            metrics: MetricsReader::new(LinuxFs, SystemClock),
+            metrics: linux::MetricsReader::default(),
             remote: remote::Remote::default(),
             desktop: None,
             archive: None,

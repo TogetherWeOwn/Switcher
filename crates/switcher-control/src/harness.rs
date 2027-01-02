@@ -8,7 +8,6 @@ use std::{
     process::Command,
     time::{Duration, Instant},
 };
-use switcher_continuity as continuity;
 use switcher_harness_antigravity::observe as agy;
 use switcher_harness_antigravity::{
     launch,
@@ -35,7 +34,6 @@ use switcher_harness_providers::{
     AdapterError,
 };
 use switcher_launch::{EnvPatch, HarnessName, ResolvedTarget, TargetResolver};
-use switcher_remote::hub::{HubError, ManagementHub, OfficialHarness};
 use switcher_state::SnapshotReader;
 use switcher_usage::{QuotaEvent, QuotaEventKind, QuotaKey};
 
@@ -242,17 +240,8 @@ impl Codex {
     }
 }
 
-impl continuity::OfficialHarness for Codex {
-    fn resume_turn(
-        &mut self,
-        _: &continuity::ChatId,
-        _: &str,
-        _: &AccountId,
-    ) -> switcher_state::Result<()> {
-        Err("dedicated quota client cannot resume a chat".into())
-    }
-    fn use_reset(&mut self, a: &continuity::ResetAttempt) -> continuity::Receipt {
-        use continuity::Receipt;
+impl Codex {
+    fn consume_reset(&mut self, credit_id: &str, idempotency_key: &str) -> ResetReceipt {
         use rpc::ResetOutcome::*;
         let result = self.server.consume_reset_credit(rpc::ResetAttempt {
             native_account_id: self
@@ -260,23 +249,122 @@ impl continuity::OfficialHarness for Codex {
                 .native_account_id
                 .as_deref()
                 .unwrap_or_default(),
-            credit_id: &a.credit_id,
+            credit_id,
             kind: "codexRateLimits",
-            idempotency_key: &a.idempotency_key,
+            idempotency_key,
             authorization: rpc::Authorization::Confirmed,
         });
         match result.map(|r| r.outcome) {
-            Ok(Reset) => Receipt::Redeemed,
-            Ok(AlreadyRedeemed) => Receipt::AlreadyRedeemed,
+            Ok(Reset) => ResetReceipt::Redeemed,
+            Ok(AlreadyRedeemed) => ResetReceipt::AlreadyRedeemed,
             Ok(NoCredit | NothingToReset)
             | Err(
                 CodexError::UnauthorizedReset
                 | CodexError::IdentityMismatch
                 | CodexError::Rpc(-32601 | -32602),
-            ) => Receipt::Rejected,
-            Err(_) => Receipt::Unknown,
+            ) => ResetReceipt::Rejected,
+            Err(_) => ResetReceipt::Unknown,
         }
     }
+}
+
+const RESET_JOURNAL: &str = "continuity.reset_attempts.v1";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ResetReceipt {
+    Unknown,
+    Redeemed,
+    AlreadyRedeemed,
+    Rejected,
+}
+
+impl ResetReceipt {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "pending",
+            Self::Redeemed => "redeemed",
+            Self::AlreadyRedeemed => "already_redeemed",
+            Self::Rejected => "rejected",
+        }
+    }
+
+    fn read(v: &Value) -> Result<Self> {
+        match v["receipt"].as_str() {
+            Some("pending") => Ok(Self::Unknown),
+            Some("redeemed") => Ok(Self::Redeemed),
+            Some("already_redeemed") => Ok(Self::AlreadyRedeemed),
+            Some("rejected") => Ok(Self::Rejected),
+            _ => Err("invalid reset receipt".into()),
+        }
+    }
+}
+
+fn read_reset_journal(store: &StateStore) -> Result<Vec<Value>> {
+    let settings = store.get_settings()?;
+    serde_json::from_str(settings.get(RESET_JOURNAL).map_or("[]", String::as_str))
+        .map_err(|_| "invalid reset journal".into())
+}
+
+fn reserve_reset(
+    store: &mut StateStore,
+    binding: &Value,
+    a: &AccountRecord,
+    credit_id: &str,
+    key: &str,
+) -> Result<(ResetReceipt, bool)> {
+    let mut entries = read_reset_journal(store)?;
+    for entry in &entries {
+        let b = &entry["binding"];
+        let receipt = ResetReceipt::read(entry)?;
+        if b == binding {
+            return Ok((receipt, false));
+        }
+        if b["attempt"] == key || b["key"] == key {
+            return Err("reset attempt or key conflict".into());
+        }
+        if b["provider"] == "codex"
+            && b["account"] == a.id.as_str()
+            && (receipt == ResetReceipt::Unknown
+                || (receipt != ResetReceipt::Rejected && b["credit"] == credit_id))
+        {
+            return Err("pending reset or spent credit".into());
+        }
+    }
+    let state = store.load_provider_state(Provider::Codex)?;
+    let current = state.account(&a.id).ok_or("unknown account")?;
+    if current.inactive
+        || !current.has_binding
+        || current.health.needs_relogin
+        || current.account_revision != a.account_revision
+        || current.quota_revision != a.quota_revision
+        || current.reset_state.pending_reset
+        || !current.reset_state.banked_reset_available
+    {
+        return Err("stale or ineligible reset".into());
+    }
+    entries
+        .push(json!({"binding": binding, "receipt": ResetReceipt::Unknown.label(), "at": now().0}));
+    store.set_setting(RESET_JOURNAL, Value::Array(entries))?;
+    Ok((ResetReceipt::Unknown, true))
+}
+
+fn acknowledge_reset(
+    store: &mut StateStore,
+    binding: &Value,
+    receipt: ResetReceipt,
+) -> Result<ResetReceipt> {
+    let mut entries = read_reset_journal(store)?;
+    let entry = entries
+        .iter_mut()
+        .find(|e| &e["binding"] == binding)
+        .ok_or("unmatched reset receipt")?;
+    let existing = ResetReceipt::read(entry)?;
+    if existing != ResetReceipt::Unknown || receipt == ResetReceipt::Unknown {
+        return Ok(existing);
+    }
+    entry["receipt"] = json!(receipt.label());
+    store.set_setting(RESET_JOURNAL, Value::Array(entries))?;
+    Ok(receipt)
 }
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -678,21 +766,6 @@ pub(super) fn private_root(db: &Path) -> Result<PathBuf> {
     checked_profile(root).ok_or_else(|| Error::new(409, "unsafe profile root"))
 }
 
-struct Reservation(bool);
-impl continuity::OfficialHarness for Reservation {
-    fn resume_turn(
-        &mut self,
-        _: &continuity::ChatId,
-        _: &str,
-        _: &AccountId,
-    ) -> switcher_state::Result<()> {
-        Err("reset reservation cannot resume a chat".into())
-    }
-    fn use_reset(&mut self, _: &continuity::ResetAttempt) -> continuity::Receipt {
-        self.0 = true;
-        continuity::Receipt::Unknown
-    }
-}
 impl Service {
     pub(super) fn profile_home(&self, p: Provider, id: &AccountId) -> Result<PathBuf> {
         let binding = self.store.binding(id)?.ok_or_else(unavailable)?;
@@ -904,59 +977,52 @@ impl Service {
             .map(string)
             .transpose()?
             .map_or_else(|| format!("codex:{}:{credit}", a.id.as_str()), String::from);
-        let attempt = continuity::ResetAttempt {
-            attempt_id: key.clone(),
-            idempotency_key: key,
-            credit_id: credit.clone(),
-            provider: p,
-            account: a.id.clone(),
-            kind: ResetKind::Weekly,
-            authorization: continuity::Authorization::Confirmed,
-            account_revision: a.account_revision,
-            quota_revision: a.quota_revision,
-        };
+        if key.len() > 256 || credit.len() > 256 {
+            return Err("unconfirmed or invalid reset".into());
+        }
+        let credit_id = credit.clone();
+        let binding = json!({
+            "attempt": key,
+            "key": key,
+            "provider": p.as_str(),
+            "account": a.id.as_str(),
+            "credit": credit_id,
+            "kind": "weekly",
+            "account_revision": a.account_revision.0,
+            "quota_revision": a.quota_revision.0,
+            "automatic": false,
+        });
         let probe = self.probe(state, a)?;
         self.submit(move |mut access| {
             let mut codex = Codex::open(&probe.db, &probe.a, &probe.binding)?;
-            // Reserve durably under the writer lock. Only the request that
-            // created the pending journal entry may call the harness.
-            let mut reservation = Reservation(false);
-            let mut coordinator = continuity::ContinuityCoordinator::default();
-            let mut receipt = access.with(|s| {
+            let (mut receipt, reserved) = access.with(|s| {
                 probe.check(s)?;
-                let key = format!("credit.{}", probe.a.id.as_str());
-                if s.store.get_settings()?.get(&key) != Some(&attempt.credit_id) {
+                let credit_key = format!("credit.{}", probe.a.id.as_str());
+                if s.store.get_settings()?.get(&credit_key) != Some(&credit_id) {
                     return Err(Error::new(409, "credit changed"));
                 }
-                Ok(coordinator.spend(&mut s.store, &attempt, now(), &mut reservation)?)
+                reserve_reset(&mut s.store, &binding, &probe.a, &credit_id, &key)
             })?;
-            if reservation.0 {
-                receipt = continuity::OfficialHarness::use_reset(&mut codex, &attempt);
-                // Receipts belong to the exact journal binding even if an
-                // account changed in flight. Never overwrite newer windows.
-                receipt = access
-                    .with(|s| Ok(coordinator.acknowledge(&mut s.store, &attempt, receipt)?))?;
+            if reserved {
+                receipt = codex.consume_reset(&credit_id, &key);
+                receipt = access.with(|s| acknowledge_reset(&mut s.store, &binding, receipt))?;
             }
             match receipt {
-                continuity::Receipt::Unknown => Err(Error::new(
+                ResetReceipt::Unknown => Err(Error::new(
                     409,
                     "official reset receipt unknown, further spending blocked",
                 )),
-                continuity::Receipt::Rejected => {
-                    Err(Error::new(409, "official harness rejected reset"))
-                }
+                ResetReceipt::Rejected => Err(Error::new(409, "official harness rejected reset")),
                 _ => Ok(json!({
-                    "account_id":probe.a.id.as_str(),
-                    "receipt":format!("{receipt:?}"),
-                    "windows_verified":false,
-                    "idempotency_key":attempt.idempotency_key
+                    "account_id": probe.a.id.as_str(),
+                    "receipt": format!("{receipt:?}"),
+                    "windows_verified": false,
+                    "idempotency_key": key,
                 })),
             }
         })
     }
     pub(super) fn hub(&mut self, method: &str, path: &str, body: &Value) -> Result<Value> {
-        // Keep the hub's strict allowlist and eligibility checks before
-        // submitting any work. The direct quota route is a typed alias.
         let mut request = body.clone();
         let path = if method == "POST" && path == "/v0/management/quota" {
             if let Some(fields) = request.as_object_mut() {
@@ -966,51 +1032,51 @@ impl Service {
         } else {
             path
         };
-        let mut bindings = HashMap::new();
-        if let Some(id) = request["account_id"].as_str() {
-            let id = AccountId::new(id)?;
-            if self
-                .store
-                .account_identities()?
-                .iter()
-                .any(|(_, i, _)| i == &id)
-            {
-                if let Some(binding) = self.store.binding(&id)? {
-                    bindings.insert(id, binding);
-                }
+        let query = match (method, path) {
+            ("GET", "/v0/management/auth-files") => {
+                let files: Vec<_> = self
+                    .store
+                    .account_identities()?
+                    .into_iter()
+                    .map(|(p, id, email)| {
+                        json!({"provider": p.as_str(), "id": id.as_str(), "email": email})
+                    })
+                    .collect();
+                return Ok(json!({"files": files}));
             }
-        }
-        struct Quota(Option<(Provider, AccountId)>);
-        impl OfficialHarness for Quota {
-            fn quota(
-                &mut self,
-                p: Provider,
-                id: &AccountId,
-            ) -> std::result::Result<Vec<UsageWindow>, HubError> {
-                self.0 = Some((p, id.clone()));
-                Ok(vec![])
-            }
-        }
-        let mut quota = Quota(None);
-        let result = ManagementHub {
-            store: &mut self.store,
-            bindings: &bindings,
-            harness: &mut quota,
-        }
-        .handle(method, path, &request)
-        .map_err(|e| match e {
-            HubError::Forbidden => {
-                Error::new(403, "only official harness quota operations are allowed")
-            }
-            HubError::Unavailable => unavailable(),
-            HubError::State(e) => e.into(),
-            HubError::UnknownRoute => missing(),
-        })?;
-        let Some((p, id)) = quota.0 else {
-            return Ok(result);
+            ("POST", "/v0/management/reset-quota") => false,
+            ("POST", "/v0/management/api-call") => true,
+            _ => return Err(missing()),
         };
+        let forbidden = || Error::new(403, "only official harness quota operations are allowed");
+        let fields = request.as_object().ok_or_else(forbidden)?;
+        if fields.len() != 1 + usize::from(query) || (query && request["operation"] != "quota") {
+            return Err(forbidden());
+        }
+        let (p, id, _) = self
+            .store
+            .account_identities()?
+            .into_iter()
+            .find(|(_, id, _)| request["account_id"] == id.as_str())
+            .ok_or_else(forbidden)?;
         let state = self.store.load_provider_state(p)?;
-        let probe = self.probe(&state, state.account(&id).ok_or_else(unavailable)?)?;
+        let account = state.account(&id).ok_or_else(unavailable)?;
+        if !query {
+            if account.exhausted_until.is_some() {
+                let binding = self.store.binding(&id)?.ok_or_else(unavailable)?;
+                if self.store.account_for_binding(p, &binding)?.as_ref() != Some(&id) {
+                    return Err(unavailable());
+                }
+                let mut updated = account.clone();
+                updated.exhausted_until = None;
+                self.store.upsert_account(p, &updated, Some(&binding))?;
+            }
+            return Ok(json!({"account_id": id.as_str(), "local_exhaustion_cleared": true}));
+        }
+        if account.inactive || !account.has_binding || account.health.needs_relogin {
+            return Err(unavailable());
+        }
+        let probe = self.probe(&state, account)?;
         self.submit(move |mut access| {
             let report = probe.observe()?;
             access.with(|s| probe.check(s))?;
@@ -1026,7 +1092,7 @@ impl Service {
                     value
                 })
                 .collect::<Vec<_>>();
-            Ok(json!({"windows":windows}))
+            Ok(json!({"windows": windows}))
         })
     }
 

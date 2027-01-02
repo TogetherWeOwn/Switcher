@@ -1,5 +1,5 @@
 use super::*;
-use switcher_linux::*;
+use crate::linux::*;
 use switcher_usage::{
     Archive, BurnWindow, Calendar, Depletion, ForecastDays, LogSource, PricingTable, QuotaEvent,
     QuotaEventKind, QuotaKey, Range, UsageTotals,
@@ -212,22 +212,19 @@ impl Service {
             ("GET" | "POST" | "PATCH", ["awake"]) => self.power(method, body),
             ("PUT", ["system", "device"]) => self.device("system.device", body),
             ("GET", ["system", "apps"] | ["system", "fleet", "apps"]) => {
-                let apps = self
-                    .metrics
-                    .sample(true)
-                    .apps
-                    .and_then(Reading::value)
-                    .map(|load| {
-                        load.apps
-                            .into_iter()
-                            .map(|(name, a)| {
-                                json!({
-                                    "name":name,"cpu":a.cpu_percent,"gpu":a.gpu_percent,
-                                    "processes":a.processes,"resident_bytes":a.resident_bytes
-                                })
+                let apps = self.metrics.sample_apps().map(|map| {
+                    map.into_iter()
+                        .map(|(name, a)| {
+                            json!({
+                                "name": name,
+                                "cpu": a.cpu_percent,
+                                "gpu": a.gpu_percent,
+                                "processes": a.processes,
+                                "resident_bytes": a.resident_bytes,
                             })
-                            .collect::<Vec<_>>()
-                    });
+                        })
+                        .collect::<Vec<_>>()
+                });
                 if path.len() == 3 {
                     return Ok(
                         json!({"local":{"name":name,"apps":apps},"apps":[],"reporting_peers":0}),
@@ -236,18 +233,29 @@ impl Service {
                 Ok(json!({"apps":apps}))
             }
             ("GET", ["system"] | ["system", "fleet"]) => {
-                let load = self.metrics.sample(false).host;
-                let local = json!({"name":name,"id":"self","cpu":load.cpu_percent.value(),"cores":load.cores,
-                    "memory":load.memory.value().and_then(MemoryUsage::percent),"gpu":load.gpu_percent.value().map(Percent::get),"at":load.at.0});
+                let load = self.metrics.sample_host();
+                let local = json!({
+                    "name": name,
+                    "id": "self",
+                    "cpu": load.cpu_percent,
+                    "cores": load.cores,
+                    "memory": load.memory_percent,
+                    "gpu": load.gpu_percent.map(Percent::get),
+                    "at": load.at.0,
+                });
                 if path.len() == 1 {
                     return Ok(local);
                 }
-                let fleet = Fleet::aggregate(name, load, &[], FleetLayout::Auto, &[], None);
-                let peaks = fleet.peaks;
-                Ok(
-                    json!({"local":local,"hosts":[],"automatic":fleet.automatic_selection,"peaks":{
-                    "cpu":peaks.cpu.map(|x|x.percent),"memory":peaks.memory.map(|x|x.percent),"gpu":peaks.gpu.map(|x|x.percent)}}),
-                )
+                Ok(json!({
+                    "local": local,
+                    "hosts": [],
+                    "automatic": true,
+                    "peaks": {
+                        "cpu": load.cpu_percent,
+                        "memory": load.memory_percent,
+                        "gpu": load.gpu_percent.map(|p| f64::from(p.get())),
+                    },
+                }))
             }
             _ => Err(missing()),
         }
@@ -321,7 +329,7 @@ impl Service {
         };
         Ok(
             json!({"display_sleep":opts.allow_display_sleep,"lid":opts.keep_on_lid_close,
-                "battery_cutoff":opts.battery_cutoff.map(Percent::get),"enabled":matches!(status.state,Holding(_)),"state":state,"until":until,"battery":status.battery.value().map(|b|b.percent.get())}),
+                "battery_cutoff":opts.battery_cutoff.map(Percent::get),"enabled":matches!(status.state,Holding(_)),"state":state,"until":until,"battery":status.battery.map(|b|b.percent.get())}),
         )
     }
 }

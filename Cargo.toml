@@ -1,10 +1,8 @@
 [workspace]
 members = [
     "crates/switcher-cli",
-    "crates/switcher-continuity",
     "crates/switcher-control",
     "crates/switcher-contract",
-    "crates/switcher-desktop",
     "crates/switcher-domain",
     "crates/switcher-harness-antigravity",
     "crates/switcher-harness-claude",
@@ -12,8 +10,6 @@ members = [
     "crates/switcher-harness-providers",
     "crates/switcher-launch",
     "crates/switcher-lifecycle",
-    "crates/switcher-linux",
-    "crates/switcher-remote",
     "crates/switcher-state",
     "crates/switcher-usage",
     "crates/switcher-web",
