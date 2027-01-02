@@ -79,6 +79,12 @@ pub const ASSETS: &[AssetSpec] = &[
         is_html_page: false,
     },
     AssetSpec {
+        route: "/assets/ui.js",
+        asset_file: Some("ui.js"),
+        mime: JS,
+        is_html_page: false,
+    },
+    AssetSpec {
         route: "/assets/compact.js",
         asset_file: Some("compact.js"),
         mime: JS,
@@ -95,7 +101,6 @@ pub const ASSETS: &[AssetSpec] = &[
 /// Embedded fragment files composed into HTML pages rather than served standalone.
 pub const EMBEDDED_FRAGMENTS: &[&str] = &["enrollment.html"];
 
-// A closed route table. Request paths never reach the filesystem.
 pub fn get(path: &str) -> Option<(&'static str, &'static str)> {
     Some(match path {
         "/" => (HTML, DASHBOARD.as_str()),
@@ -106,6 +111,7 @@ pub fn get(path: &str) -> Option<(&'static str, &'static str)> {
         "/assets/themes.css" => (CSS, include_str!("../assets/themes.css")),
         "/assets/app.css" => (CSS, include_str!("../assets/app.css")),
         "/assets/app.js" => (JS, include_str!("../assets/app.js")),
+        "/assets/ui.js" => (JS, include_str!("../assets/ui.js")),
         "/assets/compact.js" => (JS, include_str!("../assets/compact.js")),
         "/assets/phone.js" => (JS, include_str!("../assets/phone.js")),
         _ => return None,

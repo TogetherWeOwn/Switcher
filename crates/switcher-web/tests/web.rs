@@ -166,6 +166,7 @@ fn embedded_pages_assets_and_controls() {
         ("/assets/themes.css", "text/css; charset=utf-8", false),
         ("/assets/app.css", "text/css; charset=utf-8", false),
         ("/assets/app.js", "text/javascript; charset=utf-8", false),
+        ("/assets/ui.js", "text/javascript; charset=utf-8", false),
         (
             "/assets/compact.js",
             "text/javascript; charset=utf-8",
@@ -431,9 +432,14 @@ fn accounts_settings_and_provider_order_survive_http_edits() {
     let path = format!("/api/accounts/{}", account["id"].as_str().unwrap());
     let activate = format!("{path}/activate");
     server.api("POST", &activate, json!({}), 200);
-    // Pick a date roughly two years away, within the ten-year policy window.
-    let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let end = format!("{}-12-31", 1972 + elapsed.as_secs() / 31_557_600);
+    fn future_policy_end_date(years_ahead: u64) -> String {
+        const UNIX_EPOCH_YEAR: u64 = 1970;
+        const SECONDS_PER_JULIAN_YEAR: u64 = 31_557_600;
+        let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let year = UNIX_EPOCH_YEAR + years_ahead + elapsed.as_secs() / SECONDS_PER_JULIAN_YEAR;
+        format!("{year}-12-31")
+    }
+    let end = future_policy_end_date(2);
     server.api(
         "PATCH",
         &path,

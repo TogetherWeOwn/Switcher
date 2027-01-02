@@ -1,4 +1,3 @@
-//! Linux installation, systemd autostart, Codex setup/hand-back, and signed updates.
 use super::*;
 use crate::codex::{self as setup, ConfigStatus, HandBack};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -97,7 +96,6 @@ fn systemctl(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// Read an optional JSON file without swallowing non-NotFound I/O or parse errors.
 fn read_optional_json(path: &Path, invalid_msg: &'static str) -> Result<Option<Value>> {
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
@@ -877,7 +875,6 @@ mod tests {
         let artifact = dir.join("artifact");
         fs::create_dir_all(plan.shim_dir()).unwrap();
         fs::write(&artifact, b"bin").unwrap();
-        // Conflicting shim must prevent writing binary and preserve user shim bytes.
         fs::write(plan.shim_dir().join("codex"), b"user").unwrap();
         assert!(plan.install(&artifact, false).is_err());
         assert!(!plan.binary().exists());
@@ -890,7 +887,6 @@ mod tests {
         assert!(
             manifest["files"][plan.shim_dir().join("codex").to_str().unwrap()]["link"].is_string()
         );
-        // Failed hand-back (modified Codex provider) must leave shims intact.
         let codex_home = dir.join(".codex");
         fs::create_dir_all(&codex_home).unwrap();
         fs::write(
@@ -901,7 +897,6 @@ mod tests {
         assert!(plan.hand_back(&codex_home, None).is_err());
         assert!(plan.shim_dir().join("codex").is_symlink());
         assert!(!plan.handed_back());
-        // Valid Switcher config backup is saved on hand-back and restored on reenable.
         let managed_cfg = "model_provider = \"switcher\"\n\n# switcher-codex-v1 [\"\\\"openai\\\"\",false]\n[model_providers.switcher]\nname = \"Switcher\"\nbase_url = \"http://127.0.0.1:8787/codex/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = true\n";
         fs::write(codex_home.join("config.toml"), managed_cfg).unwrap();
         plan.hand_back(&codex_home, None).unwrap();
@@ -923,22 +918,18 @@ mod tests {
             managed_cfg
         );
         assert!(plan.uninstall(false).unwrap().is_empty());
-        // Simulated interrupted install recovers only fingerprint-matched files (never user replacements).
         let partial = b"partial";
         atomic_write(&plan.binary(), partial, 0o755).unwrap();
         let partial_fp = json!({"file": sha256_hex(partial), "mode": 0o755});
         let pending_json = serde_json::to_vec(&json!({"kind": "install", "files": {plan.binary().to_string_lossy().into_owned(): partial_fp}})).unwrap();
-        // When the user replaced the partial binary with different content, recovery must preserve it.
         atomic_write(&plan.binary(), b"user-replacement", 0o755).unwrap();
         fs::write(plan.state.join("install.pending"), &pending_json).unwrap();
         assert!(plan.install(&artifact, false).is_err());
         assert_eq!(fs::read(plan.binary()).unwrap(), b"user-replacement");
-        // When the partial binary matches the recorded fingerprint, recovery cleans it up and installs.
         atomic_write(&plan.binary(), partial, 0o755).unwrap();
         fs::write(plan.state.join("install.pending"), &pending_json).unwrap();
         plan.install(&artifact, false).unwrap();
         assert_eq!(fs::read(plan.binary()).unwrap(), b"bin");
-        // Different prefix must be rejected by layout validation.
         let other = InstallPlan {
             prefix: dir.join(".other"),
             ..plan.clone()
@@ -965,7 +956,6 @@ mod tests {
         fs::write(&artifact, b"bin").unwrap();
         plan.install(&artifact, false).unwrap();
 
-        // Missing layout field in install.json must be rejected (c78ab13 -> 195b505).
         let orig_manifest = fs::read(plan.state.join("install.json")).unwrap();
         fs::write(
             plan.state.join("install.json"),
@@ -975,14 +965,12 @@ mod tests {
         assert!(plan.load_manifest().is_err());
         fs::write(plan.state.join("install.json"), &orig_manifest).unwrap();
 
-        // Unreadable hand-back.json (directory at marker path) must fail uninstall instead of skipping (195b505 -> 6839b28).
         let hb_path = plan.state.join("hand-back.json");
         fs::create_dir(&hb_path).unwrap();
         assert!(plan.uninstall(false).is_err());
         assert!(plan.state.join("install.json").is_file());
         fs::remove_dir(&hb_path).unwrap();
 
-        // Failed removal during uninstall retains failed paths in install.json instead of dropping ownership.
         let bin_dir = plan.binary().parent().unwrap().to_path_buf();
         fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o500)).unwrap();
         let err = plan.uninstall(false);
@@ -992,7 +980,6 @@ mod tests {
         let remaining = plan.load_manifest().unwrap().expect("manifest retained");
         assert!(remaining.contains_key(&plan.binary()));
 
-        // Retrying uninstall after fixing permissions finishes cleanly.
         assert!(plan.uninstall(false).unwrap().is_empty());
         assert!(!plan.binary().exists());
         assert!(!plan.state.join("install.json").exists());
@@ -1021,8 +1008,6 @@ mod tests {
         (dir, plan)
     }
 
-    // BUG-26: install() must preflight conflicts on binary, every shim, and systemd unit
-    // before writing any file, leaving conflicting user files untouched.
     proptest::proptest! {
         #![proptest_config(prop_cfg(16))]
 
@@ -1058,8 +1043,32 @@ mod tests {
         }
     }
 
-    // BUG-27: pending install recovery must verify exact fingerprints (preserving user replacements)
-    // and repeat upgrades must reconcile switcher.prev cleanly even after an interrupted 2nd upgrade.
+    fn write_interrupted_update_fixture(plan: &InstallPlan, old_bytes: &[u8], new_bytes: &[u8]) {
+        let prev_path = plan.binary().with_file_name("switcher.prev");
+        let old_fp = json!({"file": sha256_hex(old_bytes), "mode": 0o755});
+        let new_fp = json!({"file": sha256_hex(new_bytes), "mode": 0o755});
+        atomic_write(&prev_path, old_bytes, 0o755).unwrap();
+        fs::write(
+            plan.state.join("install.pending"),
+            serde_json::to_vec(&json!({
+                "kind": "update",
+                "binary": plan.binary(),
+                "new_fp": new_fp,
+                "backup": prev_path,
+                "old_fp": old_fp,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn with_read_only_dir<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let out = f();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        out
+    }
+
     proptest::proptest! {
         #![proptest_config(prop_cfg(12))]
 
@@ -1081,7 +1090,6 @@ mod tests {
             fs::write(&art2, &v2).unwrap();
             fs::write(&art3, &v3).unwrap();
 
-            // (a) Interrupted install with user-replaced binary must preserve user bytes.
             let pending_fp = json!({"file": sha256_hex(&v1), "mode": 0o755});
             let pending_doc = serde_json::to_vec(&json!({
                 "kind": "install",
@@ -1094,14 +1102,11 @@ mod tests {
             proptest::prop_assert!(blocked.is_err());
             proptest::prop_assert_eq!(kept, replacement);
 
-            // Matching fingerprint cleans up and installs v1.
             atomic_write(&plan.binary(), &v1, 0o755).unwrap();
             fs::write(plan.state.join("install.pending"), &pending_doc).unwrap();
             plan.install(&art1, false).unwrap();
             proptest::prop_assert_eq!(fs::read(plan.binary()).unwrap(), v1);
 
-            // (b) First upgrade v1 -> v2 creates switcher.prev; second interrupted upgrade v2 -> v3
-            // leaves pending update record with already-tracked switcher.prev and must recover cleanly.
             let signing_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
             let key_path = dir.join("release.key");
             fs::write(&key_path, signing_key.verifying_key().as_bytes()).unwrap();
@@ -1131,25 +1136,7 @@ mod tests {
 
             plan.update(&b2, &key_path, true).unwrap();
             proptest::prop_assert_eq!(fs::read(plan.binary()).unwrap(), v2.clone());
-            // Simulate crash during 2nd upgrade (v2 -> v3) right after switcher.prev was updated
-            // to v2 while binary still holds v2 and install.json still records switcher.prev as v1.
-            let prev_path = plan.binary().with_file_name("switcher.prev");
-            let v2_fp = json!({"file": sha256_hex(&v2), "mode": 0o755});
-            let v3_fp = json!({"file": sha256_hex(&v3), "mode": 0o755});
-            atomic_write(&prev_path, &v2, 0o755).unwrap();
-            fs::write(
-                plan.state.join("install.pending"),
-                serde_json::to_vec(&json!({
-                    "kind": "update",
-                    "binary": plan.binary(),
-                    "new_fp": v3_fp,
-                    "backup": prev_path,
-                    "old_fp": v2_fp,
-                }))
-                .unwrap(),
-            )
-            .unwrap();
-            // Retry update to v3 must reconcile switcher.prev in install.json and succeed.
+            write_interrupted_update_fixture(&plan, &v2, &v3);
             let retry_res = plan.update(&b3, &key_path, true);
             let final_bin = fs::read(plan.binary()).unwrap();
             let _ = fs::remove_dir_all(&dir);
@@ -1158,8 +1145,6 @@ mod tests {
         }
     }
 
-    // BUG-28: hand_back rollback must never delete pre-existing auth.json or leave partial markers,
-    // and reenable must re-adopt any already-restored shims cleanly.
     proptest::proptest! {
         #![proptest_config(prop_cfg(12))]
 
@@ -1179,7 +1164,6 @@ mod tests {
 
             let codex_home = dir.join(".codex");
             fs::create_dir_all(&codex_home).unwrap();
-            // Pre-existing user auth.json + conflicting Codex config: hand_back must fail AND keep auth.json + shims.
             let auth_path = codex_home.join("auth.json");
             fs::write(&auth_path, &existing_auth).unwrap();
             fs::write(
@@ -1193,19 +1177,16 @@ mod tests {
             proptest::prop_assert!(plan.shim_dir().join("codex").is_symlink());
             proptest::prop_assert!(!plan.handed_back());
 
-            // Valid managed config + transferred auth, then inject a marker-write failure via
-            // read-only state dir after config cleanup, auth transfer, and shim removal: rollback
-            // must restore config.toml, every shim, and remove the uncommitted auth.json.
             let managed_cfg = "model_provider = \"switcher\"\n\n# switcher-codex-v1 [\"\\\"openai\\\"\",false]\n[model_providers.switcher]\nname = \"Switcher\"\nbase_url = \"http://127.0.0.1:8787/codex/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = true\n";
             fs::write(codex_home.join("config.toml"), managed_cfg).unwrap();
             let profile_dir = dir.join("managed-profile");
             fs::create_dir_all(&profile_dir).unwrap();
             fs::write(profile_dir.join("auth.json"), b"{\"token\":\"managed\"}").unwrap();
             fs::remove_file(&auth_path).unwrap();
-            fs::set_permissions(&plan.state, fs::Permissions::from_mode(0o500)).unwrap();
             let acc_id = switcher_core::AccountId::new("acc1").unwrap();
-            let mid_fail = plan.hand_back(&codex_home, Some((&acc_id, &profile_dir)));
-            fs::set_permissions(&plan.state, fs::Permissions::from_mode(0o700)).unwrap();
+            let mid_fail = with_read_only_dir(&plan.state, || {
+                plan.hand_back(&codex_home, Some((&acc_id, &profile_dir)))
+            });
             proptest::prop_assert!(mid_fail.is_err());
             proptest::prop_assert_eq!(
                 fs::read_to_string(codex_home.join("config.toml")).unwrap(),
@@ -1218,13 +1199,11 @@ mod tests {
             );
             proptest::prop_assert!(!plan.handed_back());
 
-            // Restore pre-existing user auth.json -> hand_back succeeds and preserves it.
             fs::write(&auth_path, &existing_auth).unwrap();
             plan.hand_back(&codex_home, None).unwrap();
             proptest::prop_assert!(plan.handed_back());
             proptest::prop_assert_eq!(fs::read(&auth_path).unwrap(), existing_auth);
 
-            // Simulate partial prior reenable: some shims already point back to plan.binary().
             for shim in &pre_restore_subset {
                 let p = plan.shim_dir().join(shim);
                 if !p.exists() {
@@ -1254,8 +1233,6 @@ mod tests {
         }
     }
 
-    // BUG-29: Missing/mismatched layout fields and unreadable hand-back.json must always error,
-    // and failed uninstall must keep ownership in install.json until retry succeeds.
     proptest::proptest! {
         #![proptest_config(prop_cfg(12))]
 
@@ -1295,7 +1272,6 @@ mod tests {
             fs::write(plan.state.join("install.json"), &orig).unwrap();
             proptest::prop_assert!(bad_load.is_err());
 
-            // Directory at hand-back.json triggers non-NotFound read error that must propagate.
             let hb_path = plan.state.join("hand-back.json");
             fs::create_dir(&hb_path).unwrap();
             let bad_uninst = plan.uninstall(false);
@@ -1304,7 +1280,6 @@ mod tests {
             proptest::prop_assert!(bad_uninst.is_err());
             proptest::prop_assert!(manifest_kept);
 
-            // Unwritable bin dir causes partial uninstall failure; manifest must retain binary until retry.
             let bin_dir = plan.binary().parent().unwrap().to_path_buf();
             fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o500)).unwrap();
             let fail_uninst = plan.uninstall(false);

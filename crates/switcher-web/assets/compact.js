@@ -1,4 +1,5 @@
-import { activate, el, identity, inactive, start, usage } from "./app.js";
+import { activate, inactive, start } from "./app.js";
+import { el, identity, usage } from "./ui.js";
 
 function quickSwitch(account, settings) {
   const card = el("article", null, "card account");

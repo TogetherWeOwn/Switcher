@@ -1,16 +1,9 @@
-//! Empirical counterexample replays from Switcher's formal verification models.
-//!
-//! Each test executes a TLC counterexample step by step against the real Rust
-//! implementation and asserts the invariant that the model says is violated.
-//! Tests are marked `#[ignore]` so baseline CI stays green while unfixed
-//! findings remain runnable and fail deterministically under `-- --ignored`.
-
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use switcher_core::{
-    AccountId, AccountRecord, LocalDayEnds, Percent, Provider, SnapshotReader, StateError,
-    StateStore, Timestamp, UsageWindow, WindowKind,
+    AccountId, AccountRecord, LocalDayEnds, Percent, Provider, SelectionIntent, SnapshotReader,
+    StateError, StateStore, Timestamp, UsageWindow, WindowKind,
 };
 
 struct Fixture(PathBuf);
@@ -69,10 +62,14 @@ fn f1_stale_upsert_resurrects_deleted_account() {
         .unwrap();
     let rev = store.load_provider_state(Provider::Codex).unwrap().revision;
     store
-        .commit_selection(Provider::Codex, rev, &a1, true, None)
+        .commit_selection(
+            Provider::Codex,
+            rev,
+            &a1,
+            SelectionIntent::Manual { hold_until: None },
+        )
         .unwrap();
 
-    // Step 1: worker snapshots primary a1 for an edit.
     let stale_snapshot = store
         .load_provider_state(Provider::Codex)
         .unwrap()
@@ -80,7 +77,6 @@ fn f1_stale_upsert_resurrects_deleted_account() {
         .unwrap()
         .clone();
 
-    // Step 2: remove primary a1 and fail over to standby a2.
     store
         .remove_account(&a1, Timestamp(1000), &LocalDayEnds::default())
         .unwrap();
@@ -88,8 +84,6 @@ fn f1_stale_upsert_resurrects_deleted_account() {
     assert!(after_remove.account(&a1).is_none());
     assert_eq!(after_remove.active.as_ref(), Some(&a2));
 
-    // Step 3: stale save submits the pre-delete snapshot to upsert_account.
-    // Invariant NoDeletedAccountResurrection: stale update must fail, never recreate a1.
     let res = store.upsert_account(Provider::Codex, &stale_snapshot, Some("binding-a1"));
     assert!(
         matches!(
@@ -114,10 +108,14 @@ fn f3_active_account_marked_needs_relogin_remains_selected() {
         .unwrap();
     let rev = store.load_provider_state(Provider::Codex).unwrap().revision;
     store
-        .commit_selection(Provider::Codex, rev, &a1, true, None)
+        .commit_selection(
+            Provider::Codex,
+            rev,
+            &a1,
+            SelectionIntent::Manual { hold_until: None },
+        )
         .unwrap();
 
-    // Step 1: upsert_account marks the currently active account needs_relogin = true.
     let mut updated = store
         .load_provider_state(Provider::Codex)
         .unwrap()
@@ -129,7 +127,6 @@ fn f3_active_account_marked_needs_relogin_remains_selected() {
         .upsert_account(Provider::Codex, &updated, Some("binding-a1"))
         .unwrap();
 
-    // Invariant ActiveAccountHealthy: launch snapshot must not keep a needs_relogin account active.
     assert!(
         store
             .load_provider_state(Provider::Codex)
@@ -163,10 +160,14 @@ fn f5_pre_failover_observation_accepted_by_core() {
         .unwrap();
     let rev = store.load_provider_state(Provider::Codex).unwrap().revision;
     store
-        .commit_selection(Provider::Codex, rev, &a1, true, None)
+        .commit_selection(
+            Provider::Codex,
+            rev,
+            &a1,
+            SelectionIntent::Manual { hold_until: None },
+        )
         .unwrap();
 
-    // Step 1: worker captures standby a2's account_revision before failover.
     let pre_failover_rev = store
         .load_provider_state(Provider::Codex)
         .unwrap()
@@ -174,7 +175,6 @@ fn f5_pre_failover_observation_accepted_by_core() {
         .unwrap()
         .account_revision;
 
-    // Step 2: remove primary a1, failing over active selection to a2.
     store
         .remove_account(&a1, Timestamp(1000), &LocalDayEnds::default())
         .unwrap();
@@ -183,7 +183,6 @@ fn f5_pre_failover_observation_accepted_by_core() {
         Some(a2.clone())
     );
 
-    // Step 3: core record_observation receives the pre-failover revision for a2.
     let before = store.load_provider_state(Provider::Codex).unwrap();
     let accepted = store
         .record_observation(

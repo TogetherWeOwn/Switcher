@@ -7,8 +7,8 @@ use std::io::{BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
-use switcher_control::{serve, InstallPlan, LocalToken, Service};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use switcher_control::{run_bounded_status, serve, InstallPlan, LocalToken, Service};
 use switcher_core::launch::{replace_process, resolve_target};
 use switcher_core::{Provider, StateStore, Timestamp};
 
@@ -256,19 +256,17 @@ fn cmd_install(cmd: &str, args: &[&str]) -> Result<Value> {
     }
 }
 
-#[allow(clippy::disallowed_methods)]
 fn cmd_open(addr: SocketAddr, compact: bool, json: bool) -> Result<Value> {
+    const BROWSER_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
     let url = format!("http://{addr}/{}", if compact { "compact" } else { "" });
     let opened =
         (env::var_os("DISPLAY").is_some() || env::var_os("WAYLAND_DISPLAY").is_some()) && !json;
-    if opened
-        && !Command::new("xdg-open")
-            .arg(&url)
-            .status()
-            .map_err(failure)?
-            .success()
-    {
-        return Err(failure("could not open browser"));
+    if opened {
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(&url);
+        if !run_bounded_status(cmd, BROWSER_OPEN_TIMEOUT)? {
+            return Err(failure("could not open browser"));
+        }
     }
     Ok(json!({"url":url,"opened":opened}))
 }

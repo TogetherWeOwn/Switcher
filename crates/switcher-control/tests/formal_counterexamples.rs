@@ -1,11 +1,3 @@
-//! Empirical counterexample replays from Switcher's formal verification models.
-//!
-//! Each test drives the real `switcher-control` code along a TLC counterexample
-//! path and asserts the invariant that the model says is broken. Tests are
-//! marked `#[ignore]` so `cargo test --workspace --locked` remains green while
-//! `cargo test -p switcher-control --test formal_counterexamples --locked -- --ignored`
-//! deterministically reproduces every finding.
-
 use serde_json::{json, Value};
 use std::fs::{self, DirBuilder};
 use std::io::{Read, Write};
@@ -18,8 +10,8 @@ use std::thread;
 use std::time::Duration;
 use switcher_control::{request, serve, InstallPlan, LocalToken, Service};
 use switcher_core::{
-    AccountId, AccountRecord, Observation, Percent, Provider, StateStore, Timestamp, UsageWindow,
-    WindowKind,
+    AccountId, AccountRecord, Observation, Percent, Provider, SelectionIntent, StateStore,
+    Timestamp, UsageWindow, WindowKind,
 };
 
 struct Fixture(PathBuf);
@@ -146,7 +138,6 @@ done
     r2.email = "a2@example.invalid".into();
     r2.has_binding = true;
     r2.native_account_id = Some("nat-a2".into());
-    // Put a2 in a 1-second cooldown so decide_on_observation returns Decision::RetryAt.
     let now_s = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -178,17 +169,15 @@ done
         .unwrap();
     let rev = store.load_provider_state(Provider::Codex).unwrap().revision;
     store
-        .commit_selection(Provider::Codex, rev, &a1, false, None)
+        .commit_selection(Provider::Codex, rev, &a1, SelectionIntent::Automatic)
         .unwrap();
 
     let mut service = Service::new(store);
-    // Step 1: refresh a1 at 95% (past 20% reserve -> remaining 5% < 20%) while a2 is in 1s cooldown.
     let view = service
         .handle("POST", "/api/accounts/a1/refresh", &json!({}))
         .unwrap();
     assert_eq!(view["usage_refreshed"], true);
 
-    // Step 2: wait past a2's 1s cooldown. Policy now says Switch(a2), yet commit_observation discarded RetryAt.
     thread::sleep(Duration::from_millis(1200));
     let active = switcher_core::SnapshotReader::open(f.db())
         .unwrap()
@@ -210,7 +199,6 @@ fn s2_pending_reset_after_rpc_error_permanently_blocks_account() {
     let mode = f.0.join("mode");
     if std::env::var_os("SWITCHER_FV_ISOLATED").is_none() {
         fs::write(&mode, "fail").unwrap();
-        // First attempt fails account/read before consume; second attempt succeeds cleanly.
         write_exec(
             &stub,
             &format!(
@@ -252,7 +240,6 @@ fn s2_pending_reset_after_rpc_error_permanently_blocks_account() {
     let mut service = Service::new(store);
     let route = format!("/api/accounts/{}/use-reset", id.as_str());
 
-    // Step 1: first reset reserves Pending, then fails preflight account/read (consume never sent!).
     let first = service.handle(
         "POST",
         &route,
@@ -267,7 +254,6 @@ fn s2_pending_reset_after_rpc_error_permanently_blocks_account() {
     let first_err = first.unwrap_err();
     assert_eq!(first_err.status, 409, "expected pending block");
 
-    // Step 2: stub becomes healthy; retrying with a fresh idempotency key must succeed.
     fs::write(std::env::var_os("SWITCHER_FV_MODE").unwrap(), "ok").unwrap();
     let second = service.handle(
         "POST",
@@ -315,7 +301,6 @@ fn s3_concurrent_managed_reauth_spawns_two_writers_on_same_profile() {
         .unwrap();
     let mut service = Service::new(store);
 
-    // Step 1: start managed reauthentication session 1 on acc-claude-1.
     let s1 = service
         .handle(
             "POST",
@@ -330,8 +315,6 @@ fn s3_concurrent_managed_reauth_spawns_two_writers_on_same_profile() {
         .unwrap();
     assert_eq!(s1["status"], "pending");
 
-    // Step 2: start a second concurrent managed reauthentication session on the SAME profile.
-    // Invariant SingleProfileWriter: second concurrent writer on the same profile must be rejected.
     let s2 = service.handle(
         "POST",
         "/api/login",
@@ -342,7 +325,6 @@ fn s3_concurrent_managed_reauth_spawns_two_writers_on_same_profile() {
             "idempotency_key": "reauth-2"
         }),
     );
-    // Clean up any spawned processes before asserting.
     let _ = service.handle(
         "DELETE",
         &format!("/api/login/{}", s1["state"].as_str().unwrap()),
@@ -378,7 +360,6 @@ fn s3_failed_simulated_conversion_blocks_retry() {
     let store = StateStore::open(f.db()).unwrap();
     let mut service = Service::new(store);
 
-    // Step 1: enroll a simulated account.
     let sim = service
         .handle(
             "POST",
@@ -395,7 +376,6 @@ fn s3_failed_simulated_conversion_blocks_retry() {
         .unwrap();
     let acc_id = finished["account_id"].as_str().unwrap().to_owned();
 
-    // Step 2: start managed conversion; spawn_login creates the profile directory, then harness exits 1.
     let first = service
         .handle(
             "POST",
@@ -417,7 +397,6 @@ fn s3_failed_simulated_conversion_blocks_retry() {
         thread::sleep(Duration::from_millis(25));
     }
 
-    // Step 3: retry managed conversion; leftover profile directory triggers AlreadyExists.
     let retry = service.handle(
         "POST",
         "/api/login",
@@ -460,7 +439,6 @@ fn s4_handback_uninstall_reinstall_leaves_sqlite_split_brain() {
     let store = StateStore::open(f.db()).unwrap();
     let mut service = Service::new(store);
 
-    // Step 1: hand back through Service API (writes hand-back.json AND SQLite handed_back=true).
     service
         .handle(
             "POST",
@@ -469,11 +447,9 @@ fn s4_handback_uninstall_reinstall_leaves_sqlite_split_brain() {
         )
         .unwrap();
 
-    // Step 2: user runs CLI uninstall then CLI install (removes hand-back.json, never clears SQLite).
     plan.uninstall(false).unwrap();
     plan.install(&artifact, false).unwrap();
 
-    // Step 3: filesystem reports handed_back == false, yet SQLite still blocks mutations with 409!
     let status = service
         .handle("GET", "/api/handback", &Value::Null)
         .unwrap();
@@ -511,7 +487,6 @@ fn s4_autostart_crash_between_symlink_and_manifest_wedges_modified() {
     let plan = InstallPlan::from_env().unwrap();
     plan.install(&artifact, false).unwrap();
 
-    // Simulate crash right after set_autostart(true) creates the wants symlink before save_manifest.
     let wants = home.join(".config/systemd/user/default.target.wants");
     fs::create_dir_all(&wants).unwrap();
     symlink("../switcher.service", wants.join("switcher.service")).unwrap();
@@ -523,7 +498,6 @@ fn s4_autostart_crash_between_symlink_and_manifest_wedges_modified() {
         .unwrap();
     assert_eq!(before["status"], "Modified");
 
-    // Invariant CrashRecoveryConverges: retrying enable must converge to Enabled (or disable to Disabled).
     let retry_enable = service.handle("POST", "/api/autostart", &json!({"enabled": true}));
     let after_enable = service
         .handle("GET", "/api/autostart", &Value::Null)
@@ -545,7 +519,6 @@ fn s5_tailnet_disable_bypassed_via_local_peer_path() {
     let service = Service::new(StateStore::open(&db).unwrap());
     let server_thread = thread::spawn(move || serve(listener, service, token).unwrap());
 
-    // Step 1: enable host sharing and tailnet, then pair a device over tailnet.
     request(
         addr,
         &db,
@@ -578,7 +551,6 @@ fn s5_tailnet_disable_bypassed_via_local_peer_path() {
         .unwrap()
         .to_owned();
 
-    // Step 2: admin disables tailnet.
     request(
         addr,
         &db,
@@ -588,7 +560,6 @@ fn s5_tailnet_disable_bypassed_via_local_peer_path() {
     )
     .unwrap();
 
-    // Step 3: tailnet-paired device calls the local peer prefix over HTTP.
     let mut sock = TcpStream::connect(addr).unwrap();
     write!(
         sock,
@@ -632,7 +603,6 @@ fn s5_use_host_on_stalls_in_fallback_one() {
         )
         .unwrap();
 
-    // Switch to Local mode, then turn host mode back on.
     service
         .handle("POST", "/api/remote/use-host", &json!({"enabled": false}))
         .unwrap();
@@ -641,7 +611,6 @@ fn s5_use_host_on_stalls_in_fallback_one() {
         .unwrap();
     assert_eq!(resumed["mode"], "Fallback { successes: 1 }");
 
-    // Subsequent fleet call fails with 409 because nothing promotes Fallback(1) to Host.
     let fleet = service.handle("GET", "/api/remote/fleet", &Value::Null);
     assert!(
         fleet.is_ok(),
@@ -673,7 +642,6 @@ fn s5_self_pair_deadlocks_and_persists_orphaned_peer() {
         .unwrap()
         .to_owned();
 
-    // Step 1: connect to own loopback address with port -> PeerClient::pair deadlocks on Service mutex for 2s.
     let connect = request(
         addr,
         &db,
@@ -683,7 +651,6 @@ fn s5_self_pair_deadlocks_and_persists_orphaned_peer() {
     );
     assert!(connect.is_err());
 
-    // Step 2: once mutex releases on timeout, queued self-pair completes and orphans an active device!
     thread::sleep(Duration::from_millis(100));
     let remote = request(addr, &db, "GET", "/api/remote", &Value::Null).unwrap();
     request(addr, &db, "POST", "/api/quit", &json!({})).unwrap();
@@ -724,7 +691,6 @@ fn s6_device_rename_double_counts_local_usage() {
     let store = StateStore::open(f.db()).unwrap();
     let mut service = Service::new(store);
 
-    // Step 1: initial refresh under default device "local".
     service
         .handle("POST", "/api/tokens/refresh", &json!({}))
         .unwrap();
@@ -734,7 +700,6 @@ fn s6_device_rename_double_counts_local_usage() {
     let tokens_before = before["totals"]["tokens"].as_u64().unwrap();
     assert_eq!(tokens_before, 150);
 
-    // Step 2: rename device and refresh again.
     service
         .handle("PUT", "/api/tokens/device", &json!({"name": "laptop"}))
         .unwrap();
@@ -747,7 +712,6 @@ fn s6_device_rename_double_counts_local_usage() {
     let tokens_after = after["totals"]["tokens"].as_u64().unwrap();
     let records_after = after["totals"]["records"].as_u64().unwrap();
 
-    // Invariant ExactOnceAcrossDeviceRename: renaming the local device must not double-count usage.
     assert_eq!(
         tokens_after, tokens_before,
         "device rename double-counted usage: before={tokens_before}, after={tokens_after}"
@@ -772,7 +736,6 @@ fn s6_claude_streaming_duplicate_drops_final_usage_and_cost() {
     let proj = home.join(".claude/projects/demo");
     fs::create_dir_all(&proj).unwrap();
     let log = proj.join("stream.jsonl");
-    // Step 1: harness emits partial streaming assistant chunk.
     fs::write(
         &log,
         concat!(
@@ -788,7 +751,6 @@ fn s6_claude_streaming_duplicate_drops_final_usage_and_cost() {
         .handle("POST", "/api/tokens/refresh", &json!({}))
         .unwrap();
 
-    // Step 2: harness appends final assistant chunk with same (msg-s1, req-s1) and full usage/cost.
     let mut content = fs::read_to_string(&log).unwrap();
     content.push_str(concat!(
         r#"{"type":"assistant","timestamp":"2027-01-01T12:00:02Z","requestId":"req-s1","costUSD":0.25,"message":{"id":"msg-s1","model":"claude-sonnet-4","usage":{"input_tokens":100,"output_tokens":500}}}"#,
@@ -834,7 +796,6 @@ fn s6_limits_forecast_omits_unobserved_active_account() {
     let mut a2 = AccountRecord::new(AccountId::new("pool-2").unwrap());
     a2.email = "p2@example.invalid".into();
     a2.has_binding = true;
-    // a2 is active and bound, but usage is Observation::Unknown.
 
     store
         .upsert_account(Provider::Codex, &a1, Some("binding-1"))
@@ -854,7 +815,6 @@ fn s6_limits_forecast_omits_unobserved_active_account() {
         .find(|r| r["provider"] == "codex" && r["label"] == "codex Weekly")
         .expect("missing codex weekly forecast row");
 
-    // Invariant PoolForecastRequiresAllActiveObserved: pool remaining must be explicitly present and null when an active bound account has Unknown usage.
     assert!(
         row.get("remaining").is_some_and(Value::is_null),
         "pool forecast reported partial remaining as complete while active bound pool-2 has Unknown usage"
@@ -885,7 +845,6 @@ fn s2_aliased_profile_import_creates_duplicate_account() {
         .unwrap();
 
     let mut service = Service::new(store);
-    // Import the exact same physical directory using a `profile:` binding.
     let imported = service
         .handle(
             "POST",
@@ -900,7 +859,6 @@ fn s2_aliased_profile_import_creates_duplicate_account() {
         .unwrap();
     let imported_id = imported["id"].as_str().unwrap();
 
-    // Invariant AtMostOnceConsumePerNativeCredit precondition: same profile directory must not create a second distinct account.
     assert_eq!(
         imported_id,
         id.as_str(),
@@ -936,7 +894,6 @@ fn s4_truncated_auth_json_preserved_on_handback_retry() {
     let plan = InstallPlan::from_env().unwrap();
     plan.install(&artifact, false).unwrap();
 
-    // Prepare a selected Codex profile with real auth.json bytes.
     let profile = f.private_profile("codex-real-login");
     fs::write(profile.join("auth.json"), br#"{"token":"synthetic-valid"}"#).unwrap();
     let mut store = StateStore::open(f.db()).unwrap();
@@ -953,10 +910,14 @@ fn s4_truncated_auth_json_preserved_on_handback_retry() {
         .unwrap();
     let rev = store.load_provider_state(Provider::Codex).unwrap().revision;
     store
-        .commit_selection(Provider::Codex, rev, &id, true, None)
+        .commit_selection(
+            Provider::Codex,
+            rev,
+            &id,
+            SelectionIntent::Manual { hold_until: None },
+        )
         .unwrap();
 
-    // Simulate crash right after OpenOptions::create_new(true) created an empty auth.json before write_all.
     fs::write(codex_home.join("auth.json"), b"").unwrap();
     fs::set_permissions(
         codex_home.join("auth.json"),
@@ -973,7 +934,6 @@ fn s4_truncated_auth_json_preserved_on_handback_retry() {
         )
         .unwrap();
 
-    // Invariant AuthJsonNeverPartialPreserved: retry must transfer the valid login bytes rather than preserving a 0-byte crashed auth.json.
     assert_eq!(
         reply["login"], "Transferred",
         "hand-back retry classified 0-byte crashed auth.json as Preserved and left empty file"
@@ -1040,7 +1000,6 @@ done
     let service = Service::new(StateStore::open(&db).unwrap());
     let server_thread = thread::spawn(move || serve(listener, service, token).unwrap());
 
-    // Step 1: unlock a browser session via POST /api/auth/login using Authorization: Bearer <local_token>.
     let raw_token = fs::read_to_string(db.with_added_extension("token")).unwrap();
     let mut sock = TcpStream::connect(addr).unwrap();
     write!(
@@ -1054,7 +1013,6 @@ done
         serde_json::from_str(login_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
     let session = json_body["session"].as_str().unwrap().to_owned();
 
-    // Step 2: start a slow deferred refresh on that browser session in a background thread.
     let worker = thread::spawn(move || {
         let mut s = TcpStream::connect(addr).unwrap();
         write!(
@@ -1067,7 +1025,6 @@ done
         resp
     });
 
-    // Step 3: while the deferred job is running outside the mutex, revoke ALL browser sessions.
     thread::sleep(Duration::from_millis(250));
     request(addr, &db, "DELETE", "/api/auth/sessions", &Value::Null).unwrap();
 
@@ -1081,7 +1038,6 @@ done
         .unwrap()
         .parse()
         .unwrap();
-    // Invariant RevokedSessionNeverCommits: revoked session's deferred job must not commit and return 200.
     assert_ne!(
         status, 200,
         "deferred job for a revoked browser session still committed and returned 200"
@@ -1104,7 +1060,6 @@ fn s6_unterminated_eof_jsonl_line_never_ingested() {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     let proj = home.join(".claude/projects/demo");
     fs::create_dir_all(&proj).unwrap();
-    // Write a complete valid JSON record WITHOUT a trailing newline.
     fs::write(
         proj.join("unterminated.jsonl"),
         r#"{"type":"assistant","timestamp":"2027-01-01T12:00:00Z","requestId":"req-eof","costUSD":0.05,"message":{"id":"msg-eof","model":"claude-sonnet-4","usage":{"input_tokens":40,"output_tokens":10}}}"#,
@@ -1113,7 +1068,6 @@ fn s6_unterminated_eof_jsonl_line_never_ingested() {
 
     let store = StateStore::open(f.db()).unwrap();
     let mut service = Service::new(store);
-    // Refresh twice; read_line returns complete=false on EOF without '\n' every time.
     service
         .handle("POST", "/api/tokens/refresh", &json!({}))
         .unwrap();

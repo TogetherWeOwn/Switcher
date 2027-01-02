@@ -1,5 +1,3 @@
-//! Expect tests for stable, user-visible `switcher-web` contracts: asset manifest,
-//! canonical HTTP security headers, and per-page semantic control inventory.
 use expect_test::expect;
 use std::collections::BTreeMap;
 use std::fs;
@@ -137,6 +135,7 @@ fn expect_web_asset_manifest() {
         /assets/themes.css | text/css; charset=utf-8 | file=themes.css | html=false
         /assets/app.css | text/css; charset=utf-8 | file=app.css | html=false
         /assets/app.js | text/javascript; charset=utf-8 | file=app.js | html=false
+        /assets/ui.js | text/javascript; charset=utf-8 | file=ui.js | html=false
         /assets/compact.js | text/javascript; charset=utf-8 | file=compact.js | html=false
         /assets/phone.js | text/javascript; charset=utf-8 | file=phone.js | html=false
     "#]]

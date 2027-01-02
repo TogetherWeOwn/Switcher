@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""Static architecture and invariant verifier for Switcher.
-
-Runs locally (via ./scripts/check.sh) and in CI against the repository root.
-Supports --root <dir> and --rule <id> so historical commits can be checked directly.
-Every violation names the rule, exact file:line, and the single-owner API to use instead.
-"""
 
 from __future__ import annotations
 
@@ -30,7 +24,6 @@ FORBIDDEN_HTTP_CRATES = {
 BLESSED_DISALLOWED_ALLOW_FILES = {
     "crates/switcher-core/src/fs_util.rs",
     "crates/switcher-control/src/http.rs",
-    "crates/switcher-cli/src/main.rs",
 }
 
 EXCEPTION_RE = re.compile(
@@ -47,7 +40,6 @@ class Violation:
 
 
 def split_prod_and_test_lines(text: str) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
-    """Split a Rust file into production lines and #[cfg(test)] item lines using brace-depth tracking."""
     prod: list[tuple[int, str]] = []
     tests: list[tuple[int, str]] = []
     pending_test_attr = False
@@ -56,7 +48,6 @@ def split_prod_and_test_lines(text: str) -> tuple[list[tuple[int, str]], list[tu
     saw_open_brace = False
 
     def count_braces(src: str) -> tuple[int, int]:
-        # Strip line comments and simple double-quoted strings for brace counting.
         stripped = src.split("//", 1)[0]
         opens = 0
         closes = 0
@@ -101,7 +92,6 @@ def split_prod_and_test_lines(text: str) -> tuple[list[tuple[int, str]], list[tu
                     saw_open_brace = False
                     brace_depth = 0
             elif stripped.endswith(";"):
-                # Single-line #[cfg(test)] item (e.g. `mod tests;` or `use ...;`)
                 pass
             else:
                 in_test_item = True
@@ -242,7 +232,6 @@ def check_r03_flock(root: pathlib.Path, today: datetime.date) -> list[Violation]
         raw = path.read_text(encoding="utf-8", errors="replace")
         all_lines = raw.splitlines()
         prod, _ = split_prod_and_test_lines(raw)
-        uses_file_lock = False
         for idx, line in prod:
             code = line.split("//", 1)[0]
             if re.search(r"\blibc::flock\b", code) and not has_valid_exception(all_lines, idx, today):
@@ -255,7 +244,6 @@ def check_r03_flock(root: pathlib.Path, today: datetime.date) -> list[Violation]
                     )
                 )
             if re.search(r"\b(lock|file|_lock|_writer_lock)\.(try_)?lock(_shared)?\s*\(", code):
-                uses_file_lock = True
                 if not has_valid_exception(all_lines, idx, today):
                     violations.append(
                         Violation(
@@ -265,9 +253,6 @@ def check_r03_flock(root: pathlib.Path, today: datetime.date) -> list[Violation]
                             "direct File::lock/try_lock call; use switcher_core::FileLock so flock unlocks explicitly on Drop",
                         )
                     )
-        # Also catch older StateStore/Desktop style where a lock file was held without explicit unlock() in Drop
-        if uses_file_lock and ".unlock()" not in raw:
-            pass
     return violations
 
 
@@ -360,8 +345,6 @@ def check_r07_bounded_subprocess(root: pathlib.Path, today: datetime.date) -> li
     violations: list[Violation] = []
     for path in rust_src_files(root):
         rel = path.relative_to(root).as_posix()
-        if rel == "crates/switcher-cli/src/main.rs":
-            continue
         raw = path.read_text(encoding="utf-8", errors="replace")
         all_lines = raw.splitlines()
         prod, _ = split_prod_and_test_lines(raw)

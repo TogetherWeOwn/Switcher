@@ -292,14 +292,12 @@ fn unauthorized() -> Error {
     Error::new(401, "management authentication required")
 }
 
-// A per-read timeout alone lets a trickle of bytes monopolize a worker
-// indefinitely. Give the entire request one deadline.
-struct Incoming<'a> {
+struct RequestDeadlineReader<'a> {
     socket: &'a TcpStream,
     deadline: Instant,
 }
 
-impl Read for Incoming<'_> {
+impl Read for RequestDeadlineReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let left = self
             .deadline
@@ -344,10 +342,49 @@ fn parse_headers<'a>(
     Ok(fields)
 }
 
-// One request per connection. Never interpret a second framing or pipeline a mutation.
+struct RequestAuth<'a> {
+    host: &'a str,
+    digest: [u8; 32],
+    method: &'a str,
+    target: &'a str,
+    has_origin: bool,
+    json: bool,
+    phone: bool,
+    login: bool,
+    phone_access: bool,
+    has_bearer: bool,
+}
+
+impl RequestAuth<'_> {
+    fn preflight(&self, auth: &mut Auth) -> Result<Option<Response>> {
+        let authorized = auth.authorized(self.host, &self.digest);
+        if self.method == "GET" && self.target == "/api/auth/status" {
+            return Ok(Some(json_response(
+                json!({"locked":!authorized,"password_enabled":!auth.password.is_empty()}),
+            )));
+        }
+        if !authorized
+            && !self.login
+            && !(self.phone_access && self.has_origin && self.json)
+            && !(self.phone && self.has_bearer)
+        {
+            return Err(unauthorized());
+        }
+        Ok(None)
+    }
+
+    fn verify_before_dispatch(&self, auth: &mut Auth, body: &Value) -> Result<bool> {
+        let authorized = auth.authorized(self.host, &self.digest);
+        if !authorized && !self.phone && !(self.phone_access && body["request"] == true) {
+            return Err(unauthorized());
+        }
+        Ok(authorized)
+    }
+}
+
 fn receive(socket: &TcpStream, server: &Server) -> Result<Response> {
     let addr = socket.local_addr()?;
-    let mut reader = BufReader::new(Incoming {
+    let mut reader = BufReader::new(RequestDeadlineReader {
         socket,
         deadline: Instant::now() + TIMEOUT,
     });
@@ -418,27 +455,25 @@ fn receive(socket: &TcpStream, server: &Server) -> Result<Response> {
         .get("authorization")
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or_default();
-    let digest: [u8; 32] = Sha256::digest(bearer).into();
-    let phone = path.starts_with("/phone/api/");
-    let login = method == "POST" && target == "/api/auth/login";
-    let phone_access = method == "POST" && target == "/api/phone/access";
+    let req_auth = RequestAuth {
+        host,
+        digest: Sha256::digest(bearer).into(),
+        method,
+        target,
+        has_origin: origin.is_some(),
+        json,
+        phone: path.starts_with("/phone/api/"),
+        login: method == "POST" && target == "/api/auth/login",
+        phone_access: method == "POST" && target == "/api/phone/access",
+        has_bearer: !bearer.is_empty(),
+    };
     {
         let mut auth = server.auth.lock().unwrap();
-        let authorized = auth.authorized(host, &digest);
-        if method == "GET" && target == "/api/auth/status" {
-            return Ok(json_response(
-                json!({"locked":!authorized,"password_enabled":!auth.password.is_empty()}),
-            ));
-        }
-        if !authorized
-            && !login
-            && !(phone_access && origin.is_some() && json)
-            && !(phone && !bearer.is_empty())
-        {
-            return Err(unauthorized());
+        if let Some(status_response) = req_auth.preflight(&mut auth)? {
+            return Ok(status_response);
         }
     }
-    if login && (origin.is_none() || !json) {
+    if req_auth.login && (origin.is_none() || !json) {
         return Err(Error::new(403, "same-origin JSON login required"));
     }
     let mut bytes = vec![0; length];
@@ -451,21 +486,16 @@ fn receive(socket: &TcpStream, server: &Server) -> Result<Response> {
         serde_json::from_slice(&bytes).map_err(|_| "invalid JSON")?
     };
     if path.starts_with("/api/auth/") {
-        return server.authenticate(method, target, host, &digest, &body);
+        return server.authenticate(method, target, host, &req_auth.digest, &body);
     }
-    // A client may have stalled while sending its body. Check revocation
-    // again immediately before dispatch, without locking across socket I/O.
     let mut auth = server.auth.lock().unwrap();
-    let authorized = auth.authorized(host, &digest);
-    if !authorized && !phone && !(phone_access && body["request"] == true) {
-        return Err(unauthorized());
-    }
+    let authorized = req_auth.verify_before_dispatch(&mut auth, &body)?;
     let mut service = server.service.lock().unwrap();
     drop(auth);
     if service.quitting {
         return Err(Error::new(409, "server stopping"));
     }
-    let outcome = if phone {
+    let outcome = if req_auth.phone {
         service.phone_request((!authorized).then_some(bearer), method, &target[6..], body)
     } else {
         service.dispatch(method, target, &body)
@@ -623,6 +653,10 @@ fn accept_connection<T>(mut accept: impl FnMut() -> io::Result<T>) -> io::Result
     }
 }
 
+const PEER_TIMEOUT: Duration = Duration::from_secs(2);
+const MANAGEMENT_POST_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_PEER_RESPONSE: usize = 4 * 1024 * 1024;
+
 #[allow(clippy::disallowed_methods)]
 pub(super) fn send_json(
     addr: SocketAddr,
@@ -632,20 +666,16 @@ pub(super) fn send_json(
     payload: &str,
     peer: bool,
 ) -> Result<Value> {
-    let write_timeout = if peer {
-        Duration::from_secs(2)
-    } else {
-        TIMEOUT
-    };
+    let write_timeout = if peer { PEER_TIMEOUT } else { TIMEOUT };
     let read_timeout = if peer {
-        Duration::from_secs(2)
+        PEER_TIMEOUT
     } else if method == "POST" {
-        Duration::from_secs(60)
+        MANAGEMENT_POST_TIMEOUT
     } else {
         TIMEOUT
     };
     let max_bytes = if peer {
-        4 * 1024 * 1024
+        MAX_PEER_RESPONSE
     } else {
         MAX_RESPONSE as usize
     };
@@ -764,7 +794,6 @@ pub fn request(
             error.into()
         }
     })?;
-    // A harness round-trip or signed installation can outlast the HTTP header timeout.
     let payload = if method == "GET" {
         String::new()
     } else {
@@ -821,7 +850,6 @@ mod tests {
         );
     }
 
-    // BUG-13b: accept_connection must retry arbitrary transient socket errors and propagate fatals.
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig {
             cases: 48,

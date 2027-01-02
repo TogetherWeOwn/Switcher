@@ -253,12 +253,32 @@ impl<R: Read + AsRawFd> Read for Timed<R> {
     }
 }
 
-struct Guard(Child);
+struct Guard(Option<Child>);
+
+impl Guard {
+    fn child_mut(&mut self) -> &mut Child {
+        self.0.as_mut().expect("child already reaped")
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        let Some(child) = self.0.as_mut() else {
+            return Ok(None);
+        };
+        if let Some(status) = child.try_wait()? {
+            self.0 = None;
+            return Ok(Some(status));
+        }
+        Ok(None)
+    }
+}
+
 impl Drop for Guard {
     fn drop(&mut self) {
-        // SAFETY: child owns its process group and has not been reaped yet.
-        unsafe { kill(-(self.0.id() as c_int), 9) };
-        let _ = self.0.wait();
+        if let Some(mut child) = self.0.take() {
+            // SAFETY: child owns its process group and has not been reaped yet.
+            unsafe { kill(-(child.id() as c_int), 9) };
+            let _ = child.wait();
+        }
     }
 }
 
@@ -280,16 +300,16 @@ fn observe(case: u8, mut cmd: Command, cwd: &Path) -> io::Result<Obs> {
         cmd.stdin(Stdio::piped());
         None
     };
-    let mut child = Guard(cmd.spawn()?);
+    let mut child = Guard(Some(cmd.spawn()?));
     drop(cmd);
     let deadline = Instant::now() + Duration::from_secs(5);
-    let caller_pid = child.0.id();
-    let mut stdin = child.0.stdin.take();
+    let caller_pid = child.child_mut().id();
+    let mut stdin = child.child_mut().stdin.take();
     if case == 1 {
         drop(stdin.take());
     }
-    let mut out = BufReader::new(Timed(child.0.stdout.take().unwrap(), deadline));
-    let mut err = Timed(child.0.stderr.take().unwrap(), deadline);
+    let mut out = BufReader::new(Timed(child.child_mut().stdout.take().unwrap(), deadline));
+    let mut err = Timed(child.child_mut().stderr.take().unwrap(), deadline);
     thread::scope(|s| {
         let err_h = s.spawn(|| {
             let mut v = Vec::new();
@@ -302,38 +322,34 @@ fn observe(case: u8, mut cmd: Command, cwd: &Path) -> io::Result<Obs> {
         let (same_pid, tty) = (pid_s.parse::<u32>().unwrap() == caller_pid, tty_s == "1");
         let wait = |c: &mut Guard| -> io::Result<ExitStatus> {
             while Instant::now() < deadline {
-                if let Some(st) = c.0.try_wait()? {
+                if let Some(st) = c.try_wait()? {
                     return Ok(st);
                 }
                 thread::sleep(Duration::from_millis(1));
             }
             Err(io::Error::new(io::ErrorKind::TimedOut, "fixture exit"))
         };
-        let status = match case {
+        match case {
             3 => {
                 // SAFETY: caller_pid is the spawned child's pid.
                 unsafe { kill(caller_pid as c_int, 15) };
-                let st = wait(&mut child)?;
-                drop(stdin);
-                Some(st)
             }
             0 => {
-                stdin.unwrap().write_all(&(0..=255).collect::<Vec<_>>())?;
-                None
+                stdin
+                    .take()
+                    .unwrap()
+                    .write_all(&(0..=255).collect::<Vec<_>>())?;
             }
             2 => {
                 pty.as_mut().unwrap().write_all(b"\x04")?;
-                None
             }
-            _ => None,
-        };
+            _ => (),
+        }
         let mut stdout = Vec::new();
         out.read_to_end(&mut stdout)?;
         let stderr = err_h.join().unwrap()?;
-        let status = match status {
-            Some(st) => st,
-            None => wait(&mut child)?,
-        };
+        drop(stdin);
+        let status = wait(&mut child)?;
         Ok((same_pid, tty, stdout, stderr, status))
     })
 }

@@ -1,6 +1,9 @@
+mod common;
+
 use argon2::PasswordHash;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -251,7 +254,6 @@ fn post_connect_io_failures_report_unavailable() {
                     assert_eq!(result, 0);
                 }
                 End::Timeout => {
-                    // The socket stays open until the client times out and drops it.
                     socket
                         .set_read_timeout(Some(Duration::from_secs(5)))
                         .unwrap();
@@ -749,30 +751,29 @@ fn early_errors_allow_large_json_writes_to_finish() {
     server.join().unwrap();
 }
 
-// Invoke this test in an isolated child so that provider paths and HOME
-// cannot affect concurrently running tests (or discover real harnesses).
 #[test]
 fn seven_official_harness_profiles_and_reports() {
     const CHILD: &str = "SWITCHER_TEST_HARNESSES";
     if std::env::var_os(CHILD).is_none() {
         let f = Fixture::new("mock-providers");
-        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-        cmd.env_clear()
-            .env("HOME", &f.0)
-            .env(CHILD, &f.0)
-            .args(["--exact", "seven_official_harness_profiles_and_reports"]);
+        let mut envs: Vec<(String, OsString)> = vec![
+            ("HOME".into(), f.0.clone().into_os_string()),
+            (CHILD.into(), f.0.clone().into_os_string()),
+        ];
         for p in Provider::ALL {
             let bin = f.0.join(p.as_str());
             fs::write(&bin, MOCK_HARNESS).unwrap();
             fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
-            cmd.env(format!("SWITCHER_{}_BIN", p.as_str().to_uppercase()), bin);
+            envs.push((
+                format!("SWITCHER_{}_BIN", p.as_str().to_uppercase()),
+                bin.into_os_string(),
+            ));
         }
-        let out = cmd.output().unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && stdout.contains("1 passed"),
-            "isolated harness test failed:\nstdout={stdout}\nstderr={}",
-            String::from_utf8_lossy(&out.stderr)
+        common::reexec_isolated(
+            CHILD,
+            "seven_official_harness_profiles_and_reports",
+            true,
+            envs,
         );
         return;
     }
@@ -920,8 +921,6 @@ fn seven_official_harness_profiles_and_reports() {
         .unwrap()
         .contains("Gemini 5h 58%"));
 
-    // Let the scheduler commit without a login poll. Then use the actual
-    // Claude filter snapshot name and check reserve-based handoff.
     let pending = api(
         "POST",
         "/api/login",

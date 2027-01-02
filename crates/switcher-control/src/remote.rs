@@ -1,4 +1,3 @@
-//! Host sharing, phone pairing allowlist, and peer loopback/tailnet transport.
 use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -288,10 +287,15 @@ impl PhoneHandler {
     }
 }
 
-/// Validates the closed 13-route phone allowlist and returns (is_state, targeted_account).
-fn parse_phone_route(method: &str, path: &str) -> Result<(bool, Option<AccountId>)> {
+enum PhoneRoute {
+    State,
+    Global,
+    Account(AccountId),
+}
+
+fn parse_phone_route(method: &str, path: &str) -> Result<PhoneRoute> {
     match (method, path) {
-        ("GET", "/api/state") => Ok((true, None)),
+        ("GET", "/api/state") => Ok(PhoneRoute::State),
         (
             "GET",
             "/api/tokens"
@@ -300,7 +304,7 @@ fn parse_phone_route(method: &str, path: &str) -> Result<(bool, Option<AccountId
             | "/api/system/fleet/apps"
             | "/api/insights/limits",
         )
-        | ("POST", "/api/usage/refresh" | "/api/tokens/refresh") => Ok((false, None)),
+        | ("POST", "/api/usage/refresh" | "/api/tokens/refresh") => Ok(PhoneRoute::Global),
         _ => {
             let parts: Vec<_> = path
                 .strip_prefix("/api/accounts/")
@@ -319,9 +323,8 @@ fn parse_phone_route(method: &str, path: &str) -> Result<(bool, Option<AccountId
             {
                 return Err(denied("Forbidden"));
             }
-            Ok((
-                false,
-                Some(AccountId::new(raw).map_err(|_| denied("Forbidden"))?),
+            Ok(PhoneRoute::Account(
+                AccountId::new(raw).map_err(|_| denied("Forbidden"))?,
             ))
         }
     }
@@ -371,8 +374,11 @@ struct PeerClient {
 }
 
 fn tailnet_ip(ip: IpAddr) -> bool {
+    const TAILNET_V4_NET: std::net::Ipv4Addr = std::net::Ipv4Addr::new(100, 64, 0, 0);
+    const TAILNET_V4_PREFIX_BITS: u32 = 10;
+    const TAILNET_V4_MASK: u32 = !0u32 << (32 - TAILNET_V4_PREFIX_BITS);
     match ip {
-        IpAddr::V4(ip) => u32::from(ip) >> 22 == 0x6440_0000 >> 22, // 100.64.0.0/10
+        IpAddr::V4(ip) => (u32::from(ip) & TAILNET_V4_MASK) == u32::from(TAILNET_V4_NET),
         IpAddr::V6(ip) => ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
     }
 }
@@ -527,25 +533,26 @@ impl Service {
         if let Some(t) = token {
             self.remote.phone.check(t)?;
         }
-        let (is_state, account_id) = parse_phone_route(method, path)?;
-        if let Some(id) = account_id {
-            if !self
-                .store
-                .account_identities()?
-                .iter()
-                .any(|(_, i, _)| i == &id)
-            {
-                return Err(denied("Stale"));
+        match parse_phone_route(method, path)? {
+            PhoneRoute::State => {
+                let state = self.state()?;
+                return Ok(DispatchOutcome::Immediate(json!({
+                    "revision": state["revision"],
+                    "providers": state["providers"],
+                    "accounts": state["accounts"],
+                })));
             }
-        }
-        if is_state {
-            let state = self.state()?;
-            // Positive projection: phone clients only receive revision, providers, and accounts.
-            return Ok(DispatchOutcome::Immediate(json!({
-                "revision": state["revision"],
-                "providers": state["providers"],
-                "accounts": state["accounts"],
-            })));
+            PhoneRoute::Account(id) => {
+                if !self
+                    .store
+                    .account_identities()?
+                    .iter()
+                    .any(|(_, i, _)| i == &id)
+                {
+                    return Err(denied("Stale"));
+                }
+            }
+            PhoneRoute::Global => (),
         }
         self.dispatch(method, path, &body)
     }

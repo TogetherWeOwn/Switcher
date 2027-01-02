@@ -1,4 +1,3 @@
-//! Small synchronous adapter for bundled SQLite via `libsqlite3-sys`.
 use crate::{Result, StateError};
 use libsqlite3_sys as ffi;
 use std::ffi::{c_int, CStr, CString};

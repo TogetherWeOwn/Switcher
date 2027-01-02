@@ -35,7 +35,7 @@ impl StateStore {
             if policy {
                 db.execute("UPDATE providers SET revision=revision+1", &[])?;
             } else if changed {
-                generation(db)?;
+                next_global_generation(db)?;
             }
             Ok(())
         })
@@ -132,7 +132,7 @@ impl StateStore {
                     end,
                     a.reset_state.auto_use_override.and_then(flag),
                     flag(a.reset_state.auto_use_fable),
-                    val(generation(db)?.0),
+                    val(next_global_generation(db)?.0),
                     val(a.id.as_str()),
                 ],
             )?;

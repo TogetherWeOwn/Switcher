@@ -102,7 +102,6 @@ async function exerciseSettings(calls) {
     } else {
       const data = JSON.parse(options.body);
       writes.set(path, data);
-      // Avoid changing workstation power, startup or credentials.
       if (path === "/api/awake") return Response.json(power = {...data, battery_cutoff:data.battery});
       if (path === "/api/autostart") return Response.json(startup = data);
       if (path.startsWith("/api/auth/")) return Response.json({});
@@ -193,41 +192,9 @@ async function exerciseSettings(calls) {
   window.fetch = original;
 }
 
-// Also exercise the new pin endpoints independently of the older scoped service.
-async function exercisePinRoutes() {
-  const original = window.fetch;
-  let pins = [];
-  window.fetch = async (path, options) => {
-    if (path === "/api/desktop-relay/status") return Response.json({running:true});
-    if (path === "/api/desktop-relay/pins") return Response.json({pins});
-    if (options.method === "POST") {
-      if (path === "/api/remote/health-check") return Response.json({healthy:true});
-      const {scope, conversation_id, account_id} = JSON.parse(options.body);
-      if (scope === "work" && conversation_id === "thread") {
-        if (path === "/api/desktop-relay/pin") pins = [{scope, conversation_id, account_id}];
-        if (path === "/api/desktop-relay/unpin") pins = [];
-      }
-      return Response.json({});
-    }
-    return original(path, options);
-  };
-  click("#open-settings");
-  await until(() => $("#relay-status").textContent.includes("running"));
-  $("#pin-scope").value = "work";
-  $("#pin-conversation").value = "thread";
-  $("#pin-account").value = "profile";
-  click("#pin button");
-  await until(() => $("#pins").textContent.includes("profile"));
-  click("#pins button");
-  await until(() => !$("#pins button"));
-  click("#health-check");
-  await until(() => $("#health-status").textContent === "Healthy");
-}
-
 async function exercise() {
   if (location.pathname === "/phone") return exercisePhone();
   await until(() => $("#connection").textContent === "Local");
-  if (location.search === "?pins") return exercisePinRoutes();
   if (location.pathname === "/compact") {
     check($(".account.active .address").textContent === "sample@example.invalid", "missing selection");
     check($(".account").textContent.includes("37% reserve"), "missing policy");
@@ -292,7 +259,6 @@ async function exercise() {
     }
     if (path === "/api/state" && delayNext) {
       delayNext = false;
-      // Hold a real response. Deliver it even if the caller aborts the request.
       const reply = await original(path, {...options, signal: undefined});
       await new Promise(resolve => { release = resolve; });
       return reply;

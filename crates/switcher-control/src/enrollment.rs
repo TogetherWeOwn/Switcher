@@ -40,7 +40,6 @@ fn spawn_login(db: &std::path::Path, p: Provider, id: &AccountId) -> Result<harn
     spawn_login_in(&home, p)
 }
 
-// Show short sign-in instructions and device prompts only.
 fn prompts(bytes: &[u8]) -> String {
     const REDACT: [&str; 13] = [
         "token",

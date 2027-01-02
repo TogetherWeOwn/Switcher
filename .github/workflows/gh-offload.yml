@@ -331,8 +331,6 @@ jobs:
                   print("Task skipped: checkout or deadline failed", flush=True)
                   return 78
 
-              # Uploads use fixed paths. Publish completion flags on the original
-              # empty step output file after the process group has exited.
               output = os.environ["GITHUB_OUTPUT"]
               fd = os.open(output, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
               opened.callback(os.close, fd)

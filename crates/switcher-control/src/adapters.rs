@@ -1,5 +1,3 @@
-//! Pure env-patch rules, usage parsers, and OpenCode Go key staging for Claude,
-//! Antigravity, Grok, OpenCode Go, Gemini, and Copilot.
 use crate::{Error, Result};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -19,9 +17,20 @@ const XDG_DIRS: [(&str, &str); 4] = [
     ("XDG_CACHE_HOME", "cache"),
 ];
 
+const fn utc_date_timestamp(year: i64, month: i64, day: i64) -> Timestamp {
+    let adjusted_year = year - if month <= 2 { 1 } else { 0 };
+    let era = adjusted_year.div_euclid(400);
+    let year_of_era = adjusted_year - era * 400;
+    let month_index = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days_since_epoch = era * 146_097 + day_of_era - 719_468;
+    Timestamp(days_since_epoch * 86_400)
+}
+
 pub(crate) const CLAUDE_CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
 pub(crate) const OPENCODE_PROVIDER_ID: &str = "opencode-go";
-const GEMINI_CONSUMER_CUTOFF: Timestamp = Timestamp(1_781_740_800); // 2026-06-18 UTC
+const GEMINI_CONSUMER_CUTOFF: Timestamp = utc_date_timestamp(2026, 6, 18);
 
 pub(crate) fn claude_env_patch(
     home: &Path,
@@ -577,4 +586,14 @@ pub(crate) fn enroll_opencode_key(root: &Path, id: &AccountId, key: &str) -> Res
     bytes.push(b'\n');
     StagedFile::write(&dir, &bytes, 0o600)?.replace(&path)?;
     Ok(format!("harness:opencode:{}", id.as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gemini_consumer_cutoff_matches_june_18_2026_utc() {
+        assert_eq!(GEMINI_CONSUMER_CUTOFF, Timestamp(1_781_740_800));
+    }
 }

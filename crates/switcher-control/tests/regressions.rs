@@ -1,12 +1,14 @@
-//! Behavioral regression tests pinned to real historical Switcher mistakes.
+mod common;
+
 use serde_json::{json, Value};
+use std::ffi::OsString;
 use std::fs::{self, DirBuilder};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use switcher_control::{launch_env, Service};
-use switcher_core::{AccountId, AccountRecord, Provider, StateStore};
+use switcher_core::{AccountId, AccountRecord, Provider, SelectionIntent, StateStore};
 
 struct Fixture(PathBuf);
 
@@ -62,33 +64,24 @@ fn select_profile(db: &Path, provider: Provider, profile: &Path) -> AccountId {
         .unwrap();
     let rev = store.load_provider_state(provider).unwrap().revision;
     store
-        .commit_selection(provider, rev, &id, true, None)
+        .commit_selection(
+            provider,
+            rev,
+            &id,
+            SelectionIntent::Manual { hold_until: None },
+        )
         .unwrap();
     id
 }
 
 #[test]
 fn managed_launch_strips_ambient_auth_overrides_across_all_providers() {
-    // Replays PR #11 (Gemini ambient auth), PR #12/#21 (Claude auth overrides), and Codex key leaks.
-    // Re-exec in a clean environment so ambient CODEX_HOME or CLAUDE_CONFIG_DIR on the host
-    // cannot conflict with the synthetic managed profile paths.
-    if std::env::var_os("SWITCHER_REG_ISOLATED").is_none() {
-        let out = Command::new(std::env::current_exe().unwrap())
-            .env_clear()
-            .env("SWITCHER_REG_ISOLATED", "1")
-            .args([
-                "--exact",
-                "managed_launch_strips_ambient_auth_overrides_across_all_providers",
-                "--nocapture",
-            ])
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && stdout.contains("1 passed"),
-            "isolated env-strip regression failed:\nstdout={stdout}\nstderr={}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    if common::reexec_isolated::<&str, &str, _>(
+        "SWITCHER_REG_ISOLATED",
+        "managed_launch_strips_ambient_auth_overrides_across_all_providers",
+        true,
+        [],
+    ) {
         return;
     }
 
@@ -163,7 +156,6 @@ fn managed_launch_strips_ambient_auth_overrides_across_all_providers() {
 
 #[test]
 fn antigravity_requires_explicit_multi_mode_before_switching() {
-    // Replays PR #16 (acb4fca -> dd55ca5): absent agy.mode must never apply a multi-account switch.
     let f = Fixture::new("agy-opt-in");
     let profile = f.private_profile("agy-profile");
     select_profile(&f.db(), Provider::Antigravity, &profile);
@@ -205,9 +197,6 @@ fn antigravity_requires_explicit_multi_mode_before_switching() {
 
 #[test]
 fn reset_confirmation_requires_credit_and_revisions_and_rejects_corrupt_journal() {
-    // Replays PR #16 (acb4fca -> dd55ca5) and strict ResetReceipt parsing against a corrupt journal.
-    // Re-exec with isolated SWITCHER_CODEX_BIN pointing to a minimal synthetic app-server stub so
-    // the reset path actually executes reserve_reset and validates the persisted receipt.
     if std::env::var_os("SWITCHER_REG_RESET_ISOLATED").is_none() {
         let f = Fixture::new("reset-stub");
         let stub = f.0.join("mock-codex");
@@ -221,22 +210,14 @@ fn reset_confirmation_requires_credit_and_revisions_and_rejects_corrupt_journal(
         )
         .unwrap();
         fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
-        let out = Command::new(std::env::current_exe().unwrap())
-            .env("SWITCHER_REG_RESET_ISOLATED", "1")
-            .env("SWITCHER_CODEX_BIN", &stub)
-            .env("SWITCHER_RESET_CALLS", &calls)
-            .args([
-                "--exact",
-                "reset_confirmation_requires_credit_and_revisions_and_rejects_corrupt_journal",
-                "--nocapture",
-            ])
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && stdout.contains("1 passed"),
-            "isolated reset regression failed:\nstdout={stdout}\nstderr={}",
-            String::from_utf8_lossy(&out.stderr)
+        common::reexec_isolated(
+            "SWITCHER_REG_RESET_ISOLATED",
+            "reset_confirmation_requires_credit_and_revisions_and_rejects_corrupt_journal",
+            false,
+            [
+                ("SWITCHER_CODEX_BIN", OsString::from(&stub)),
+                ("SWITCHER_RESET_CALLS", OsString::from(&calls)),
+            ],
         );
         return;
     }
@@ -254,7 +235,6 @@ fn reset_confirmation_requires_credit_and_revisions_and_rejects_corrupt_journal(
     let mut service = Service::new(store);
     let route = format!("/api/accounts/{}/use-reset", id.as_str());
 
-    // Omitting confirmed, credit_id, quota_revision, or account_revision must be rejected with 400.
     for payload in [
         json!({"credit_id": "cred-1", "quota_revision": account.quota_revision.0, "account_revision": account.account_revision.0}),
         json!({"confirmed": true, "quota_revision": account.quota_revision.0, "account_revision": account.account_revision.0}),
@@ -264,7 +244,6 @@ fn reset_confirmation_requires_credit_and_revisions_and_rejects_corrupt_journal(
         let err = service.handle("POST", &route, &payload).unwrap_err();
         assert_eq!(err.status, 400, "payload={payload}");
     }
-    // Stale quota_revision or account_revision must fail with 409 without invoking the harness.
     for payload in [
         json!({
             "confirmed": true,
@@ -287,7 +266,6 @@ fn reset_confirmation_requires_credit_and_revisions_and_rejects_corrupt_journal(
         "rejected requests must not invoke codex"
     );
 
-    // Separate fixture with a corrupt persisted receipt must fail with 409 without invoking codex.
     let corrupt_fixture = Fixture::new("reset-corrupt");
     let corrupt_profile = corrupt_fixture.private_profile("codex-corrupt");
     let cid = select_profile(&corrupt_fixture.db(), Provider::Codex, &corrupt_profile);
@@ -339,7 +317,6 @@ fn reset_confirmation_requires_credit_and_revisions_and_rejects_corrupt_journal(
         "corrupt journal must fail before invoking codex"
     );
 
-    // Valid confirmation on the clean fixture succeeds and invokes codex.
     let ok = service
         .handle(
             "POST",
@@ -392,28 +369,16 @@ fn phone_state_uses_positive_projection_and_excludes_settings() {
 
 #[test]
 fn managed_reauth_rejects_simulated_and_marks_harness_login() {
-    // Replays PR #21 (73b238a -> c441434) and web dashboard managed reauthentication contract.
     if std::env::var_os("SWITCHER_REG_REAUTH_ISOLATED").is_none() {
         let f = Fixture::new("reauth-stub");
         let stub = f.0.join("mock-claude");
         fs::write(&stub, "#!/bin/sh\nsleep 5\n").unwrap();
         fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
-        let out = Command::new(std::env::current_exe().unwrap())
-            .env_clear()
-            .env("SWITCHER_REG_REAUTH_ISOLATED", "1")
-            .env("SWITCHER_CLAUDE_BIN", &stub)
-            .args([
-                "--exact",
-                "managed_reauth_rejects_simulated_and_marks_harness_login",
-                "--nocapture",
-            ])
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && stdout.contains("1 passed"),
-            "isolated reauth regression failed:\nstdout={stdout}\nstderr={}",
-            String::from_utf8_lossy(&out.stderr)
+        common::reexec_isolated(
+            "SWITCHER_REG_REAUTH_ISOLATED",
+            "managed_reauth_rejects_simulated_and_marks_harness_login",
+            true,
+            [("SWITCHER_CLAUDE_BIN", &stub)],
         );
         return;
     }
@@ -424,7 +389,6 @@ fn managed_reauth_rejects_simulated_and_marks_harness_login() {
     let store = StateStore::open(f.db()).unwrap();
     let mut service = Service::new(store);
 
-    // Simulated reauth on a profile-backed account must be rejected with 409.
     let err = service
         .handle(
             "POST",
@@ -434,7 +398,6 @@ fn managed_reauth_rejects_simulated_and_marks_harness_login() {
         .unwrap_err();
     assert_eq!(err.status, 409);
 
-    // Managed reauth on the same profile-backed account starts a harness login.
     let managed = service
         .handle(
             "POST",
@@ -452,7 +415,6 @@ fn managed_reauth_rejects_simulated_and_marks_harness_login() {
         "cancelled"
     );
 
-    // Simulated new login exposes harness: false cleanly.
     let sim = service
         .handle("POST", "/api/login", &json!({"provider": "claude"}))
         .unwrap();

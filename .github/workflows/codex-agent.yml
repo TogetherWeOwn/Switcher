@@ -1,28 +1,6 @@
 name: Codex agent
 run-name: codex ${{ inputs.job_id }}
 
-# Runs one unmodified Codex agent task on a GitHub-hosted machine against a
-# public repository, using the operator's ChatGPT subscriptions without
-# copying any ChatGPT sign-in to GitHub.
-#
-# How the subscription is reached:
-#   1. The runner joins the operator's NetBird network as a temporary peer in
-#      the `ci` group. NetBird lets `ci` reach only TCP 8788 on the operator's
-#      server.
-#   2. A local Switcher on the runner uses a pairing made for GitHub jobs to
-#      reach the Switcher on the server. The ChatGPT tokens and their
-#      refreshes never leave the server; the pairing can be revoked there with
-#      `switcher share revoke <id> --yes`.
-#   3. Codex points at the local Switcher, exactly as `switcher setup codex`
-#      configures it. There is no auth.json on the runner.
-#
-# Set GH_OFFLOAD_CODEX_REPO_ID to this repository’s numeric ID after setup.
-# Start it with scripts/gh-offload-codex. Workflow inputs are public on a
-# public repository, so the prompt, the job id and the results are public.
-# Secrets of the codex-live environment:
-#   NETBIRD_MANAGEMENT_URL  management server for the runner network
-#   NETBIRD_SETUP_KEY       reusable, ephemeral NetBird key for the `ci` group
-#   SWITCHER_CLIENT_JSON    base64 of the Switcher pairing for GitHub jobs
 on:
   workflow_dispatch:
     inputs:
@@ -99,7 +77,6 @@ jobs:
           EFFORT: ${{ inputs.effort }}
           FAST: ${{ inputs.fast }}
           TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
-          # The job's read-only token, only to check that the target is public.
           GH_READ_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -192,7 +169,6 @@ jobs:
           [[ -n "${SWITCHER_CLIENT_JSON:-}" ]] || { echo "::error::SWITCHER_CLIENT_JSON is missing."; exit 1; }
           umask 077
           mkdir -p "$HOME/.switcher/remote"
-          # Reach the host at its current NetBird address.
           printf '%s' "$SWITCHER_CLIENT_JSON" | base64 --decode |
             jq --arg host "$SWITCHER_HOST" '.addresses = [$host]' > "$HOME/.switcher/remote/client.json"
           unset SWITCHER_CLIENT_JSON

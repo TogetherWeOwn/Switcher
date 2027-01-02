@@ -1,5 +1,3 @@
-//! Expect tests for stable `switcher-control` contracts: management vs restricted phone
-//! state projections and Antigravity status-line formatting.
 use expect_test::expect;
 use serde_json::{json, Value};
 use std::fs::{self, DirBuilder};
@@ -7,7 +5,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use switcher_control::{antigravity_statusline, Service};
-use switcher_core::{AccountId, AccountRecord, Provider, StateStore, Timestamp};
+use switcher_core::{AccountId, AccountRecord, Provider, SelectionIntent, StateStore, Timestamp};
 
 struct Fixture(PathBuf);
 
@@ -64,7 +62,12 @@ fn expect_management_vs_phone_state_projection() {
         .unwrap();
     let rev = store.load_provider_state(Provider::Codex).unwrap().revision;
     store
-        .commit_selection(Provider::Codex, rev, &id, true, None)
+        .commit_selection(
+            Provider::Codex,
+            rev,
+            &id,
+            SelectionIntent::Manual { hold_until: None },
+        )
         .unwrap();
     store
         .set_setting("auth.password_hash", "$argon2id$never-exposed")

@@ -1,4 +1,3 @@
-//! Official Codex app-server JSON-RPC client, profile env patch, and config.toml helpers.
 use crate::{Error, Result};
 use serde_json::{json, Value};
 use std::fs;
@@ -30,7 +29,7 @@ pub(crate) struct RateLimits {
 
 #[derive(Debug)]
 pub(crate) enum CodexError {
-    Io(#[allow(dead_code)] io::Error),
+    Io(io::Error),
     UnsafePath,
     Protocol,
     Timeout,
@@ -42,6 +41,16 @@ pub(crate) enum CodexError {
     ConfigConflict,
 }
 
+impl std::fmt::Display for CodexError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "Io({e})"),
+            Self::Rpc(code) => write!(f, "Rpc({code})"),
+            other => write!(f, "{other:?}"),
+        }
+    }
+}
+
 impl From<io::Error> for CodexError {
     fn from(e: io::Error) -> Self {
         Self::Io(e)
@@ -50,7 +59,7 @@ impl From<io::Error> for CodexError {
 
 impl From<CodexError> for Error {
     fn from(e: CodexError) -> Self {
-        Self::new(409, format!("official Codex adapter: {e:?}"))
+        Self::new(409, format!("official Codex adapter: {e}"))
     }
 }
 
@@ -823,7 +832,6 @@ mod tests {
             hand_back(&dir, Some(&AccountId::new("a").unwrap())).unwrap(),
             HandBack::Ineligible
         );
-        // Modified provider block must error instead of deleting user config.
         let modified = "[model_providers.switcher]\nname = \"Custom\"\n";
         fs::write(dir.join("config.toml"), modified).unwrap();
         assert!(restore_config(&dir).is_err());
@@ -834,9 +842,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    // BUG-24: Multiline TOML strings containing fake [model_providers.switcher] headers must not
-    // mis-scope subsequent keyring settings, and user-modified switcher blocks must error without
-    // modifying config.toml.
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig {
             cases: 24,
@@ -869,7 +874,6 @@ mod tests {
             let hb = hand_back(&dir, Some(&AccountId::new("a").unwrap()));
             let after_hb = fs::read_to_string(dir.join("config.toml")).unwrap();
 
-            // User-modified switcher provider block (missing valid Switcher block/marker) must fail loudly.
             let modified = format!(
                 "[model_providers.switcher]\nname = \"{custom_name}\"\nbase_url = \"http://127.0.0.1:9999\"\n"
             );

@@ -1,4 +1,3 @@
-//! Property tests for fixed `switcher-web` bugs (BUG-33, BUG-34).
 use proptest::prelude::*;
 use serde_json::json;
 use std::fs;
@@ -13,8 +12,6 @@ fn cfg(cases: u32) -> ProptestConfig {
     }
 }
 
-// BUG-33: Reauthenticate on profile-ready accounts sends harness: true, focuses visible
-// #cancel-login (not #cancel), hides #finish, and renders login.output on start and poll.
 proptest! {
     #![proptest_config(cfg(12))]
 
@@ -36,9 +33,11 @@ proptest! {
         ],
     ) {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let ui_js = manifest_dir.join("assets/ui.js");
         let app_js = manifest_dir.join("assets/app.js");
         let enrollment_html = manifest_dir.join("assets/enrollment.html");
         let payload = json!({
+            "ui_js": ui_js,
             "app_js": app_js,
             "enrollment_html": enrollment_html,
             "provider": provider,
@@ -53,8 +52,13 @@ const fs = require("fs");
 const vm = require("vm");
 const cfg = JSON.parse(process.argv[1]);
 const html = fs.readFileSync(cfg.enrollment_html, "utf8");
-const rawJs = fs.readFileSync(cfg.app_js, "utf8")
+const uiJs = fs.readFileSync(cfg.ui_js, "utf8")
   .replace(/^export\s+/gm, "");
+const appJs = fs.readFileSync(cfg.app_js, "utf8")
+  .replace(/^import\s+\{[\s\S]*?\}\s+from\s+"\.\/ui\.js";\s*/m, "")
+  .replace(/^const \$ =.*\nconst all =.*\n/m, "")
+  .replace(/^export\s+/gm, "");
+const rawJs = uiJs + "\n" + appJs;
 
 const htmlIds = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]));
 
@@ -172,7 +176,7 @@ const sandbox = {
 };
 
 vm.createContext(sandbox);
-const harnessScript = rawJs + "\n;globalThis.__test = { initEnrollment, accountCard, readView };\n";
+const harnessScript = rawJs + "\n;globalThis.__test = { initEnrollment, accountCard, fetchViewRenderer };\n";
 vm.runInContext(harnessScript, sandbox);
 
 (async () => {
@@ -220,7 +224,7 @@ vm.runInContext(harnessScript, sandbox);
     outputHidden: outBox ? outBox.hidden : null,
   };
 
-  const render = await sandbox.__test.readView(new AbortController().signal);
+  const render = await sandbox.__test.fetchViewRenderer(new AbortController().signal);
   if (render) render();
   const afterPoll = {
     outputText: outBox ? outBox.textContent : null,
@@ -274,80 +278,72 @@ vm.runInContext(harnessScript, sandbox);
     }
 }
 
-// BUG-34: Every embedded web asset must be registered, served with matching bytes/MIME,
-// readable (unminified), and free of inline <style>, inline <script>, and on*= handlers.
-proptest! {
-    #![proptest_config(cfg(8))]
+#[test]
+fn prop_bug34_embedded_assets_readable_registered_and_csp_clean() {
+    let assets_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+    let mut files: Vec<_> = fs::read_dir(&assets_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_file())
+        .collect();
+    files.sort();
+    assert!(!files.is_empty());
 
-    #[test]
-    fn prop_bug34_embedded_assets_readable_registered_and_csp_clean(
-        seed in any::<u64>(),
-    ) {
-        let assets_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
-        let mut files: Vec<_> = fs::read_dir(&assets_dir)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.is_file())
-            .collect();
-        files.sort();
-        prop_assert!(!files.is_empty());
+    for asset in &files {
+        let name = asset.file_name().unwrap().to_str().unwrap();
+        let text = fs::read_to_string(asset).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(!lines.is_empty(), "empty asset {}", name);
 
-        // Visit every asset file in a seeded rotation so no file can ever be skipped by sampling.
-        let shift = (seed as usize) % files.len();
-        files.rotate_left(shift);
-
-        for asset in &files {
-            let name = asset.file_name().unwrap().to_str().unwrap();
-            let text = fs::read_to_string(asset).unwrap();
-            let lines: Vec<&str> = text.lines().collect();
-            prop_assert!(!lines.is_empty(), "empty asset {}", name);
-
-            let in_assets = switcher_web::ASSETS
-                .iter()
-                .find(|s| s.asset_file == Some(name));
-            let in_frags = switcher_web::EMBEDDED_FRAGMENTS.contains(&name);
-            prop_assert!(in_assets.is_some() || in_frags, "unregistered asset {}", name);
-            if let Some(spec) = in_assets {
-                let (mime, body) = switcher_web::get(spec.route).unwrap();
-                prop_assert_eq!(mime, spec.mime);
-                if !text.contains("<!-- enrollment -->") {
-                    prop_assert_eq!(body, text.as_str());
-                } else {
-                    prop_assert!(body.contains("id=\"enrollment\""));
-                }
+        let in_assets = switcher_web::ASSETS
+            .iter()
+            .find(|s| s.asset_file == Some(name));
+        let in_frags = switcher_web::EMBEDDED_FRAGMENTS.contains(&name);
+        assert!(
+            in_assets.is_some() || in_frags,
+            "unregistered asset {}",
+            name
+        );
+        if let Some(spec) = in_assets {
+            let (mime, body) = switcher_web::get(spec.route).unwrap();
+            assert_eq!(mime, spec.mime);
+            if !text.contains("<!-- enrollment -->") {
+                assert_eq!(body, text.as_str());
+            } else {
+                assert!(body.contains("id=\"enrollment\""));
             }
+        }
 
-            let max_len = lines.iter().map(|l| l.len()).max().unwrap_or(0);
-            let avg_len = lines.iter().map(|l| l.len()).sum::<usize>() as f64 / lines.len() as f64;
-            prop_assert!(
-                max_len <= 300 && avg_len <= 140.0,
-                "asset {} appears minified (max={}, avg={:.1})",
-                name,
-                max_len,
-                avg_len
-            );
+        let max_len = lines.iter().map(|l| l.len()).max().unwrap_or(0);
+        let avg_len = lines.iter().map(|l| l.len()).sum::<usize>() as f64 / lines.len() as f64;
+        assert!(
+            max_len <= 300 && avg_len <= 140.0,
+            "asset {} appears minified (max={}, avg={:.1})",
+            name,
+            max_len,
+            avg_len
+        );
 
-            if asset.extension().and_then(|e| e.to_str()) == Some("html") {
-                let lower = text.to_ascii_lowercase();
-                prop_assert!(!lower.contains("<style"), "inline <style> in {}", name);
-                for element in lower.split('<').skip(1) {
-                    if let Some((tag, content)) = element.split_once('>') {
-                        if tag.starts_with("script") {
-                            prop_assert!(
-                                tag.contains(" src=\"/assets/") && content.trim().is_empty(),
-                                "inline <script> in {}",
-                                name
-                            );
-                        }
-                        for (idx, _) in tag.match_indices('=') {
-                            let key = tag[..idx].split_whitespace().next_back().unwrap_or("");
-                            prop_assert!(
-                                key != "style" && !key.starts_with("on"),
-                                "CSP violation attribute {} in {}",
-                                key,
-                                name
-                            );
-                        }
+        if asset.extension().and_then(|e| e.to_str()) == Some("html") {
+            let lower = text.to_ascii_lowercase();
+            assert!(!lower.contains("<style"), "inline <style> in {}", name);
+            for element in lower.split('<').skip(1) {
+                if let Some((tag, content)) = element.split_once('>') {
+                    if tag.starts_with("script") {
+                        assert!(
+                            tag.contains(" src=\"/assets/") && content.trim().is_empty(),
+                            "inline <script> in {}",
+                            name
+                        );
+                    }
+                    for (idx, _) in tag.match_indices('=') {
+                        let key = tag[..idx].split_whitespace().next_back().unwrap_or("");
+                        assert!(
+                            key != "style" && !key.starts_with("on"),
+                            "CSP violation attribute {} in {}",
+                            key,
+                            name
+                        );
                     }
                 }
             }

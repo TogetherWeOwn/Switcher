@@ -1,8 +1,7 @@
-// Reuse presentation helpers only. The phone has its own transport and lifecycle.
 import {
   accountPath, button, el, identity, initAppearance, initTabs, localTime,
   meter, providers, resetConfirmation, table, usage
-} from "./app.js";
+} from "./ui.js";
 
 const $ = selector => document.querySelector(selector);
 const tokenKey = "switcher.phone";

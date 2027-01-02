@@ -1,15 +1,4 @@
 #!/usr/bin/env python3
-"""Empirically prove every bug property test (BUG-01..BUG-34) and expect contract test
-fails at runtime when its bug is reintroduced and passes on current code.
-
-Copies the working tree into a single temporary directory so Cargo shares incremental build
-artifacts across mutations. Automatically verifies that every `prop_bug*` and `expect_*`
-test in `crates/` has at least one mutation case. For each case:
-  1. Applies the exact production-code mutation reintroducing the historical bug.
-  2. Runs the targeted test with `--locked --exact` and requires a runtime test failure
-     (`returncode != 0` and `test result: FAILED` in stdout, never a compile error).
-  3. Restores the mutated file(s) from the working tree and verifies the same test passes (`1 passed`).
-"""
 
 from __future__ import annotations
 
@@ -148,7 +137,7 @@ pub const O_NOFOLLOW: i32 = 0o400000;""",
         "prop_bug08_resolve_target_shebang_alias_and_error_precedence",
         "crates/switcher-core/src/launch.rs",
         """    if script_interpreter(&path, search, launcher) == Some(launcher) {
-        return Err(format!("harness target resolves to the shim: {path:?}"));
+        return Err(TargetError::SelfReference(path));
     }""",
         "    let _ = (search, launcher);",
         "skip shebang/env self-reference check in resolve_target",
@@ -268,12 +257,12 @@ pub const O_NOFOLLOW: i32 = 0o400000;""",
         ("--test", "bug_properties"),
         "prop_bug17_phone_state_positive_projection",
         "crates/switcher-control/src/remote.rs",
-        """            return Ok(DispatchOutcome::Immediate(json!({
-                "revision": state["revision"],
-                "providers": state["providers"],
-                "accounts": state["accounts"],
-            })));""",
-        "            return Ok(DispatchOutcome::Immediate(state));",
+        """                return Ok(DispatchOutcome::Immediate(json!({
+                    "revision": state["revision"],
+                    "providers": state["providers"],
+                    "accounts": state["accounts"],
+                })));""",
+        "                return Ok(DispatchOutcome::Immediate(state));",
         "return unfiltered management state including settings to /phone/api/state",
     ),
     Case(
@@ -463,19 +452,11 @@ pub const O_NOFOLLOW: i32 = 0o400000;""",
         """            if processed(tokens) == 0 {
                 return None;
             }
-            if let Some(anchor) = state.fork_anchor_ms {
-                if ms - anchor < 1000 {
-                    state.fork_anchor_ms = Some(ms);
-                    return None;
-                }
-                state.fork_anchor_ms = None;
+            if state.suppress_fork_replay(ms) {
+                return None;
             }""",
-        """            if let Some(anchor) = state.fork_anchor_ms {
-                if ms - anchor < 1000 {
-                    state.fork_anchor_ms = Some(ms);
-                    return None;
-                }
-                state.fork_anchor_ms = None;
+        """            if state.suppress_fork_replay(ms) {
+                return None;
             }
             if processed(tokens) == 0 {
                 return None;
@@ -538,7 +519,6 @@ pub const O_NOFOLLOW: i32 = 0o400000;""",
         "pub const EMBEDDED_FRAGMENTS: &[&str] = &[];",
         "drop enrollment.html from embedded web asset registry",
     ),
-    # Expect-contract mutation proofs (covers all 10 expect_* tests)
     Case(
         "EXP-WEB-MANIFEST",
         "switcher-web",
@@ -605,12 +585,12 @@ pub const O_NOFOLLOW: i32 = 0o400000;""",
         ("--test", "expect_contracts"),
         "expect_management_vs_phone_state_projection",
         "crates/switcher-control/src/remote.rs",
-        """            return Ok(DispatchOutcome::Immediate(json!({
-                "revision": state["revision"],
-                "providers": state["providers"],
-                "accounts": state["accounts"],
-            })));""",
-        "            return Ok(DispatchOutcome::Immediate(state));",
+        """                return Ok(DispatchOutcome::Immediate(json!({
+                    "revision": state["revision"],
+                    "providers": state["providers"],
+                    "accounts": state["accounts"],
+                })));""",
+        "                return Ok(DispatchOutcome::Immediate(state));",
         "leak settings into /phone/api/state snapshot",
     ),
     Case(

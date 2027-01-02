@@ -109,8 +109,7 @@ fn migrate(db: &Connection) -> Result<()> {
     reconcile_registry(db)
 }
 
-// Generations survive removal, even when an ID is enrolled again.
-fn generation(db: &Connection) -> Result<Revision> {
+fn next_global_generation(db: &Connection) -> Result<Revision> {
     Ok(Revision(
         db.one("UPDATE generation SET value=value+1 RETURNING value", &[])?
             .number(0)?,
@@ -248,7 +247,11 @@ impl StateStore {
                     "UPDATE accounts SET inactive=?, account_revision=?,manual_hold_until=NULL,
                     last_success_at=CASE WHEN ?1='0' THEN NULL ELSE last_success_at END
                     WHERE account_id=?",
-                    &[flag(inactive), val(generation(db)?.0), val(id.as_str())],
+                    &[
+                        flag(inactive),
+                        val(next_global_generation(db)?.0),
+                        val(id.as_str()),
+                    ],
                 )?;
             } else {
                 db.execute(
@@ -265,16 +268,14 @@ impl StateStore {
         p: Provider,
         expected: Revision,
         next: &AccountId,
-        hand_pick: bool,
-        manual_hold_until: Option<Timestamp>,
+        intent: SelectionIntent,
     ) -> Result<Revision> {
+        let (hand_pick, manual_hold_until) = match intent {
+            SelectionIntent::Manual { hold_until } => (true, hold_until),
+            SelectionIntent::Automatic => (false, None),
+        };
         self.db.transaction(true, |db| {
             let current = check_revision(db, p, expected)?;
-            if !hand_pick && manual_hold_until.is_some() {
-                return Err(StateError::Invalid(
-                    "automatic pick cannot set a manual hold",
-                ));
-            }
             if current.active.as_ref() == Some(next)
                 && current.hand_picked.is_some() == hand_pick
                 && current.manual_hold_until == manual_hold_until
@@ -354,7 +355,7 @@ fn select(
         manual_hold_until=CASE WHEN account_id=? THEN ? END
         WHERE provider=?",
         &[
-            val(generation(db)?.0),
+            val(next_global_generation(db)?.0),
             val(next.as_str()),
             time(hold),
             val(p.as_str()),

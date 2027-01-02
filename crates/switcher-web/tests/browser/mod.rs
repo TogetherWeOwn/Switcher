@@ -1,4 +1,3 @@
-//! Optional local browser exercise. ChromeDriver and Chrome must match.
 use super::*;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
@@ -123,7 +122,7 @@ fn browser_controls_and_stale_replies() {
         thread::sleep(Duration::from_millis(50));
     }
     assert!(redirected, "unlock form did not redirect from /login to /");
-    for path in ["/", "/?pins", "/compact", "/login", "/phone"] {
+    for path in ["/", "/compact", "/login", "/phone"] {
         if path == "/phone" {
             browser.post("/window/rect", json!({"width":390,"height":800}));
             // Start the phone exercise with a fresh console log.

@@ -61,15 +61,16 @@ fn active_end(a: &AccountRecord, now: Timestamp, ends: &LocalDayEnds) -> Option<
     a.end_date.filter(|date| ends.get(date) > Some(&now))
 }
 
-// Sort missing or unqualified dates last. min_by_key preserves list order on ties.
-fn end_rank(
-    a: &AccountRecord,
-    room: Option<u8>,
-    now: Timestamp,
-    ends: &LocalDayEnds,
-) -> (bool, Option<EndDate>) {
-    let date = active_end(a, now, ends).filter(|_| room >= Some(PULL_HEADROOM));
-    (date.is_none(), date)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum EndRank {
+    Qualifying(EndDate),
+    Unqualified,
+}
+
+fn end_rank(a: &AccountRecord, room: Option<u8>, now: Timestamp, ends: &LocalDayEnds) -> EndRank {
+    active_end(a, now, ends)
+        .filter(|_| room >= Some(PULL_HEADROOM))
+        .map_or(EndRank::Unqualified, EndRank::Qualifying)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
