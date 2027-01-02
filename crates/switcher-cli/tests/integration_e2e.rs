@@ -450,7 +450,7 @@ fn installed_shim_matches_direct_and_rust_parity_across_all_providers() {
         let home = s.dir.join(profile);
         fs::create_dir_all(&home).unwrap();
         fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
-        let account = s.ok(&[
+        let imported = s.ok(&[
             "login",
             "import",
             p.as_str(),
@@ -459,7 +459,7 @@ fn installed_shim_matches_direct_and_rust_parity_across_all_providers() {
             "--native-id",
             profile,
         ]);
-        account["id"].as_str().unwrap().to_owned()
+        imported["id"].as_str().unwrap().to_owned()
     };
     for p in Provider::ALL {
         let profile = match p {
@@ -477,8 +477,8 @@ fn installed_shim_matches_direct_and_rust_parity_across_all_providers() {
     let held = s.dir.join("held-switcher");
     fs::rename(&switcher, &held).unwrap();
     let codex = bin.join("codex");
-    for (account, profile) in [(&alpha, "alpha"), (&beta, "beta"), (&alpha, "alpha")] {
-        s.ok(&["use", account]);
+    for (id, profile) in [(&alpha, "alpha"), (&beta, "beta"), (&alpha, "alpha")] {
+        s.ok(&["use", id]);
         let out = Command::new(&codex)
             .env_clear()
             .env("SWITCHER_STATE_DB", s.dir.join("state.db"))
