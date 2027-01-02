@@ -1,10 +1,11 @@
 mod accounts;
 mod management;
 use crate::domain::*;
+use crate::fs_util::{FileLock, O_NOFOLLOW};
 use crate::policy::*;
 use crate::sqlite::{self, Connection};
 use std::collections::BTreeMap;
-use std::fs::{DirBuilder, File, OpenOptions, Permissions};
+use std::fs::{DirBuilder, OpenOptions, Permissions};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::{fmt, io, path::Path};
 
@@ -59,19 +60,14 @@ fn time(t: Option<Timestamp>) -> Option<String> {
     t.map(|x| x.0.to_string())
 }
 
-#[cfg(target_arch = "aarch64")]
-const O_NOFOLLOW: i32 = 0o100000;
-#[cfg(not(target_arch = "aarch64"))]
-const O_NOFOLLOW: i32 = 0o400000;
-
 pub const BOOLEAN_SETTINGS: [&str; 7] = [
-    "merge_accounts",
-    "compact_accounts",
-    "menu_usage_bars",
-    "antigravity_other_models",
-    "reset_notifications",
-    "auto_use_reset",
-    "auto_switch_claude",
+    PublicSetting::MergeAccounts.as_str(),
+    PublicSetting::CompactAccounts.as_str(),
+    PublicSetting::MenuUsageBars.as_str(),
+    PublicSetting::AntigravityOtherModels.as_str(),
+    PublicSetting::ResetNotifications.as_str(),
+    PublicSetting::AutoUseReset.as_str(),
+    PublicSetting::AutoSwitchClaude.as_str(),
 ];
 
 fn settings(db: &Connection) -> Result<BTreeMap<String, String>> {
@@ -81,9 +77,26 @@ fn settings(db: &Connection) -> Result<BTreeMap<String, String>> {
         .collect()
 }
 
+fn reconcile_registry(db: &Connection) -> Result<()> {
+    for p in Provider::ALL {
+        db.execute(
+            "INSERT OR IGNORE INTO providers(provider,sort_order)
+             VALUES(?,(SELECT coalesce(max(sort_order)+1,0) FROM providers))",
+            &[val(p.as_str())],
+        )?;
+    }
+    for setting in PublicSetting::ALL {
+        db.execute(
+            "INSERT OR IGNORE INTO settings VALUES(?,'false')",
+            &[val(setting.as_str())],
+        )?;
+    }
+    Ok(())
+}
+
 fn migrate(db: &Connection) -> Result<()> {
     match db.one("PRAGMA user_version", &[])?.number::<i64>(0)? {
-        1 => return Ok(()),
+        1 => return reconcile_registry(db),
         0 => (),
         _ => return Err(StateError::Invalid("unsupported schema version")),
     }
@@ -93,16 +106,7 @@ fn migrate(db: &Connection) -> Result<()> {
     {
         db.query(sql, &[])?;
     }
-    for (i, p) in Provider::ALL.iter().enumerate() {
-        db.execute(
-            "INSERT INTO providers(provider,sort_order) VALUES(?,?)",
-            &[val(p.as_str()), val(i)],
-        )?;
-    }
-    for key in BOOLEAN_SETTINGS {
-        db.execute("INSERT INTO settings VALUES(?,'false')", &[val(key)])?;
-    }
-    Ok(())
+    reconcile_registry(db)
 }
 
 // Generations survive removal, even when an ID is enrolled again.
@@ -124,13 +128,7 @@ fn bump(db: &Connection, p: Provider) -> Result<()> {
 pub struct StateStore {
     path: std::path::PathBuf,
     db: Connection,
-    _writer_lock: File,
-}
-
-impl Drop for StateStore {
-    fn drop(&mut self) {
-        let _ = self._writer_lock.unlock();
-    }
+    _writer_lock: FileLock,
 }
 
 impl StateStore {
@@ -142,21 +140,20 @@ impl StateStore {
                 .mode(0o700)
                 .create(parent)?;
         }
-        let mut options = OpenOptions::new();
-        // O_NOFOLLOW on Linux. SQLite opens the same path with SQLITE_OPEN_NOFOLLOW.
-        options
+        let lock =
+            FileLock::try_lock_exclusive_file(&path.with_added_extension("lock")).map_err(|e| {
+                match e {
+                    std::fs::TryLockError::WouldBlock => StateError::WriterBusy,
+                    std::fs::TryLockError::Error(e) => StateError::Io(e),
+                }
+            })?;
+        OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .custom_flags(O_NOFOLLOW);
-        let lock = options.open(path.with_added_extension("lock"))?;
-        lock.try_lock().map_err(|e| match e {
-            std::fs::TryLockError::WouldBlock => StateError::WriterBusy,
-            std::fs::TryLockError::Error(e) => StateError::Io(e),
-        })?;
-        options
+            .custom_flags(O_NOFOLLOW)
             .open(path)?
             .set_permissions(Permissions::from_mode(0o600))?;
         let mut db = Connection::open(path, false)?;
@@ -333,7 +330,7 @@ fn select(
     }
     db.one(
         "SELECT 1 FROM accounts WHERE provider=? AND account_id=?
-        AND inactive=0 AND binding_ref IS NOT NULL",
+        AND inactive=0 AND needs_relogin=0 AND binding_ref IS NOT NULL",
         &[val(p.as_str()), val(next.as_str())],
     )?;
     let changed = db.execute(
@@ -400,6 +397,15 @@ fn snapshot(db: &Connection, p: Provider) -> Result<SelectionSnapshot> {
     })
 }
 
+/// Consistent single-transaction launch view for the transparent shim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchSnapshot {
+    pub handed_back: bool,
+    pub codex_managed: bool,
+    pub agy_mode: AntigravityMode,
+    pub selection: SelectionSnapshot,
+}
+
 pub struct SnapshotReader(Connection);
 
 impl SnapshotReader {
@@ -421,5 +427,19 @@ impl SnapshotReader {
 
     pub fn read_selection(&mut self, p: Provider) -> Result<SelectionSnapshot> {
         self.0.transaction(false, |db| snapshot(db, p))
+    }
+
+    /// Read routing flags and the committed provider selection in one SQLite snapshot transaction.
+    pub fn read_launch_snapshot(&mut self, p: Provider) -> Result<LaunchSnapshot> {
+        self.0.transaction(false, |db| {
+            let flags = settings(db)?;
+            let selection = snapshot(db, p)?;
+            Ok(LaunchSnapshot {
+                handed_back: flags.get("handed_back").is_some_and(|s| s == "true"),
+                codex_managed: flags.get("codex.managed").map(String::as_str) != Some("false"),
+                agy_mode: AntigravityMode::from_setting(flags.get("agy.mode").map(String::as_str)),
+                selection,
+            })
+        })
     }
 }

@@ -1,5 +1,5 @@
 use crate::DISPLAY_STALE_SECS;
-use std::{collections::BTreeMap, fmt, str::FromStr};
+use std::{collections::BTreeMap, fmt, path::PathBuf, str::FromStr};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Provider {
@@ -12,6 +12,100 @@ pub enum Provider {
     Copilot,
 }
 
+/// Authoritative per-provider metadata shared across launcher, lifecycle, enrollment, and adapters.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProviderSpec {
+    pub provider: Provider,
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub primary_shim: &'static str,
+    pub shim_names: &'static [&'static str],
+    pub native_dir_rel: &'static str,
+    pub auth_env_overrides: &'static [&'static str],
+}
+
+const PROVIDER_SPECS: [ProviderSpec; 7] = [
+    ProviderSpec {
+        provider: Provider::Claude,
+        id: "claude",
+        display_name: "Claude",
+        primary_shim: "claude",
+        shim_names: &["claude"],
+        native_dir_rel: ".claude",
+        auth_env_overrides: &[
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+        ],
+    },
+    ProviderSpec {
+        provider: Provider::Codex,
+        id: "codex",
+        display_name: "Codex",
+        primary_shim: "codex",
+        shim_names: &["codex"],
+        native_dir_rel: ".codex",
+        auth_env_overrides: &["OPENAI_API_KEY", "CODEX_API_KEY"],
+    },
+    ProviderSpec {
+        provider: Provider::Antigravity,
+        id: "antigravity",
+        display_name: "Antigravity",
+        primary_shim: "agy",
+        shim_names: &["agy", "antigravity"],
+        native_dir_rel: ".config/antigravity",
+        auth_env_overrides: &[],
+    },
+    ProviderSpec {
+        provider: Provider::Grok,
+        id: "grok",
+        display_name: "Grok Build",
+        primary_shim: "grok",
+        shim_names: &["grok"],
+        native_dir_rel: ".config/grok",
+        auth_env_overrides: &["GROK_API_KEY", "XAI_API_KEY"],
+    },
+    ProviderSpec {
+        provider: Provider::OpenCode,
+        id: "opencode",
+        display_name: "OpenCode Go",
+        primary_shim: "opencode",
+        shim_names: &["opencode"],
+        native_dir_rel: ".local/share/opencode",
+        auth_env_overrides: &[
+            "OPENCODE_AUTH_CONTENT",
+            "OPENCODE_GO_API_KEY",
+            "OPENCODE_CONFIG",
+            "OPENCODE_CONFIG_DIR",
+            "OPENCODE_CONFIG_CONTENT",
+            "OPENCODE_TEST_HOME",
+        ],
+    },
+    ProviderSpec {
+        provider: Provider::Gemini,
+        id: "gemini",
+        display_name: "Gemini",
+        primary_shim: "gemini",
+        shim_names: &["gemini"],
+        native_dir_rel: ".gemini",
+        auth_env_overrides: &[
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+        ],
+    },
+    ProviderSpec {
+        provider: Provider::Copilot,
+        id: "copilot",
+        display_name: "Copilot",
+        primary_shim: "copilot",
+        shim_names: &["copilot"],
+        native_dir_rel: ".config/github-copilot",
+        auth_env_overrides: &["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"],
+    },
+];
+
 impl Provider {
     pub const ALL: [Self; 7] = [
         Self::Claude,
@@ -23,30 +117,36 @@ impl Provider {
         Self::Copilot,
     ];
 
-    pub const fn as_str(self) -> &'static str {
+    pub const SPECS: &'static [ProviderSpec; 7] = &PROVIDER_SPECS;
+
+    pub const fn spec(self) -> &'static ProviderSpec {
         match self {
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-            Self::Antigravity => "antigravity",
-            Self::Grok => "grok",
-            Self::OpenCode => "opencode",
-            Self::Gemini => "gemini",
-            Self::Copilot => "copilot",
+            Self::Claude => &PROVIDER_SPECS[0],
+            Self::Codex => &PROVIDER_SPECS[1],
+            Self::Antigravity => &PROVIDER_SPECS[2],
+            Self::Grok => &PROVIDER_SPECS[3],
+            Self::OpenCode => &PROVIDER_SPECS[4],
+            Self::Gemini => &PROVIDER_SPECS[5],
+            Self::Copilot => &PROVIDER_SPECS[6],
         }
     }
 
+    pub const fn as_str(self) -> &'static str {
+        self.spec().id
+    }
+
     pub fn from_argv0(argv0: &std::ffi::OsStr) -> Option<Self> {
-        let name = std::path::Path::new(argv0).file_name()?;
-        Some(match name.as_encoded_bytes() {
-            b"codex" => Self::Codex,
-            b"claude" => Self::Claude,
-            b"agy" | b"antigravity" => Self::Antigravity,
-            b"grok" => Self::Grok,
-            b"opencode" => Self::OpenCode,
-            b"gemini" => Self::Gemini,
-            b"copilot" => Self::Copilot,
-            _ => return None,
-        })
+        let name = std::path::Path::new(argv0).file_name()?.to_str()?;
+        Self::SPECS
+            .iter()
+            .find(|spec| spec.shim_names.contains(&name))
+            .map(|spec| spec.provider)
+    }
+
+    pub fn all_shim_names() -> impl Iterator<Item = &'static str> {
+        Self::SPECS
+            .iter()
+            .flat_map(|s| s.shim_names.iter().copied())
     }
 }
 
@@ -58,6 +158,134 @@ impl FromStr for Provider {
             .find(|p| p.as_str() == id)
             .ok_or("unknown provider")
     }
+}
+
+/// Typed persisted account binding parsed at the storage boundary.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AccountBinding {
+    ProfileDir(PathBuf),
+    ManagedHarness { provider: Provider, id: AccountId },
+    SimulatedLocal(String),
+}
+
+impl AccountBinding {
+    pub fn parse(raw: &str) -> Option<Self> {
+        if let Some(path) = raw.strip_prefix("profile:") {
+            return (!path.is_empty()).then(|| Self::ProfileDir(PathBuf::from(path)));
+        }
+        if let Some(rest) = raw.strip_prefix("harness:") {
+            let (provider, id) = rest.split_once(':')?;
+            let provider: Provider = provider.parse().ok()?;
+            let id = AccountId::new(id).ok()?;
+            return Some(Self::ManagedHarness { provider, id });
+        }
+        if let Some(rest) = raw.strip_prefix("local:") {
+            return (!rest.is_empty()).then(|| Self::SimulatedLocal(rest.to_owned()));
+        }
+        None
+    }
+
+    pub fn is_launchable(&self) -> bool {
+        matches!(self, Self::ProfileDir(_) | Self::ManagedHarness { .. })
+    }
+
+    pub fn is_simulated(&self) -> bool {
+        matches!(self, Self::SimulatedLocal(_))
+    }
+}
+
+/// Persisted Antigravity operating mode. Only `Multi` enables multi-account switching.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AntigravityMode {
+    #[default]
+    Unprompted,
+    Local,
+    Multi,
+    Disabled,
+    Dismissed,
+}
+
+impl AntigravityMode {
+    pub fn from_setting(raw: Option<&str>) -> Self {
+        match raw {
+            Some("multi") => Self::Multi,
+            Some("local") => Self::Local,
+            Some("disabled") => Self::Disabled,
+            Some("dismissed") => Self::Dismissed,
+            _ => Self::Unprompted,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unprompted => "unprompted",
+            Self::Local => "local",
+            Self::Multi => "multi",
+            Self::Disabled => "disabled",
+            Self::Dismissed => "dismissed",
+        }
+    }
+
+    pub const fn allows_multi_switch(self) -> bool {
+        matches!(self, Self::Multi)
+    }
+}
+
+/// Public boolean settings owned by the management API, CLI, and web UI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum PublicSetting {
+    MergeAccounts,
+    CompactAccounts,
+    MenuUsageBars,
+    AntigravityOtherModels,
+    ResetNotifications,
+    AutoUseReset,
+    AutoSwitchClaude,
+}
+
+impl PublicSetting {
+    pub const ALL: [Self; 7] = [
+        Self::MergeAccounts,
+        Self::CompactAccounts,
+        Self::MenuUsageBars,
+        Self::AntigravityOtherModels,
+        Self::ResetNotifications,
+        Self::AutoUseReset,
+        Self::AutoSwitchClaude,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MergeAccounts => "merge_accounts",
+            Self::CompactAccounts => "compact_accounts",
+            Self::MenuUsageBars => "menu_usage_bars",
+            Self::AntigravityOtherModels => "antigravity_other_models",
+            Self::ResetNotifications => "reset_notifications",
+            Self::AutoUseReset => "auto_use_reset",
+            Self::AutoSwitchClaude => "auto_switch_claude",
+        }
+    }
+
+    pub const fn invalidates_policy(self) -> bool {
+        matches!(self, Self::AutoSwitchClaude | Self::AutoUseReset)
+    }
+}
+
+impl FromStr for PublicSetting {
+    type Err = &'static str;
+    fn from_str(key: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|s| s.as_str() == key)
+            .ok_or("unknown setting")
+    }
+}
+
+/// Explicit selection intent separating manual picks from automatic failover.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SelectionIntent {
+    Manual { hold_until: Option<Timestamp> },
+    Automatic { departing_cooldown: Timestamp },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]

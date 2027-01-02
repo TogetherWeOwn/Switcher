@@ -26,15 +26,19 @@ pub(super) fn profile_root(db: &Path) -> PathBuf {
 }
 
 fn directory(db: &Path, p: Provider, id: &AccountId, binding: &str) -> Option<PathBuf> {
-    let path = if let Some(path) = binding.strip_prefix("profile:") {
-        PathBuf::from(path)
-    } else if binding == format!("harness:{}:{}", p.as_str(), id.as_str())
-        && !matches!(id.as_str(), "." | "..")
-        && !id.as_str().contains('/')
-    {
-        profile_root(db).join(p.as_str()).join(id.as_str())
-    } else {
-        return None;
+    let path = match AccountBinding::parse(binding)? {
+        AccountBinding::ProfileDir(path) => path,
+        AccountBinding::ManagedHarness {
+            provider,
+            id: bound_id,
+        } if provider == p
+            && bound_id == *id
+            && !matches!(id.as_str(), "." | "..")
+            && !id.as_str().contains('/') =>
+        {
+            profile_root(db).join(p.as_str()).join(id.as_str())
+        }
+        AccountBinding::ManagedHarness { .. } | AccountBinding::SimulatedLocal(_) => return None,
     };
     checked_profile(path)
 }
@@ -66,21 +70,21 @@ pub fn launch_env(
     }
     let invalid = |e: StateError| format!("cannot read Switcher selection: {e}");
     let mut reader = SnapshotReader::open(db).map_err(invalid)?;
-    let setting = |key| reader.setting(key).map_err(invalid);
-    if setting("handed_back")?.as_deref() == Some("true")
-        || (p == Provider::Codex && setting("codex.managed")?.as_deref() == Some("false"))
-        || (p == Provider::Antigravity && setting("agy.mode")?.as_deref() != Some("multi"))
+    let snap = reader.read_launch_snapshot(p).map_err(invalid)?;
+    if snap.handed_back
+        || (p == Provider::Codex && !snap.codex_managed)
+        || (p == Provider::Antigravity && !snap.agy_mode.allows_multi_switch())
     {
         return Ok(None);
     }
-    let selection = reader.read_selection(p).map_err(invalid)?;
-    let Some(id) = selection.active else {
+    let Some(id) = snap.selection.active else {
         return Ok(None);
     };
-    let binding = selection
+    let binding = snap
+        .selection
         .binding_ref
         .ok_or("managed account is missing its profile binding")?;
-    if binding.starts_with("local:") {
+    if AccountBinding::parse(&binding).is_some_and(|b| b.is_simulated()) {
         return Err(
             "unverified local account, sign in with the official harness or import a profile"
                 .into(),
@@ -137,11 +141,7 @@ fn executable(p: Provider) -> Result<PathBuf> {
     if configured.is_none() && path.is_none() {
         return Err(unavailable());
     }
-    let name = if p == Provider::Antigravity {
-        "agy"
-    } else {
-        p.as_str()
-    };
+    let name = p.spec().primary_shim;
     resolve_target(
         name.as_ref(),
         configured.as_deref().map(Path::new),
@@ -315,18 +315,10 @@ impl Drop for Process {
 pub(super) fn command(p: Provider, home: &Path) -> Result<Command> {
     let mut cmd = Command::new(executable(p)?);
     cmd.current_dir(home);
-    for key in [
-        "ANTHROPIC_API_KEY",
-        "ANTHROPIC_AUTH_TOKEN",
-        "CLAUDE_CODE_OAUTH_TOKEN",
-        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
-        "OPENAI_API_KEY",
-        "CODEX_API_KEY",
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "GOOGLE_APPLICATION_CREDENTIALS",
-    ] {
-        cmd.env_remove(key);
+    for spec in Provider::SPECS {
+        for key in spec.auth_env_overrides {
+            cmd.env_remove(key);
+        }
     }
     profile_patch(p, home, &[], false)
         .map_err(|e| Error::new(409, e))?
@@ -837,13 +829,8 @@ impl Service {
         body: &Value,
     ) -> Result<Value> {
         let settings = self.store.get_settings()?;
-        let mut mode: &'static str = match settings.get("agy.mode").map(String::as_str) {
-            Some("multi") => "multi",
-            Some("local") => "local",
-            Some("disabled") => "disabled",
-            Some("dismissed") => "dismissed",
-            _ => "unprompted",
-        };
+        let mut mode =
+            AntigravityMode::from_setting(settings.get("agy.mode").map(String::as_str)).as_str();
         let mut usage = settings
             .get("agy.usage")
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok());

@@ -15,9 +15,9 @@ impl StateStore {
             let mut changed = false;
             let mut policy = false;
             for (key, value) in values {
+                let parsed = key.parse::<PublicSetting>().ok();
                 if key.is_empty()
-                    || (BOOLEAN_SETTINGS.contains(key)
-                        && !matches!(value.as_str(), "true" | "false"))
+                    || (parsed.is_some() && !matches!(value.as_str(), "true" | "false"))
                 {
                     return Err(StateError::Invalid("invalid setting"));
                 }
@@ -29,7 +29,7 @@ impl StateStore {
                 )? != 0
                 {
                     changed = true;
-                    policy |= matches!(*key, "auto_switch_claude" | "auto_use_reset");
+                    policy |= parsed.is_some_and(PublicSetting::invalidates_policy);
                 }
             }
             if policy {

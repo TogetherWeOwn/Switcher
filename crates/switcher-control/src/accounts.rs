@@ -78,7 +78,7 @@ fn view(
         .filter(|v| !v.is_empty());
     let ready = store
         .binding(&a.id)?
-        .is_some_and(|b| b.starts_with("profile:") || b.starts_with("harness:"));
+        .is_some_and(|b| AccountBinding::parse(&b).is_some_and(|b| b.is_launchable()));
     let usage = a.usage.parts().map(|(windows, at)| {
         json!({
             "observed_at": at.0,

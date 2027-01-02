@@ -1,13 +1,14 @@
 //! Pure env-patch rules, usage parsers, and OpenCode Go key staging for Claude,
 //! Antigravity, Grok, OpenCode Go, Gemini, and Copilot.
-use crate::{local_file, Error, Result};
+use crate::{Error, Result};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, DirBuilder};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use switcher_core::fs_util::{FileLock, StagedFile};
 use switcher_core::launch::EnvPatch;
 use switcher_core::{AccountId, Percent, Provider, Timestamp, UsageWindow, WindowKind};
 
@@ -37,13 +38,8 @@ pub(crate) fn claude_env_patch(
     }
     let mut env = EnvPatch::default();
     env.set(CLAUDE_CONFIG_DIR, home);
-    for key in [
-        "ANTHROPIC_API_KEY",
-        "ANTHROPIC_AUTH_TOKEN",
-        "CLAUDE_CODE_OAUTH_TOKEN",
-        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
-    ] {
-        env.unset(key);
+    for key in Provider::Claude.spec().auth_env_overrides {
+        env.unset(*key);
     }
     Ok(env)
 }
@@ -64,25 +60,11 @@ pub(crate) fn agy_env_patch(home: &Path, args: &[OsString]) -> EnvPatch {
 }
 
 pub(crate) fn provider_env_patch(p: Provider, home: &Path) -> EnvPatch {
-    let (home_var, clear): (Option<&str>, &[&str]) = match p {
-        Provider::Grok => (Some("GROK_HOME"), &["GROK_API_KEY", "XAI_API_KEY"]),
-        Provider::OpenCode => (
-            None,
-            &[
-                "OPENCODE_AUTH_CONTENT",
-                "OPENCODE_GO_API_KEY",
-                "OPENCODE_CONFIG",
-                "OPENCODE_CONFIG_DIR",
-                "OPENCODE_CONFIG_CONTENT",
-                "OPENCODE_TEST_HOME",
-            ],
-        ),
-        Provider::Gemini => (Some("GEMINI_CLI_HOME"), &[]),
-        Provider::Copilot => (
-            Some("COPILOT_HOME"),
-            &["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"],
-        ),
-        _ => (None, &[]),
+    let home_var: Option<&str> = match p {
+        Provider::Grok => Some("GROK_HOME"),
+        Provider::Gemini => Some("GEMINI_CLI_HOME"),
+        Provider::Copilot => Some("COPILOT_HOME"),
+        _ => None,
     };
     let mut env = EnvPatch::default();
     if let Some(key) = home_var {
@@ -94,7 +76,7 @@ pub(crate) fn provider_env_patch(p: Provider, home: &Path) -> EnvPatch {
     if p == Provider::OpenCode && home.ends_with(".local/share/opencode") {
         env.set("XDG_DATA_HOME", home.parent().unwrap());
     }
-    for key in clear {
+    for key in p.spec().auth_env_overrides {
         env.unset(*key);
     }
     env
@@ -576,8 +558,7 @@ pub(crate) fn enroll_opencode_key(root: &Path, id: &AccountId, key: &str) -> Res
     }
     let dir = home.join("data/opencode");
     ensure_priv(&dir)?;
-    let lock = File::open(&dir)?;
-    lock.lock()?;
+    let _lock = FileLock::lock_exclusive_dir(&dir)?;
     let path = dir.join("auth.json");
     let mut auth = match path.symlink_metadata() {
         Ok(m) if m.is_file() => serde_json::from_slice::<Value>(&fs::read(&path)?)?
@@ -594,6 +575,6 @@ pub(crate) fn enroll_opencode_key(root: &Path, id: &AccountId, key: &str) -> Res
     );
     let mut bytes = serde_json::to_vec(&auth)?;
     bytes.push(b'\n');
-    local_file::StagedFile::write(&dir, &bytes, 0o600)?.replace(&path)?;
+    StagedFile::write(&dir, &bytes, 0o600)?.replace(&path)?;
     Ok(format!("harness:opencode:{}", id.as_str()))
 }

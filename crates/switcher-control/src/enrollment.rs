@@ -1,21 +1,9 @@
 use super::*;
-use local_file::random_hex;
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use switcher_core::fs_util::random_hex;
 
 const MAX_CLOSED_LOGINS: usize = 64;
-
-fn native_dir(p: Provider) -> &'static str {
-    match p {
-        Provider::Codex => ".codex",
-        Provider::Claude => ".claude",
-        Provider::Grok => ".config/grok",
-        Provider::OpenCode => ".local/share/opencode",
-        Provider::Gemini => ".gemini",
-        Provider::Copilot => ".config/github-copilot",
-        Provider::Antigravity => ".config/antigravity",
-    }
-}
 
 fn spawn_login_in(home: &std::path::Path, p: Provider) -> Result<harness::Process> {
     let mut cmd = harness::command(p, home)?;
@@ -238,7 +226,12 @@ impl Service {
                     .existing
                     .as_ref()
                     .and_then(|(eid, _)| self.store.binding(eid).ok().flatten())
-                    .filter(|b| b.starts_with("profile:"))
+                    .filter(|b| {
+                        matches!(
+                            AccountBinding::parse(b),
+                            Some(AccountBinding::ProfileDir(_))
+                        )
+                    })
                 {
                     self.profile_home(p, id)?;
                     existing
@@ -323,7 +316,7 @@ impl Service {
                 && self
                     .store
                     .binding(&id)?
-                    .is_some_and(|b| !b.starts_with("local:"))
+                    .is_some_and(|b| AccountBinding::parse(&b).is_some_and(|b| b.is_launchable()))
             {
                 return Err(Error::new(
                     409,
@@ -384,7 +377,7 @@ impl Service {
                     )?;
                     (format!("profile:{s}"), native)
                 } else if body["native"] == true {
-                    let path = harness::checked_profile(self.home()?.join(native_dir(p)))
+                    let path = harness::checked_profile(self.home()?.join(p.spec().native_dir_rel))
                         .ok_or_else(|| Error::new(409, "native profile missing or unsafe"))?;
                     let s = path.to_str().ok_or("expected UTF-8 native profile path")?;
                     (format!("profile:{s}"), native)

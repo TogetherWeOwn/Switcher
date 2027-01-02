@@ -1171,7 +1171,7 @@ mod tests {
     fn legacy_checkpoint_schema_codex_dedup_and_grok_cost() {
         let dir = std::env::temp_dir().join(format!(
             "switcher-usage-reg-{}",
-            local_file::random_hex::<8>().unwrap()
+            switcher_core::fs_util::random_hex::<8>().unwrap()
         ));
         fs::create_dir_all(dir.join(".codex/sessions")).unwrap();
         fs::create_dir_all(dir.join(".grok/sessions/s1")).unwrap();

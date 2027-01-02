@@ -66,15 +66,17 @@ pub fn resolve_target(
         }
         return validate(launcher, configured.to_owned(), path);
     }
-    if Provider::from_argv0(argv0).is_none() {
+    let Some(provider) = Provider::from_argv0(argv0) else {
         return Err(format!("unknown harness entry point {argv0:?}"));
-    }
-    let name = Path::new(argv0).file_name().unwrap();
-    let alias = match name.as_bytes() {
-        b"antigravity" => Some(OsStr::new("agy")),
-        b"agy" => Some(OsStr::new("antigravity")),
-        _ => None,
     };
+    let name = Path::new(argv0).file_name().unwrap();
+    let alias = provider
+        .spec()
+        .shim_names
+        .iter()
+        .copied()
+        .find(|candidate| OsStr::new(candidate) != name)
+        .map(OsStr::new);
     search(launcher, name, alias, path)
 }
 

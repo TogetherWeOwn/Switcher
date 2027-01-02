@@ -1,9 +1,10 @@
 //! Switcher-owned Linux Desktop pin store and local session index.
 use super::*;
 use std::collections::BTreeMap;
-use std::fs::{DirBuilder, File, OpenOptions};
+use std::fs::{DirBuilder, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
+use switcher_core::fs_util::{FileLock, StagedFile};
 
 const INDEX: &str = "session-index.json";
 
@@ -15,14 +16,8 @@ struct Scope {
 
 pub(super) struct Desktop {
     root: PathBuf,
-    _lock: File,
+    _lock: FileLock,
     scopes: BTreeMap<String, Scope>,
-}
-
-impl Drop for Desktop {
-    fn drop(&mut self) {
-        let _ = self._lock.unlock();
-    }
 }
 
 fn valid(name: &str) -> bool {
@@ -60,15 +55,8 @@ impl Desktop {
             .mode(0o700)
             .create(&root)
             .map_err(|_| err_reg())?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(root.join("sync.lock"))
-            .map_err(|_| err_reg())?;
-        lock.try_lock().map_err(|_| err_reg())?;
+        let lock =
+            FileLock::try_lock_exclusive_file(&root.join("sync.lock")).map_err(|_| err_reg())?;
         let mut desktop = Self {
             root,
             _lock: lock,
@@ -115,7 +103,7 @@ impl Desktop {
 
     fn save(&self, state: &Value) -> Result<()> {
         let bytes = serde_json::to_vec(state).map_err(|_| err_reg())?;
-        local_file::StagedFile::write(&self.root, &bytes, 0o600)
+        StagedFile::write(&self.root, &bytes, 0o600)
             .and_then(|s| s.replace(&self.root.join(INDEX)))
             .map_err(|_| err_reg())
     }

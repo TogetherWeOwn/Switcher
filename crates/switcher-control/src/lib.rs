@@ -8,7 +8,6 @@ mod harness;
 mod http;
 mod lifecycle;
 mod linux;
-mod local_file;
 mod remote;
 mod skill;
 mod usage;
@@ -111,10 +110,10 @@ pub struct Service {
     archive: Option<usage::Archive>,
 }
 
-// SAFETY: StateStore and Archive uniquely own raw handles to bundled,
-// thread-safe SQLite. Statements never escape their synchronous calls.
-// Moving ownership between threads is safe, sharing without a mutex is not.
-unsafe impl Send for Service {}
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<Service>();
+};
 
 impl Service {
     fn submit(

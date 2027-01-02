@@ -10,18 +10,9 @@ use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::{env, io};
+use switcher_core::fs_util::{random_hex, FileLock, StagedFile};
 
 const UNIT: &str = include_str!("../../../packaging/systemd/switcher.service");
-const SHIM_NAMES: [&str; 8] = [
-    "codex",
-    "claude",
-    "agy",
-    "antigravity",
-    "grok",
-    "opencode",
-    "gemini",
-    "copilot",
-];
 
 fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -76,7 +67,7 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
         .parent()
         .ok_or_else(|| Error::new(409, "missing parent"))?;
     ensure_dir(dir, 0o755)?;
-    local_file::StagedFile::write(dir, bytes, mode)?.replace(path)?;
+    StagedFile::write(dir, bytes, mode)?.replace(path)?;
     Ok(())
 }
 
@@ -85,10 +76,7 @@ fn atomic_symlink(path: &Path, target: &str) -> Result<()> {
         .parent()
         .ok_or_else(|| Error::new(409, "missing parent"))?;
     ensure_dir(dir, 0o755)?;
-    let tmp = dir.join(format!(
-        ".switcher-link-{}.tmp",
-        local_file::random_hex::<8>()?
-    ));
+    let tmp = dir.join(format!(".switcher-link-{}.tmp", random_hex::<8>()?));
     symlink(target, &tmp)?;
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
@@ -173,16 +161,9 @@ impl InstallPlan {
         Ok(())
     }
 
-    fn lock_and_recover(&self) -> Result<fs::File> {
+    fn lock_and_recover(&self) -> Result<FileLock> {
         ensure_dir(&self.state, 0o700)?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .open(self.state.join("lifecycle.lock"))?;
-        lock.lock()?;
+        let lock = FileLock::lock_exclusive_file(&self.state.join("lifecycle.lock"))?;
         let pending_path = self.state.join("install.pending");
         if let Ok(bytes) = fs::read(&pending_path) {
             if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
@@ -306,11 +287,7 @@ impl InstallPlan {
         let link_fp = json!({"link": target, "sha256": sha256_hex(target.as_bytes())});
         let unit_fp = json!({"file": sha256_hex(&unit_bytes), "mode": 0o644});
         let planned: Vec<(PathBuf, Value)> = std::iter::once((binary.clone(), bin_fp.clone()))
-            .chain(
-                SHIM_NAMES
-                    .into_iter()
-                    .map(|n| (self.shim_dir().join(n), link_fp.clone())),
-            )
+            .chain(Provider::all_shim_names().map(|n| (self.shim_dir().join(n), link_fp.clone())))
             .chain(std::iter::once((unit.clone(), unit_fp.clone())))
             .collect();
         for (path, _) in &planned {
@@ -328,7 +305,7 @@ impl InstallPlan {
         )?;
         atomic_write(&binary, &bytes, 0o755)?;
         files.insert(binary, bin_fp);
-        for name in SHIM_NAMES {
+        for name in Provider::all_shim_names() {
             let p = self.shim_dir().join(name);
             atomic_symlink(&p, &target)?;
             files.insert(p, link_fp.clone());
@@ -448,8 +425,7 @@ impl InstallPlan {
         };
         let mut to_remove = Vec::new();
         let mut suspended = BTreeMap::new();
-        for path in SHIM_NAMES
-            .into_iter()
+        for path in Provider::all_shim_names()
             .map(|n| self.shim_dir().join(n))
             .chain(std::iter::once(
                 self.units.join("default.target.wants/switcher.service"),
@@ -853,10 +829,8 @@ mod tests {
 
     #[test]
     fn install_preflights_conflicts_and_uses_baseline_manifest_schema() {
-        let dir = std::env::temp_dir().join(format!(
-            "switcher-life-reg-{}",
-            local_file::random_hex::<8>().unwrap()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("switcher-life-reg-{}", random_hex::<8>().unwrap()));
         let plan = InstallPlan {
             home: dir.clone(),
             prefix: dir.join(".local"),

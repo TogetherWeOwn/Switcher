@@ -126,7 +126,7 @@ impl SharingManager {
         if !self.enabled {
             return Err(denied("Disabled"));
         }
-        let code = local_file::random_hex::<6>()?;
+        let code = switcher_core::fs_util::random_hex::<6>()?;
         self.pairing = Some(Pairing {
             digest: sha256(&code),
             expires: now.saturating_add(Duration::from_secs(300)),
@@ -148,8 +148,8 @@ impl SharingManager {
         if invite.digest != sha256(code) {
             return Err(denied("InvalidCode"));
         }
-        let token = local_file::random_hex::<32>()?;
-        let id = local_file::random_hex::<16>()?;
+        let token = switcher_core::fs_util::random_hex::<32>()?;
+        let id = switcher_core::fs_util::random_hex::<16>()?;
         self.devices.insert(
             sha256(&token),
             Device {
@@ -248,8 +248,8 @@ impl PhoneHandler {
             return Err(denied("Disabled"));
         }
         let (token, id) = (
-            local_file::random_hex::<32>()?,
-            local_file::random_hex::<16>()?,
+            switcher_core::fs_util::random_hex::<32>()?,
+            switcher_core::fs_util::random_hex::<16>()?,
         );
         self.sessions
             .insert(sha256(&token), (id.clone(), SessionState::Pending));
@@ -851,7 +851,7 @@ mod tests {
         fn new() -> Self {
             let dir = std::env::temp_dir().join(format!(
                 "switcher-peer-{}",
-                local_file::random_hex::<12>().unwrap()
+                switcher_core::fs_util::random_hex::<12>().unwrap()
             ));
             fs::create_dir(&dir).unwrap();
             Self(dir)
