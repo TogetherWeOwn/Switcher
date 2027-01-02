@@ -13,6 +13,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 use switcher_core::launch::{resolve_target, EnvPatch};
+use switcher_core::launch_cache::{read_launch_cache, CachedLaunch};
 use switcher_core::SnapshotReader;
 
 const RESET_JOURNAL: &str = "continuity.reset_attempts.v1";
@@ -67,6 +68,16 @@ pub fn launch_env(
         Err(e) => return Err(format!("cannot inspect Switcher database: {e}")),
         Ok(m) if !m.is_file() => return Err("invalid Switcher database file".into()),
         _ => (),
+    }
+    if let Some(launch) = read_launch_cache(db, p) {
+        let path = match launch {
+            CachedLaunch::Passthrough => return Ok(None),
+            CachedLaunch::ProfileDir(path) => path,
+            CachedLaunch::ManagedHarness(id) => profile_root(db).join(p.as_str()).join(id.as_str()),
+        };
+        let home = checked_profile(path)
+            .ok_or("managed profile directory is invalid, missing or unsafe")?;
+        return profile_patch(p, &home, args, true).map(Some);
     }
     let invalid = |e: StateError| format!("cannot read Switcher selection: {e}");
     let mut reader = SnapshotReader::open(db).map_err(invalid)?;

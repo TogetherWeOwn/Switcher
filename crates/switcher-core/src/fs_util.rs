@@ -81,11 +81,27 @@ pub fn random_hex<const N: usize>() -> io::Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Atomically publish rebuildable data without syncing the file or directory.
+pub fn atomic_write_cache(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing cache parent"))?;
+    let (staged, file) = StagedFile::stage(dir, contents, 0o600)?;
+    drop(file);
+    staged.rename(path)
+}
+
 /// Atomic file publication with explicit `chmod` (immune to restrictive `umask`) and `fsync`.
 pub struct StagedFile(Option<PathBuf>);
 
 impl StagedFile {
     pub fn write(dir: &Path, contents: &[u8], mode: u32) -> io::Result<Self> {
+        let (staged, file) = Self::stage(dir, contents, mode)?;
+        file.sync_all()?;
+        Ok(staged)
+    }
+
+    fn stage(dir: &Path, contents: &[u8], mode: u32) -> io::Result<(Self, File)> {
         let path = dir.join(format!(".switcher-{}.tmp", random_hex::<16>()?));
         let mut file = OpenOptions::new()
             .mode(mode)
@@ -95,18 +111,22 @@ impl StagedFile {
         let staged = Self(Some(path));
         file.set_permissions(Permissions::from_mode(mode))?;
         file.write_all(contents)?;
-        file.sync_all()?;
-        Ok(staged)
+        Ok((staged, file))
     }
 
-    /// Atomically replace `path` with the staged file.
-    pub fn replace(mut self, path: &Path) -> io::Result<()> {
+    fn rename(mut self, path: &Path) -> io::Result<()> {
         let src = self
             .0
             .as_ref()
             .ok_or_else(|| io::Error::other("staged file already consumed"))?;
         fs::rename(src, path)?;
         self.0 = None;
+        Ok(())
+    }
+
+    /// Atomically replace `path` with the staged file.
+    pub fn replace(self, path: &Path) -> io::Result<()> {
+        self.rename(path)?;
         if let Some(parent) = path.parent() {
             if let Ok(dir) = File::open(parent) {
                 let _ = dir.sync_all();

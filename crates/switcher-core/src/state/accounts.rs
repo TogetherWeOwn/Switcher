@@ -139,7 +139,7 @@ impl StateStore {
             PlanTier::Paid(name) if PlanTier::from_label(name).is_proven_paid() => val(name),
             _ => return Err(StateError::Invalid("invalid paid plan")),
         };
-        self.db.transaction(true, |db| {
+        self.write(|db| {
             let rev = next_global_generation(db)?;
             let usage = a.usage.parts();
             let reset = &a.reset_state;
@@ -198,7 +198,7 @@ impl StateStore {
         observation: &[UsageWindow],
         observed_at: Timestamp,
     ) -> Result<bool> {
-        self.db.transaction(true, |db| {
+        self.write(|db| {
             let rows = db.query(
                 "UPDATE accounts SET usage_json=?1, observed_at=?2,
                 last_success_at=?2, stale=0,

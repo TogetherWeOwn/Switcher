@@ -9,7 +9,7 @@ workspace = true
 
 [dependencies]
 libsqlite3-sys = { version = "0.41", features = ["bundled"] }
+libc = "0.2"
 
 [dev-dependencies]
-libc = "0.2"
 proptest.workspace = true

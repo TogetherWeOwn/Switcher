@@ -3,7 +3,7 @@ use super::*;
 impl StateStore {
     /// A persistent change cursor, including deletions and non-policy settings.
     pub fn revision(&self) -> Result<Revision> {
-        let row = self.db.one(
+        let row = self.db().one(
             "SELECT sum(revision) + (SELECT value FROM generation) FROM providers",
             &[],
         )?;
@@ -11,7 +11,7 @@ impl StateStore {
     }
 
     pub fn set_settings(&mut self, values: &[(&str, String)]) -> Result<()> {
-        self.db.transaction(true, |db| {
+        let changed = self.db_mut().transaction(true, |db| {
             let mut changed = false;
             let mut policy = false;
             for (key, value) in values {
@@ -37,12 +37,16 @@ impl StateStore {
             } else if changed {
                 next_global_generation(db)?;
             }
-            Ok(())
-        })
+            Ok(changed)
+        })?;
+        if changed {
+            self.refresh_launch_cache();
+        }
+        Ok(())
     }
 
     pub fn providers(&self) -> Result<Vec<(Provider, bool, Revision)>> {
-        self.db
+        self.db()
             .query(
                 "SELECT provider,hidden,revision FROM providers ORDER BY sort_order",
                 &[],
@@ -53,10 +57,13 @@ impl StateStore {
     }
 
     pub fn set_hidden(&mut self, provider: Provider, hidden: bool) -> Result<()> {
-        self.db.execute(
+        if self.db().execute(
             "UPDATE providers SET hidden=?1,revision=revision+1 WHERE provider=?2 AND hidden<>?1",
             &[flag(hidden), val(provider.as_str())],
-        )?;
+        )? != 0
+        {
+            self.refresh_launch_cache();
+        }
         Ok(())
     }
 
@@ -73,7 +80,7 @@ impl StateStore {
                 "expected a nonempty order without duplicates",
             ));
         }
-        self.db.transaction(true, |db| {
+        self.write(|db| {
             for (index, p) in order.iter().enumerate() {
                 db.execute(
                     "UPDATE providers SET sort_order=?1,revision=revision+1
@@ -87,7 +94,7 @@ impl StateStore {
 
     /// Lookup needs no policy, usage history or binding material.
     pub fn account_identities(&self) -> Result<Vec<(Provider, AccountId, String)>> {
-        self.db
+        self.db()
             .query("SELECT provider,account_id,email FROM accounts", &[])?
             .into_iter()
             .map(|r| {
@@ -101,7 +108,7 @@ impl StateStore {
     }
 
     pub fn account_for_binding(&self, p: Provider, binding: &str) -> Result<Option<AccountId>> {
-        self.db
+        self.db()
             .query(
                 "SELECT account_id FROM accounts WHERE provider=? AND binding_ref=?",
                 &[val(p.as_str()), val(binding)],
@@ -113,7 +120,7 @@ impl StateStore {
 
     /// Change the editable fields together without reading or replacing a binding.
     pub fn save_account_policy(&mut self, a: &AccountRecord, today: EndDate) -> Result<()> {
-        self.db.transaction(true, |db| {
+        self.write(|db| {
             let row = db.one(
                 "SELECT provider,end_date FROM accounts WHERE account_id=? AND account_revision=?",
                 &[val(a.id.as_str()), val(a.account_revision.0)],

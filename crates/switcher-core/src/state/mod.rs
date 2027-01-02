@@ -2,6 +2,7 @@ mod accounts;
 mod management;
 use crate::domain::*;
 use crate::fs_util::{FileLock, O_NOFOLLOW};
+use crate::launch_cache::{self, CachedLaunch, LaunchPayload, StampFiles};
 use crate::policy::*;
 use crate::sqlite::{self, Connection};
 use std::collections::BTreeMap;
@@ -126,7 +127,9 @@ fn bump(db: &Connection, p: Provider) -> Result<()> {
 
 pub struct StateStore {
     path: std::path::PathBuf,
-    db: Connection,
+    db: Option<Connection>,
+    stamp_files: StampFiles,
+    last_launch_payload: Option<LaunchPayload>,
     _writer_lock: FileLock,
 }
 
@@ -146,26 +149,54 @@ impl StateStore {
                     std::fs::TryLockError::Error(e) => StateError::Io(e),
                 }
             })?;
-        OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
             .custom_flags(O_NOFOLLOW)
-            .open(path)?
-            .set_permissions(Permissions::from_mode(0o600))?;
+            .open(path)?;
+        file.set_permissions(Permissions::from_mode(0o600))?;
         let mut db = Connection::open(path, false)?;
         if db.one("PRAGMA journal_mode=WAL", &[])?.required(0)? != "wal" {
             return Err(StateError::Invalid("WAL unavailable"));
         }
         db.query("PRAGMA foreign_keys=ON", &[])?;
         db.transaction(true, migrate)?;
-        Ok(Self {
-            db,
+        // A newly migrated user_version may still be visible only in the WAL.
+        let _ = db.query("PRAGMA wal_checkpoint(PASSIVE)", &[]);
+        let mut store = Self {
+            db: Some(db),
+            stamp_files: StampFiles::writer(file, path),
+            last_launch_payload: None,
             path: path.into(),
             _writer_lock: lock,
-        })
+        };
+        store.refresh_launch_cache();
+        Ok(store)
+    }
+
+    fn db(&self) -> &Connection {
+        self.db.as_ref().expect("connection is present until drop")
+    }
+
+    fn db_mut(&mut self) -> &mut Connection {
+        self.db.as_mut().expect("connection is present until drop")
+    }
+
+    fn refresh_launch_cache(&mut self) {
+        self.last_launch_payload =
+            LaunchPayload::refresh(&self.path, &self.stamp_files, || launch_payload(self.db()));
+        if self.last_launch_payload.is_none() {
+            launch_cache::invalidate(&self.path);
+        }
+    }
+
+    fn write<T>(&mut self, action: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let result = self.db_mut().transaction(true, action)?;
+        self.refresh_launch_cache();
+        Ok(result)
     }
 
     pub fn path(&self) -> &Path {
@@ -173,7 +204,7 @@ impl StateStore {
     }
     pub fn binding(&self, id: &AccountId) -> Result<Option<String>> {
         Ok(self
-            .db
+            .db()
             .one(
                 "SELECT binding_ref FROM accounts WHERE account_id=?",
                 &[val(id.as_str())],
@@ -183,7 +214,7 @@ impl StateStore {
     }
 
     pub fn get_settings(&self) -> Result<BTreeMap<String, String>> {
-        settings(&self.db)
+        settings(self.db())
     }
 
     pub fn set_setting(&mut self, key: &str, value: impl ToString) -> Result<()> {
@@ -191,7 +222,7 @@ impl StateStore {
     }
 
     pub fn load_provider_state(&mut self, p: Provider) -> Result<ProviderPolicyState> {
-        self.db.transaction(false, |db| accounts::load(db, p))
+        self.db_mut().transaction(false, |db| accounts::load(db, p))
     }
 
     pub fn remove_account(
@@ -220,7 +251,7 @@ impl StateStore {
         now: Timestamp,
         ends: &LocalDayEnds,
     ) -> Result<()> {
-        self.db.transaction(true, |db| {
+        self.write(|db| {
             let row = db.one(
                 "SELECT provider,inactive FROM accounts WHERE account_id=?",
                 &[val(id.as_str())],
@@ -274,7 +305,7 @@ impl StateStore {
             SelectionIntent::Manual { hold_until } => (true, hold_until),
             SelectionIntent::Automatic => (false, None),
         };
-        self.db.transaction(true, |db| {
+        self.write(|db| {
             let current = check_revision(db, p, expected)?;
             if current.active.as_ref() == Some(next)
                 && current.hand_picked.is_some() == hand_pick
@@ -293,7 +324,7 @@ impl StateStore {
         next: &AccountId,
         cooldown_until: Timestamp,
     ) -> Result<Revision> {
-        self.db.transaction(true, |db| {
+        self.write(|db| {
             let previous = check_revision(db, p, expected)?.active;
             let revision = select(db, p, expected, next, false, None)?;
             if let Some(from) = previous.filter(|from| from != next) {
@@ -304,6 +335,18 @@ impl StateStore {
             }
             Ok(revision)
         })
+    }
+}
+
+impl Drop for StateStore {
+    fn drop(&mut self) {
+        // Close/checkpoint while still holding the writer lock.
+        drop(self.db.take());
+        if let Some(payload) = &mut self.last_launch_payload {
+            if payload.after_close(&self.path, &self.stamp_files).is_none() {
+                launch_cache::invalidate(&self.path);
+            }
+        }
     }
 }
 
@@ -411,6 +454,39 @@ pub struct LaunchSnapshot {
     pub selection: SelectionSnapshot,
 }
 
+const LAUNCH_QUERY: &str = "SELECT p.active_account_id,p.hand_picked_account_id,p.revision,
+            a.binding_ref,a.native_account_id,a.manual_hold_until,
+            (SELECT value FROM settings WHERE key='handed_back'),
+            (SELECT value FROM settings WHERE key='codex.managed'),
+            (SELECT value FROM settings WHERE key='agy.mode'), p.provider
+            FROM providers p LEFT JOIN accounts a
+            ON p.provider=a.provider AND p.active_account_id=a.account_id";
+
+fn launch_flags(row: &sqlite::Row) -> (bool, bool, AntigravityMode) {
+    (
+        row.text(6) == Some("true"),
+        row.text(7) != Some("false"),
+        AntigravityMode::from_setting(row.text(8)),
+    )
+}
+
+fn launch_payload(db: &Connection) -> Option<LaunchPayload> {
+    let rows = db.query(LAUNCH_QUERY, &[]).ok()?;
+    let (handed_back, codex_managed, agy_mode) = launch_flags(rows.first()?);
+    let slots = Provider::ALL.map(|p| {
+        let row = rows.iter().find(|r| r.text(9) == Some(p.as_str()))?;
+        let selection = selection_from_row(row, p).ok()?;
+        match selection.active {
+            None => Some(CachedLaunch::Passthrough),
+            Some(id) => CachedLaunch::from_binding(p, &id, selection.binding_ref.as_deref()?),
+        }
+    });
+    LaunchPayload::new(
+        [handed_back, codex_managed, agy_mode.allows_multi_switch()],
+        slots,
+    )
+}
+
 pub struct SnapshotReader(Connection);
 
 impl SnapshotReader {
@@ -437,20 +513,14 @@ impl SnapshotReader {
     /// One SQLite statement keeps routing flags and the selection in the same snapshot.
     pub fn read_launch_snapshot(&mut self, p: Provider) -> Result<LaunchSnapshot> {
         let row = self.0.one(
-            "SELECT p.active_account_id,p.hand_picked_account_id,p.revision,
-            a.binding_ref,a.native_account_id,a.manual_hold_until,
-            (SELECT value FROM settings WHERE key='handed_back'),
-            (SELECT value FROM settings WHERE key='codex.managed'),
-            (SELECT value FROM settings WHERE key='agy.mode')
-            FROM providers p LEFT JOIN accounts a
-            ON p.provider=a.provider AND p.active_account_id=a.account_id
-            WHERE p.provider=?",
+            &format!("{LAUNCH_QUERY} WHERE p.provider=?"),
             &[val(p.as_str())],
         )?;
+        let (handed_back, codex_managed, agy_mode) = launch_flags(&row);
         Ok(LaunchSnapshot {
-            handed_back: row.text(6) == Some("true"),
-            codex_managed: row.text(7) != Some("false"),
-            agy_mode: AntigravityMode::from_setting(row.text(8)),
+            handed_back,
+            codex_managed,
+            agy_mode,
             selection: selection_from_row(&row, p)?,
         })
     }
