@@ -164,13 +164,11 @@ impl InstallPlan {
         if v["schema"].as_u64() != Some(1) {
             return Err(Error::new(409, "invalid lifecycle record"));
         }
-        if let Some(layout) = v.get("layout") {
-            if layout != &self.layout() {
-                return Err(Error::new(
-                    409,
-                    "lifecycle record belongs to a different installation",
-                ));
-            }
+        if v.get("layout") != Some(&self.layout()) {
+            return Err(Error::new(
+                409,
+                "lifecycle record belongs to a different installation",
+            ));
         }
         Ok(())
     }
@@ -215,9 +213,13 @@ impl InstallPlan {
                                 self.save_manifest(&files)?;
                             } else if fingerprint(&bin).ok().as_ref() == Some(old_fp)
                                 && fingerprint(&bak).ok().as_ref() == Some(old_fp)
-                                && !files.contains_key(&bak)
                             {
-                                let _ = fs::remove_file(&bak);
+                                if let Some(slot) = files.get_mut(&bak) {
+                                    *slot = old_fp.clone();
+                                    self.save_manifest(&files)?;
+                                } else {
+                                    let _ = fs::remove_file(&bak);
+                                }
                             }
                         }
                     }
@@ -346,6 +348,12 @@ impl InstallPlan {
         let Some(files) = self.load_manifest()? else {
             return Ok(Vec::new());
         };
+        let hb_path = self.state.join("hand-back.json");
+        if let Ok(bytes) = fs::read(&hb_path) {
+            let v: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| Error::new(409, "invalid hand-back record"))?;
+            self.check_layout(&v)?;
+        }
         let mut preserved = Vec::new();
         for (path, expected) in &files {
             let current = fingerprint(path)?;
@@ -355,7 +363,7 @@ impl InstallPlan {
                 preserved.push(path.clone());
             }
         }
-        let _ = fs::remove_file(self.state.join("hand-back.json"));
+        let _ = fs::remove_file(hb_path);
         let _ = fs::remove_file(self.state.join("install.json"));
         if use_systemd {
             let _ = systemctl(&["stop", "switcher.service"]);
@@ -434,6 +442,22 @@ impl InstallPlan {
         let Some(mut files) = self.load_manifest()? else {
             return Err(Error::new(409, "Switcher is not installed"));
         };
+        let mut to_remove = Vec::new();
+        let mut suspended = BTreeMap::new();
+        for path in SHIM_NAMES
+            .into_iter()
+            .map(|n| self.shim_dir().join(n))
+            .chain(std::iter::once(
+                self.units.join("default.target.wants/switcher.service"),
+            ))
+        {
+            if let Some(expected) = files.get(&path) {
+                if &fingerprint(&path)? == expected {
+                    suspended.insert(path.to_string_lossy().into_owned(), expected.clone());
+                    to_remove.push(path);
+                }
+            }
+        }
         let config_path = codex_home.join("config.toml");
         let orig_cfg = fs::read(&config_path).ok().and_then(|bytes| {
             let mode = fs::metadata(&config_path).ok()?.permissions().mode() & 0o777;
@@ -481,17 +505,21 @@ impl InstallPlan {
                     .ok()
                     .filter(|b| !b.is_empty())
                 {
-                    let res = OpenOptions::new()
+                    let auth_path = codex_home.join("auth.json");
+                    let mut f = match OpenOptions::new()
                         .create_new(true)
                         .write(true)
                         .mode(0o600)
-                        .open(codex_home.join("auth.json"))
-                        .and_then(|mut f| {
-                            f.write_all(&bytes)?;
-                            f.sync_all()
-                        });
-                    if let Err(e) = res {
-                        let _ = fs::remove_file(codex_home.join("auth.json"));
+                        .open(&auth_path)
+                    {
+                        Ok(f) => f,
+                        Err(e) => {
+                            rollback_cfg();
+                            return Err(e.into());
+                        }
+                    };
+                    if let Err(e) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
+                        let _ = fs::remove_file(&auth_path);
                         rollback_cfg();
                         return Err(e.into());
                     }
@@ -502,22 +530,6 @@ impl InstallPlan {
                 }
             }
         };
-        let mut to_remove = Vec::new();
-        let mut suspended = BTreeMap::new();
-        for path in SHIM_NAMES
-            .into_iter()
-            .map(|n| self.shim_dir().join(n))
-            .chain(std::iter::once(
-                self.units.join("default.target.wants/switcher.service"),
-            ))
-        {
-            if let Some(expected) = files.get(&path) {
-                if &fingerprint(&path)? == expected {
-                    suspended.insert(path.to_string_lossy().into_owned(), expected.clone());
-                    to_remove.push(path);
-                }
-            }
-        }
         let write_marker = atomic_write(
             &marker,
             &serde_json::to_vec(&json!({
@@ -539,7 +551,14 @@ impl InstallPlan {
             return Err(e);
         }
         for path in to_remove {
-            let _ = fs::remove_file(&path);
+            match fs::remove_file(&path) {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => {
+                    let _ = self.save_manifest(&files);
+                    return Err(e.into());
+                }
+            }
             files.remove(&path);
         }
         self.save_manifest(&files)?;
@@ -586,8 +605,9 @@ impl InstallPlan {
                 }
             }
         }
-        let _ = fs::remove_file(marker);
-        self.save_manifest(&files)
+        self.save_manifest(&files)?;
+        fs::remove_file(marker)?;
+        Ok(())
     }
 
     fn update(&self, dir: &Path, key_path: &Path, install: bool) -> Result<Value> {
