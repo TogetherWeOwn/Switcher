@@ -15,9 +15,29 @@ static LOGIN: LazyLock<String> = LazyLock::new(|| enrollment(include_str!("../as
 const HTML: &str = "text/html; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
 const JS: &str = "text/javascript; charset=utf-8";
-const ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <rect width="32" height="32" rx="9" fill="#6554cf"/>
-  <path d="M7 11h18l-5-5M25 21H7l5 5" fill="none" stroke="white" stroke-width="2.5" stroke-linejoin="round"/>
+const ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#22332b"/>
+      <stop offset="1" stop-color="#0a120e"/>
+    </linearGradient>
+    <linearGradient id="tr" gradientUnits="userSpaceOnUse" x1="30" y1="22" x2="62" y2="80">
+      <stop offset="0" stop-color="#d4f76e"/>
+      <stop offset=".5" stop-color="#43dc8d"/>
+      <stop offset="1" stop-color="#10a89a"/>
+    </linearGradient>
+    <mask id="cut" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="100">
+      <rect width="100" height="100" fill="#fff"/>
+      <circle cx="68" cy="28" r="13.4" fill="#000"/>
+    </mask>
+  </defs>
+  <rect width="48" height="48" rx="11" fill="url(#bg)"/>
+  <rect x=".5" y=".5" width="47" height="47" rx="10.5" fill="none" stroke="#fff" stroke-opacity=".12"/>
+  <g transform="translate(24 24) scale(.5) translate(-52.9 -47.1)">
+    <path d="M68 28H44A11 11 0 0 0 44 50H56A11 11 0 0 1 56 72H32" fill="none"
+      stroke="url(#tr)" stroke-width="10.5" stroke-linecap="round" stroke-linejoin="round" mask="url(#cut)"/>
+    <circle cx="68" cy="28" r="11" fill="#f4fff8"/>
+  </g>
 </svg>"##;
 
 /// Authoritative route-to-asset manifest shared by HTTP routing, tests, and static checks.
