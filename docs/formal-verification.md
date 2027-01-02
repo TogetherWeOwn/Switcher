@@ -11,11 +11,11 @@ Each high-stakes subsystem has one project-local verification skill under `.agen
 | Account selection and policy | [verify-account-selection](../.agents/skills/verify-account-selection/SKILL.md) | 120 | 10 / 19 | `TypeOK`, `HandPickMatchesActive`, `ManualHoldRespected`, `NoDeadlock` | `ActiveAccountHealthy`, `NoDeletedAccountResurrection`, `NoStaleObsAfterFailover`, `EventuallySwitchesWhenEligible` |
 | Banked reset journal | [verify-reset-journal](../.agents/skills/verify-reset-journal/SKILL.md) | 281 | 10 / 19 | `TypeOK`, `TerminalReceiptImmutable`, `SameKeyNeverDoubleConsumes`, `NoDeadlock` | `AtMostOnceConsumePerNativeCredit`, `NoConsumeAfterAccountRemovedOrHandedBack`, `PendingReservationEventuallyResolves` |
 | Enrollment and profile isolation | [verify-enrollment-profile](../.agents/skills/verify-enrollment-profile/SKILL.md) | 123 | 14 / 18 | `TypeOK`, `NoCancelledOrStaleCommit`, `SimulatedNeverReplacesManaged`, `NoDeadlock` | `SingleProfileWriter`, `ProfileMatchesCommittedIdentity`, `FailedSimulatedConversionRetryable` |
-| Lifecycle and hand-back | [verify-lifecycle-handback](../.agents/skills/verify-lifecycle-handback/SKILL.md) | 555 | 6 / 7 (bug paths) | `TypeOK`, `NoNonOwnedOverwrite`, `NoDeadlock` | `AuthJsonNeverPartialPreserved`, `HandBackFsSqliteAgreement`, `CrashRecoveryConverges` |
+| Lifecycle and hand-back | [verify-lifecycle-handback](../.agents/skills/verify-lifecycle-handback/SKILL.md) | 567 | 6 / 7 (bug paths) | `TypeOK`, `NoNonOwnedOverwrite`, `NoDeadlock` | `AuthJsonNeverPartialPreserved`, `HandBackFsSqliteAgreement`, `CrashRecoveryConverges` |
 | Control auth and remote pairing | [verify-control-remote-auth](../.agents/skills/verify-control-remote-auth/SKILL.md) | 34 | 17 / 18 | `TypeOK`, `SyncRevokedRequestRejected`, `NoDeadlock` | `TailnetDisableBlocksTailnetDevice`, `RevokedSessionNeverCommits`, `NoOrphanedPeerOnTimeout`, `PhoneKeepsTokenOnStaleAccount`, `UseHostEventuallyReachesHost` |
 | Usage accounting and forecasting | [verify-usage-accounting](../.agents/skills/verify-usage-accounting/SKILL.md) | 85 | 12 / 13 | `TypeOK`, `SameDeviceRescanIdempotent`, `NoDeadlock` | `PoolForecastRequiresAllActiveObserved`, `FinalStreamingUsagePreserved`, `ExactOnceAcrossDeviceRename`, `AllWrittenRecordsEventuallyIngested` |
 
-Total across all six subsystems: 1,198 distinct model states checked, 21 holding rules verified (each also proven able to fail under a scratch mutation of its guard), and 22 findings (16 safety, 6 liveness).
+Total across all six subsystems: 1,210 distinct model states checked, 21 holding rules verified (each also proven able to fail under a scratch mutation of its guard), and 22 findings (16 safety, 6 liveness).
 
 ## Empirical counterexample replays
 
@@ -296,7 +296,7 @@ stateDiagram-v2
 
 ### 4. Lifecycle and hand-back
 
-TLC reaches 555 distinct states after modeling the dedicated `lib/switcher/switcher-shim` binary added in commit `ffa7e11`. Because 555 states exceeds the `/statechart` 500-state full-chart budget, `/statechart` checks all six rules and draws the bug paths below.
+TLC reaches 567 distinct states after modeling the dedicated `lib/switcher/switcher-shim` binary added in commit `ffa7e11`. Because 567 states exceeds the `/statechart` 500-state full-chart budget, `/statechart` checks all six rules and draws the bug paths below.
 
 ```mermaid
 ---
@@ -527,7 +527,7 @@ Each skill's holding invariants were checked against both the faithful model (al
 1. `verify-account-selection`: removing the `hold` guard in `ObserveA1Reserve` violated `ManualHoldRespected`.
 2. `verify-reset-journal`: allowing re-reservation of a terminal receipt violated `SameKeyNeverDoubleConsumes`.
 3. `verify-enrollment-profile`: allowing simulated completion on a managed binding violated `SimulatedNeverReplacesManaged`.
-4. `verify-lifecycle-handback`: omitting `shimBin` from `PlanInstall`'s preflight check or allowing `UnlinkOwned` to delete a user-replaced `shimBin` violated `NoNonOwnedOverwrite`.
+4. `verify-lifecycle-handback`: omitting `shimBin` from `PlanInstall`'s preflight check, `RecoverFile`'s fingerprint check during `retryInstall`, or `UnlinkOwned`'s fingerprint check violated `NoNonOwnedOverwrite`.
 5. `verify-control-remote-auth`: accepting a synchronous request after revocation violated `SyncRevokedRequestRejected`.
 6. `verify-usage-accounting`: incrementing `localRows` on a cached same-device rescan violated `SameDeviceRescanIdempotent`.
 

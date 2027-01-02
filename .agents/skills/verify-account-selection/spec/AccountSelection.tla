@@ -6,9 +6,9 @@ EXTENDS Naturals
  * failover, and observation-driven switching policy.
  *
  * Code covered (sync commit 99e6ae7807d659045b292a67474ac86b6ebd484c):
- *   - crates/switcher-core/src/state/mod.rs (remove_account, set_inactive,
- *       change_status, commit_selection, commit_auto_switch, select,
- *       read_launch_snapshot)
+ *   - crates/switcher-core/src/state/mod.rs (remove_account,
+ *       change_status [removal branch], commit_selection, commit_auto_switch,
+ *       select, read_launch_snapshot)
  *   - crates/switcher-core/src/state/accounts.rs (upsert_account, record_observation)
  *   - crates/switcher-core/src/state/upsert.sql
  *   - crates/switcher-core/src/policy.rs (decide_on_observation, select_failover)

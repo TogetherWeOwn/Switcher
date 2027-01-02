@@ -25,7 +25,7 @@ This skill model-checks Switcher's HTTP authentication, session and phone revoca
 - Sync commit: `99e6ae7807d659045b292a67474ac86b6ebd484c`
 - Covered files and functions:
   - `crates/switcher-control/src/http.rs`: `Server::authenticate`, `RequestAuth` (`preflight`, `verify_before_dispatch`, lines 359-382), `receive` (pre-dispatch auth recheck and deferred job execution, lines 491-511), `serve` (`switcher-scheduler` loop, lines 539-549), `send_json` (`PEER_TIMEOUT` 2-second peer timeout, lines 656, 661-676, 707-717)
-  - `crates/switcher-control/src/remote.rs`: `SharingManager` (`Device`, `discoverable`, `pair`, `authorize`), `PhoneHandler`, `PhoneRoute` (`parse_phone_route`), `ClientState::health`, `PeerClient::pair`, `Service::phone_request`, `Service::pair_device`, `Service::peer_request`, `Service::sharing`
+  - `crates/switcher-control/src/remote.rs`: `SharingManager` (`Device`, `discoverable`, `pair`, `authorize`), `PhoneHandler`, `ClientState::health`, `PeerClient::pair`, `Service::phone_request`, `Service::pair_device`, `Service::peer_request`, `Service::sharing`
   - `crates/switcher-web/assets/phone.js`: `request`, `failure` (lines 58-91)
 
 Check whether your change touches covered code:

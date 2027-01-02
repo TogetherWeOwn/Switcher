@@ -40,7 +40,7 @@ UserEdit ==
     /\ s.user = "none" /\ s.config = "clean"
     /\ (pc /= "retryInstall" \/ ~s.sql)
     /\ (pc /= "handed" \/ s.backup = "clean")
-    /\ \E p \in (IF pc = "ready" THEN Paths ELSE {"shim"}) :
+    /\ \E p \in (IF pc = "ready" THEN Paths ELSE IF pc = "retryInstall" THEN {"shimBin", "shim"} ELSE {"shim"}) :
            s' = [s EXCEPT !.disk[p] = "user", !.user = p]
     /\ UNCHANGED pc
 

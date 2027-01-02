@@ -10,8 +10,8 @@ EXTENDS Naturals
  *   - crates/switcher-control/src/http.rs (RequestAuth, receive, authenticate,
  *       serve, send_json, deferred job execution lines 491-511, scheduler lines 539-549)
  *   - crates/switcher-control/src/remote.rs (SharingManager, PhoneHandler,
- *       PhoneRoute, ClientState::health, PeerClient::pair, phone_request,
- *       pair_device, peer_request, sharing)
+ *       ClientState::health, PeerClient::pair, phone_request, pair_device,
+ *       peer_request, sharing)
  *   - crates/switcher-web/assets/phone.js (request, failure lines 58-91)
  *)
 
