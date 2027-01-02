@@ -305,6 +305,13 @@ def check_r05_unsafe_boundary(root: pathlib.Path, today: datetime.date) -> list[
                         f"missing `#![forbid(unsafe_code)]` at crate root of {required}",
                     )
                 )
+    pure_core_files = {
+        "crates/switcher-core/src/domain.rs",
+        "crates/switcher-core/src/policy.rs",
+        "crates/switcher-core/src/state/mod.rs",
+        "crates/switcher-core/src/state/accounts.rs",
+        "crates/switcher-core/src/state/management.rs",
+    }
     for path in rust_src_files(root):
         rel = path.relative_to(root).as_posix()
         if rel == "crates/switcher-core/src/sqlite.rs":
@@ -314,6 +321,19 @@ def check_r05_unsafe_boundary(root: pathlib.Path, today: datetime.date) -> list[
         prod, _ = split_prod_and_test_lines(raw)
         for idx, line in prod:
             code = line.split("//", 1)[0]
+            if (
+                rel in pure_core_files
+                and re.search(r"\bunsafe\b", code)
+                and not has_valid_exception(all_lines, idx, today)
+            ):
+                violations.append(
+                    Violation(
+                        "R05-unsafe-boundary",
+                        rel,
+                        idx,
+                        f"`unsafe` is disallowed in pure core module {rel}; keep FFI confined to sqlite.rs/launch.rs or use SQLite/std APIs",
+                    )
+                )
             if re.search(r"\bunsafe\s+impl\s+(Send|Sync)\b", code) and not has_valid_exception(
                 all_lines, idx, today
             ):

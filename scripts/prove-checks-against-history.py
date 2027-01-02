@@ -199,6 +199,16 @@ def main() -> int:
         )
         all_ok &= prove_mutation(
             tmp,
+            "R05-unsafe-boundary",
+            "crates/switcher-core/src/policy.rs:1:",
+            "introducing unsafe block in pure domain policy.rs",
+            lambda d: (d / "crates/switcher-core/src/policy.rs").write_text(
+                "fn bad_ffi() { unsafe {} }\n"
+                + (d / "crates/switcher-core/src/policy.rs").read_text()
+            ),
+        )
+        all_ok &= prove_mutation(
+            tmp,
             "R06-disallowed-allow-scope",
             "crates/switcher-control/src/adapters.rs:1:",
             "adding unscoped #[allow(clippy::disallowed_methods)] in adapters.rs",
