@@ -327,16 +327,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "switcher-continuity"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "switcher-contract",
- "switcher-domain",
- "switcher-state",
-]
-
-[[package]]
 name = "switcher-contract"
 version = "0.1.0"
 
@@ -349,8 +339,6 @@ dependencies = [
  "libc",
  "serde_json",
  "sha2",
- "switcher-continuity",
- "switcher-desktop",
  "switcher-domain",
  "switcher-harness-antigravity",
  "switcher-harness-claude",
@@ -358,20 +346,9 @@ dependencies = [
  "switcher-harness-providers",
  "switcher-launch",
  "switcher-lifecycle",
- "switcher-linux",
- "switcher-remote",
  "switcher-state",
  "switcher-usage",
  "switcher-web",
-]
-
-[[package]]
-name = "switcher-desktop"
-version = "0.1.0"
-dependencies = [
- "libc",
- "serde_json",
- "switcher-domain",
 ]
 
 [[package]]
@@ -437,28 +414,6 @@ dependencies = [
  "sha2",
  "switcher-domain",
  "switcher-harness-codex",
-]
-
-[[package]]
-name = "switcher-linux"
-version = "0.1.0"
-dependencies = [
- "libc",
- "serde",
- "serde_json",
- "switcher-domain",
- "switcher-state",
-]
-
-[[package]]
-name = "switcher-remote"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "sha2",
- "switcher-control",
- "switcher-domain",
- "switcher-state",
 ]
 
 [[package]]

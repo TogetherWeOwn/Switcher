@@ -465,10 +465,6 @@ fn receive(socket: &TcpStream, server: &Server) -> Result<Response> {
 
 pub fn serve(listener: TcpListener, mut service: Service, token: LocalToken) -> io::Result<()> {
     check_address(listener.local_addr()?)?;
-    service
-        .awake
-        .restore_after_update(&mut service.store)
-        .map_err(io::Error::other)?;
     let password = service
         .store
         .get_settings()
