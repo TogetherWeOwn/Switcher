@@ -42,12 +42,13 @@ static inline long call(long nr, long a, long b, long c, long d, long e) {
 #error "switcher-shim requires x86_64 or aarch64 Linux"
 #endif
 
-static long metadata(int fd, const char *path, int flags, struct statx *st) {
+// Share the syscall sequences to keep the static shim within two pages.
+static __attribute__((noinline)) long metadata(int fd, const char *path, int flags, struct statx *st) {
     return call(SYS_statx, fd, (long)path, flags, STATX_BASIC_STATS, (long)st);
 }
 
-static long open_read(const char *path, int flags) {
-    return call(SYS_openat, AT_FDCWD, (long)path, O_RDONLY | O_CLOEXEC | flags, 0, 0);
+static __attribute__((noinline)) long open_read(int dirfd, const char *path, int flags) {
+    return call(SYS_openat, dirfd, (long)path, O_RDONLY | O_CLOEXEC | flags, 0, 0);
 }
 
 static void close_fd(int fd) {
@@ -112,7 +113,14 @@ static bool switcher_path(char *out, bool adjacent) {
 // The original argument and environment vectors are never modified, even
 // when execve fails after the complete replacement environment was built.
 struct identity { uint64_t dev, ino; };
+// Keep keys with the same initial contiguous for scan_env.
+enum env_key {
+    ENV_PATH, ENV_HOME, ENV_STATE, ENV_DB, ENV_TARGET, ENV_ROOT,
+    ENV_CODEX, ENV_CLAUDE, ENV_SECURE, ENV_COUNT
+};
+struct env_view { const char *value[ENV_COUNT]; };
 struct ctx {
+    struct env_view env;
     char **argv, **orig_envp;
     struct identity self, control;
 };
@@ -144,12 +152,36 @@ static const char *after_key(const char *s, const char *key) {
     return !*key && (*s == '=' || !*s) ? s : NULL;
 }
 
-static const char *env(const struct ctx *ctx, const char *key) {
-    for (char **p = ctx->orig_envp; *p; ++p) {
-        const char *end = after_key(*p, key);
-        if (end && *end == '=') return end + 1;
+static size_t scan_env(struct ctx *ctx) {
+    static const char *const keys[ENV_COUNT] = {
+        [ENV_PATH] = "PATH", [ENV_HOME] = "HOME", [ENV_STATE] = "XDG_STATE_HOME",
+        [ENV_DB] = "SWITCHER_STATE_DB", [ENV_TARGET] = "SWITCHER_SHIM_TARGET",
+        [ENV_ROOT] = "SWITCHER_PROFILE_ROOT", [ENV_CODEX] = "CODEX_HOME",
+        [ENV_CLAUDE] = "CLAUDE_CONFIG_DIR", [ENV_SECURE] = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
+    };
+    size_t n = 0;
+    while (ctx->orig_envp[n]) {
+        if (n == 4096) fallback(ctx);
+        const char *entry = ctx->orig_envp[n++];
+        size_t i;
+        switch (*entry) {
+            case 'P': i = ENV_PATH; break;
+            case 'H': i = ENV_HOME; break;
+            case 'X': i = ENV_STATE; break;
+            case 'S': i = ENV_DB; break;
+            case 'C': i = ENV_CODEX; break;
+            default: continue;
+        }
+        for (; i < ENV_COUNT && *keys[i] == *entry; ++i) {
+            if (ctx->env.value[i]) continue; // First assignment wins.
+            const char *end = after_key(entry, keys[i]);
+            if (end && *end == '=') {
+                ctx->env.value[i] = end + 1;
+                break;
+            }
+        }
     }
-    return NULL;
+    return n;
 }
 
 // Order, provider IDs and auth overrides mirror switcher-core/domain.rs.
@@ -203,7 +235,7 @@ static bool executable(const struct ctx *ctx, const char *path, struct statx *st
 
 // Leave path::absolute normalization and unusual PATH entries to Rust.
 static const char *search_path(const struct ctx *ctx) {
-    const char *path = env(ctx, "PATH");
+    const char *path = ctx->env.value[ENV_PATH];
     if (!path) return "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
     for (const char *p = path;; ++p) {
         if (*p != '/') fallback(ctx);
@@ -239,7 +271,7 @@ static bool space(char c) {
 // including a shim. Do not recursively interpret another script.
 static bool script_loops(const struct ctx *ctx, const char *path) {
     char buf[257];
-    int fd = open_read(path, O_NONBLOCK);
+    int fd = open_read(AT_FDCWD, path, O_NONBLOCK);
     if (fd < 0) fallback(ctx);
     size_t n = 0;
     while (n < 256) {
@@ -339,11 +371,10 @@ static uint64_t le64(const byte *p) {
     return value;
 }
 
-static int open_file(const struct ctx *ctx, const char *path, struct statx *st, size_t minimum) {
-    int fd = open_read(path, O_NOFOLLOW | O_NONBLOCK);
+// One-shot descriptors stay open until execve (all use O_CLOEXEC).
+static void check_file(const struct ctx *ctx, int fd, struct statx *st, size_t minimum) {
     if (fd < 0 || metadata(fd, "", AT_EMPTY_PATH, st)
         || !S_ISREG(st->stx_mode) || st->stx_size < minimum) fallback(ctx);
-    return fd;
 }
 
 static void read_exact(const struct ctx *ctx, int fd, byte *bytes, size_t size) {
@@ -353,12 +384,12 @@ static void read_exact(const struct ctx *ctx, int fd, byte *bytes, size_t size) 
         bytes += n;
         size -= n;
     }
-    close_fd(fd);
 }
 
-static size_t read_cache(const struct ctx *ctx, const char *path, uint32_t owner, byte *cache) {
+static size_t read_cache(const struct ctx *ctx, int dirfd, const char *path, uint32_t owner, byte *cache) {
     struct statx st;
-    int fd = open_file(ctx, path, &st, POOL);
+    int fd = open_read(dirfd, path, O_NOFOLLOW | O_NONBLOCK);
+    check_file(ctx, fd, &st, POOL);
     size_t size = st.stx_size;
     if (st.stx_uid != owner || (st.stx_mode & 0022) || size > LIMIT) fallback(ctx);
     read_exact(ctx, fd, cache, size);
@@ -370,13 +401,16 @@ static size_t read_cache(const struct ctx *ctx, const char *path, uint32_t owner
     return size;
 }
 
-static void check_stamp(const struct ctx *ctx, char *db, size_t len,
-                        uint32_t owner, const byte *cache) {
+static size_t check_stamp(const struct ctx *ctx, int dirfd, int fd, char *base, char *suffix,
+                          byte *cache) {
     struct statx st;
     byte hdr[100];
-    int fd = open_file(ctx, db, &st, sizeof(hdr));
+    check_file(ctx, fd, &st, sizeof(hdr));
+    size_t size = read_cache(ctx, dirfd, base, st.stx_uid, cache);
+    // Only the SQLite header is needed. Suppress sequential readahead on cold launches.
+    call(SYS_fadvise64, fd, 0, 0, POSIX_FADV_RANDOM, 0);
     read_exact(ctx, fd, hdr, sizeof(hdr));
-    if (st.stx_uid != owner || device(&st) != le64(cache + 16)
+    if (device(&st) != le64(cache + 16)
         || st.stx_ino != le64(cache + 24) || st.stx_size != le64(cache + 32)
         || (uint64_t)st.stx_mtime.tv_sec != le64(cache + 40)
         || st.stx_mtime.tv_nsec != le64(cache + 48)
@@ -388,27 +422,30 @@ static void check_stamp(const struct ctx *ctx, char *db, size_t len,
         || le64(cache + 92)) fallback(ctx);
 
     uint32_t mode = le32(cache + 100);
-    append(ctx, db, len, "-shm");
+    byte shm[96];
+    copy(suffix, "-shm", 4);
     if (mode == 0) {
         for (size_t i = 104; i < FLAGS; ++i)
             if (cache[i]) fallback(ctx);
-        if (metadata(AT_FDCWD, db, AT_SYMLINK_NOFOLLOW, &st) != -ENOENT) fallback(ctx);
-        append(ctx, db, len, "-wal");
-        long rc = metadata(AT_FDCWD, db, AT_SYMLINK_NOFOLLOW, &st);
-        if (rc != -ENOENT && (rc || !S_ISREG(st.stx_mode) || st.stx_size)) fallback(ctx);
+        if (metadata(dirfd, base, AT_SYMLINK_NOFOLLOW, &st) != -ENOENT) fallback(ctx);
     } else if (mode == 1) {
-        byte shm[96];
-        fd = open_file(ctx, db, &st, sizeof(shm));
+        fd = open_read(dirfd, base, O_NOFOLLOW | O_NONBLOCK);
+        check_file(ctx, fd, &st, sizeof(shm));
         if (st.stx_ino != le64(cache + 120)) fallback(ctx);
-        append(ctx, db, len, "-wal");
-        if (metadata(AT_FDCWD, db, AT_SYMLINK_NOFOLLOW, &st) || !S_ISREG(st.stx_mode)
-            || st.stx_ino != le64(cache + 104) || st.stx_size != le64(cache + 112)) fallback(ctx);
-        read_exact(ctx, fd, shm, sizeof(shm));
-        if (!same_bytes(shm, shm + 48, 48) || !same_bytes(shm, cache + 128, 48)) fallback(ctx);
     } else {
         fallback(ctx);
     }
-    db[len] = 0;
+    copy(suffix, "-wal", 4);
+    long rc = metadata(dirfd, base, AT_SYMLINK_NOFOLLOW, &st);
+    // In mode 0 the cached WAL size was verified zero, and a missing WAL is also valid.
+    if (mode == 0 && rc == -ENOENT) return size;
+    if (rc || !S_ISREG(st.stx_mode) || st.stx_size != le64(cache + 112)) fallback(ctx);
+    if (mode == 1) {
+        if (st.stx_ino != le64(cache + 104)) fallback(ctx);
+        read_exact(ctx, fd, shm, sizeof(shm));
+        if (!same_bytes(shm, shm + 48, 48) || !same_bytes(shm, cache + 128, 48)) fallback(ctx);
+    }
+    return size;
 }
 
 // Rust requires UTF-8, no embedded NUL, and a non-blank single component for
@@ -437,31 +474,33 @@ static void check_value(const struct ctx *ctx, const byte *p, size_t len, bool m
 
 static bool profile(const struct ctx *ctx, enum provider provider, char *home) {
     char db[PATH_MAX];
-    const char *path = env(ctx, "SWITCHER_STATE_DB");
+    const char *path = ctx->env.value[ENV_DB];
     size_t len;
     if (path) {
         len = append(ctx, db, 0, path);
     } else {
-        const char *state = env(ctx, "XDG_STATE_HOME");
+        const char *state = ctx->env.value[ENV_STATE];
         if (state) {
             len = append(ctx, db, 0, state);
         } else {
-            const char *base = env(ctx, "HOME");
+            const char *base = ctx->env.value[ENV_HOME];
             if (!base) return false;
             len = join(ctx, db, append(ctx, db, 0, base), ".local/state");
         }
         len = join(ctx, db, len, "switcher/state.db");
     }
-    struct statx st;
-    long rc = metadata(AT_FDCWD, db, AT_SYMLINK_NOFOLLOW, &st);
-    if (rc == -ENOENT) return false;
-    if (rc || !S_ISREG(st.stx_mode)) fallback(ctx);
+    size_t dir = parent(db, len);
+    copy(home, db, dir); // Also the default managed profile prefix.
+    int dirfd = open_read(AT_FDCWD, dir ? home : ".", O_PATH | O_DIRECTORY);
+    if (dirfd == -ENOENT) return false;
+    char *base = db + dir;
+    if (dirfd < 0 || (dir && !*base)) fallback(ctx);
+    int fd = open_read(dirfd, base, O_NOFOLLOW | O_NONBLOCK);
+    if (fd == -ENOENT) return false;
 
     byte cache[LIMIT];
-    append(ctx, db, len, ".launch");
-    size_t size = read_cache(ctx, db, st.stx_uid, cache);
-    db[len] = 0;
-    check_stamp(ctx, db, len, st.stx_uid, cache);
+    append(ctx, db, len, ".launch"); // Also reserves space for -shm and -wal.
+    size_t size = check_stamp(ctx, dirfd, fd, base, db + len, cache);
     if (cache[176] || (provider == CODEX && !cache[177]) || (provider == AGY && !cache[178]))
         return false;
 
@@ -475,9 +514,9 @@ static bool profile(const struct ctx *ctx, enum provider provider, char *home) {
     if (slot[0] == 1) {
         copy(home, value, n);
     } else if (slot[0] == 2) {
-        const char *root = env(ctx, "SWITCHER_PROFILE_ROOT");
+        const char *root = ctx->env.value[ENV_ROOT];
         size_t pos = root ? append(ctx, home, 0, root)
-                          : join(ctx, home, copy(home, db, parent(db, len)), "profiles");
+                          : join(ctx, home, dir, "profiles");
         pos = join(ctx, home, pos, providers[provider].id);
         join(ctx, home, pos, value);
     } else {
@@ -495,7 +534,7 @@ static uint32_t effective_uid(char **env_end) {
 }
 
 static void check_home(const struct ctx *ctx, const char *home, uint32_t uid) {
-    int fd = open_read(home, O_DIRECTORY | O_NOFOLLOW);
+    int fd = open_read(AT_FDCWD, home, O_PATH | O_DIRECTORY | O_NOFOLLOW);
     struct statx st;
     if (fd < 0 || metadata(fd, "", AT_EMPTY_PATH, &st) || !S_ISDIR(st.stx_mode)
         || (st.stx_mode & 0522) != 0500 || st.stx_uid != uid) fallback(ctx);
@@ -510,7 +549,6 @@ static void check_home(const struct ctx *ctx, const char *home, uint32_t uid) {
     } while (divisor);
     proc[n] = 0;
     if (read_link(proc, canon) < 0 || !equal(canon, home)) fallback(ctx);
-    close_fd(fd);
 }
 
 struct setting { const char *key, *child; };
@@ -522,10 +560,10 @@ static const struct setting xdg[] = {
 static size_t settings(const struct ctx *ctx, enum provider p, const char *home, struct setting *set) {
     const char *key = providers[p].home_key;
     if (p == CODEX || p == CLAUDE) {
-        const char *caller = env(ctx, key);
+        const char *caller = ctx->env.value[p == CODEX ? ENV_CODEX : ENV_CLAUDE];
         if (caller && !equal(caller, home)) fallback(ctx);
         if (p == CLAUDE) {
-            const char *secure = env(ctx, "CLAUDE_SECURESTORAGE_CONFIG_DIR");
+            const char *secure = ctx->env.value[ENV_SECURE];
             if (secure && !equal(secure, home)) fallback(ctx);
         }
     }
@@ -570,8 +608,14 @@ static bool remove_entry(const char *entry, enum provider p, const struct settin
 _Noreturn void shim_start(uintptr_t *stack) {
     char **argv = (char **)(stack + 1);
     char **orig_envp = argv + stack[0] + 1;
-    struct ctx ctx = {.argv = argv, .orig_envp = orig_envp};
+    struct ctx ctx;
+    ctx.argv = argv;
+    ctx.orig_envp = orig_envp;
+    // Separate initializers avoid a libc memset call on AArch64.
+    ctx.env = (struct env_view){0};
+    ctx.control = (struct identity){0};
     if (!argv[0]) fallback(&ctx);
+    size_t envc = scan_env(&ctx);
     const char *name = argv[0] + parent(argv[0], length(argv[0]));
     enum provider p = CLAUDE;
     const char *alias = NULL;
@@ -585,7 +629,7 @@ _Noreturn void shim_start(uintptr_t *stack) {
     }
 
     char file[PATH_MAX], home[PATH_MAX];
-    const char *configured = env(&ctx, "SWITCHER_SHIM_TARGET");
+    const char *configured = ctx.env.value[ENV_TARGET];
     const char *target = resolve_target(&ctx, name, alias, configured, file);
     bool managed = profile(&ctx, p, home);
     if (!managed && !configured) {
@@ -593,9 +637,6 @@ _Noreturn void shim_start(uintptr_t *stack) {
         fallback(&ctx);
     }
 
-    size_t envc = 0;
-    while (orig_envp[envc])
-        if (++envc > 4096) fallback(&ctx); // Bound stack use for unusual environments.
     struct setting set[5];
     size_t count = 0;
     if (managed) {
